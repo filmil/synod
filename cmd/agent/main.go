@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/filmil/synod/internal/backoff"
@@ -28,6 +29,7 @@ var (
 	grpcAddr        = flag.String("grpc_addr", ":50051", "gRPC address to listen on")
 	httpAddr        = flag.String("http_addr", ":8080", "HTTP address to listen on")
 	peerAddr        = flag.String("peer", "", "Address of an existing peer to join the cell")
+	staticPeers     = flag.String("static_peers", "", "Comma-separated static peer gRPC addresses for fixed-IP Anchor quorums")
 	pingInterval    = flag.Duration("ping_interval", 2*time.Minute, "Interval to ping peers")
 	identityPass    = flag.String("identity_passphrase", "", "Passphrase for the agent's private key")
 	trustedCertsDir = flag.String("trusted_certs_dir", "", "Directory containing trusted peer certificates")
@@ -101,6 +103,20 @@ func loadTrustedCerts(dir, selfAgentID string, store *state.Store) {
 			})
 		}
 	}
+}
+
+func parseStaticPeers(raw, selfAddr string) []string {
+	if raw == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		addr := strings.TrimSpace(part)
+		if addr != "" && addr != selfAddr {
+			out = append(out, addr)
+		}
+	}
+	return out
 }
 
 func fetchExistingPeers(joinClient *server.PaxosClient, ident *identity.Identity) map[string]state.PeerInfo {
@@ -255,13 +271,31 @@ func main() {
 
 	var existingPeers map[string]state.PeerInfo
 	var joinClient *server.PaxosClient
+	var activePeerAddr string
 	if *peerAddr != "" {
-		glog.Infof("Attempting to fetch peer info from: %s", *peerAddr)
-		joinClient, err = server.NewPaxosClient("temp-peer", *peerAddr)
+		activePeerAddr = *peerAddr
+		glog.Infof("Attempting to fetch peer info from: %s", activePeerAddr)
+		joinClient, err = server.NewPaxosClient("temp-peer", activePeerAddr)
 		if err == nil {
 			existingPeers = fetchExistingPeers(joinClient, ident)
 		} else {
-			glog.Errorf("Failed to connect to join peer %s: %v", *peerAddr, err)
+			glog.Errorf("Failed to connect to join peer %s: %v", activePeerAddr, err)
+		}
+	} else if candidates := parseStaticPeers(*staticPeers, finalGrpcAddr); len(candidates) > 0 {
+		for _, addr := range candidates {
+			client, dialErr := server.NewPaxosClient("static-peer", addr)
+			if dialErr != nil {
+				continue
+			}
+			peers := fetchExistingPeers(client, ident)
+			if len(peers) > 0 {
+				activePeerAddr = addr
+				joinClient = client
+				existingPeers = peers
+				glog.Infof("Discovered existing static Anchor quorum via %s (%d peers)", addr, len(peers))
+				break
+			}
+			client.Close()
 		}
 	}
 
@@ -283,9 +317,9 @@ func main() {
 
 	loadTrustedCerts(*trustedCertsDir, agentID, store)
 
-	if *peerAddr != "" {
+	if activePeerAddr != "" {
 		if joinClient != nil {
-			joinCluster(joinClient, *peerAddr, agentID, finalGrpcAddr, httpURL, len(existingPeers), &selfInfo, ident, store, cell)
+			joinCluster(joinClient, activePeerAddr, agentID, finalGrpcAddr, httpURL, len(existingPeers), &selfInfo, ident, store, cell)
 		}
 	} else {
 		glog.Infof("Bootstrapping new cluster, proposing self to /_internal/peers")
