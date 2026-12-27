@@ -7,12 +7,12 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"github.com/filmil/synod/internal/constants"
 	"os"
 	"path/filepath"
 	"time"
 
 	"github.com/filmil/synod/internal/backoff"
+	"github.com/filmil/synod/internal/constants"
 	"github.com/filmil/synod/internal/identity"
 	"github.com/filmil/synod/internal/names"
 	"github.com/filmil/synod/internal/paxos"
@@ -33,23 +33,7 @@ var (
 	trustedCertsDir = flag.String("trusted_certs_dir", "", "Directory containing trusted peer certificates")
 )
 
-func main() {
-	flag.Parse()
-
-	if *stateDir == "" {
-		glog.Error("--state_dir is required")
-		os.Exit(1)
-	}
-
-	// Ensure stateDir is absolute
-	absStateDir, err := filepath.Abs(*stateDir)
-	if err != nil {
-		glog.Errorf("Failed to resolve absolute path for state_dir: %v", err)
-		os.Exit(1)
-	}
-
-	// Ensure glog outputs to the state directory by default,
-	// unless the user explicitly provided a log_dir flag.
+func configureLogging(absStateDir string) {
 	logDirSet := false
 	flag.Visit(func(f *flag.Flag) {
 		if f.Name == "log_dir" {
@@ -59,9 +43,169 @@ func main() {
 	if !logDirSet {
 		flag.Set("log_dir", absStateDir)
 	}
-
-	// Force glog to create the log files (if it hasn't already)
 	glog.CopyStandardLogTo("INFO")
+}
+
+func resolveShortName(agentID, current string, existingPeers map[string]state.PeerInfo) string {
+	index := len(existingPeers)
+	shortName := current
+	for {
+		if shortName == "PendingName" || shortName == "" {
+			shortName = names.GenerateForIndex(index)
+		}
+		taken := false
+		for id, p := range existingPeers {
+			if id != agentID && p.ShortName == shortName {
+				taken = true
+				break
+			}
+		}
+		if !taken {
+			return shortName
+		}
+		shortName = ""
+	}
+}
+
+func loadTrustedCerts(dir, selfAgentID string, store *state.Store) {
+	if dir == "" {
+		return
+	}
+	glog.Infof("Loading trusted certificates from: %s", dir)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		glog.Errorf("Failed to read trusted certs dir: %v", err)
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		certBytes, err := os.ReadFile(path)
+		if err != nil {
+			glog.Errorf("Failed to read cert file %s: %v", path, err)
+			continue
+		}
+		cert, err := identity.UnmarshalCertificate(certBytes)
+		if err != nil {
+			glog.Errorf("Failed to unmarshal certificate %s: %v", path, err)
+			continue
+		}
+		peerID := (&identity.Identity{Certificate: cert}).AgentID()
+		if peerID != selfAgentID {
+			glog.Infof("Trusting peer %s from certificate %s", peerID, entry.Name())
+			store.AddMember(peerID, state.PeerInfo{
+				ShortName:   "TrustedPeer-" + peerID[:8],
+				Certificate: cert.Raw,
+			})
+		}
+	}
+}
+
+func fetchExistingPeers(joinClient *server.PaxosClient, ident *identity.Identity) map[string]state.PeerInfo {
+	var existingPeers map[string]state.PeerInfo
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req := &paxosv1.GetKVEntryRequest{Key: constants.PeersKey}
+	ident.Authenticate(req)
+	kvResp, err := joinClient.GetKVEntry(ctx, req)
+	if err == nil && kvResp.Value != nil {
+		json.Unmarshal(kvResp.Value, &existingPeers)
+	}
+	return existingPeers
+}
+
+func joinCluster(
+	joinClient *server.PaxosClient,
+	peerAddress, agentID, finalGrpcAddr, httpURL string,
+	index int,
+	selfInfo *state.PeerInfo,
+	ident *identity.Identity,
+	store *state.Store,
+	cell *paxos.Cell,
+) {
+	defer joinClient.Close()
+
+	var joinedAgentID string
+	bo := backoff.New()
+	bo.MaxElapsedTime = 2 * time.Minute
+
+	err := bo.Retry(context.Background(), "JoinCluster", func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		req := &paxosv1.JoinClusterRequest{
+			AgentId:   agentID,
+			HostPort:  finalGrpcAddr,
+			ShortName: selfInfo.ShortName,
+			HttpUrl:   httpURL,
+		}
+		ident.Authenticate(req)
+
+		resp, err := joinClient.JoinCluster(ctx, req)
+		if err != nil {
+			return fmt.Errorf("JoinCluster failed: %w", err)
+		}
+		if !resp.Success {
+			glog.Warningf("JoinCluster rejected: %s. Generating new name and retrying...", resp.Message)
+			selfInfo.ShortName = names.GenerateForIndex(index)
+			store.SetShortName(selfInfo.ShortName)
+			glog.V(2).Infof("Returns error to trigger backoff retry: JoinCluster rejected: %s", resp.Message)
+			return fmt.Errorf("JoinCluster rejected: %s", resp.Message)
+		}
+		glog.Infof("Successfully joined cluster via %s", resp.AgentId)
+		joinedAgentID = resp.AgentId
+		return nil
+	})
+	if err != nil {
+		glog.Errorf("Failed to join cluster after retries: %v", err)
+	}
+	if joinedAgentID == "" {
+		return
+	}
+
+	if err := store.AddMember(joinedAgentID, state.PeerInfo{ShortName: "Unknown", GRPCAddr: peerAddress}); err != nil {
+		glog.Errorf("Failed to add join peer to membership: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	req := &paxosv1.GetKVEntryRequest{Key: constants.PeersKey}
+	ident.Authenticate(req)
+	kvResp, err := joinClient.GetKVEntry(ctx, req)
+	cancel()
+	if err != nil {
+		glog.Errorf("Failed to get peers from join node: %v", err)
+	} else if kvResp.Value != nil {
+		if err := store.SetAcceptedValue(constants.PeersKey, &paxosv1.ProposalID{Number: kvResp.Version, AgentId: joinedAgentID}, kvResp.Value); err != nil {
+			glog.Errorf("Failed to set accepted value for peers: %v", err)
+		}
+		if err := store.CommitKV(constants.PeersKey, kvResp.Value, "membership", kvResp.Version); err != nil {
+			glog.Errorf("Failed to commit peers KV: %v", err)
+		}
+		cell.ApplyMembershipChange(kvResp.Value)
+	}
+
+	glog.Infof("Proposing newly joined node self to /_internal/peers")
+	if err := cell.ProposeMembership(context.Background(), agentID, *selfInfo); err != nil {
+		glog.Errorf("Failed to add self to membership after joining: %v", err)
+	}
+}
+
+func main() {
+	flag.Parse()
+
+	if *stateDir == "" {
+		glog.Error("--state_dir is required")
+		os.Exit(1)
+	}
+
+	absStateDir, err := filepath.Abs(*stateDir)
+	if err != nil {
+		glog.Errorf("Failed to resolve absolute path for state_dir: %v", err)
+		os.Exit(1)
+	}
+	configureLogging(absStateDir)
 
 	store, err := state.NewStore(absStateDir)
 	if err != nil {
@@ -82,7 +226,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Create listeners with retry logic
 	grpcLis, err := server.ListenWithRetry(*grpcAddr)
 	if err != nil {
 		glog.Errorf("Failed to create gRPC listener: %v", err)
@@ -95,16 +238,16 @@ func main() {
 		glog.Errorf("Failed to create HTTP listener: %v", err)
 		os.Exit(1)
 	}
+	httpURL := fmt.Sprintf("http://%s", httpLis.Addr().String())
 
 	peerFactory := func(id, addr string) (paxos.PeerClient, error) {
 		return server.NewPaxosClient(id, addr)
 	}
 
 	acceptor := paxos.NewAcceptor(agentID, ident, store)
-	cell := paxos.NewCell(agentID, store, ident, acceptor, peerFactory, finalGrpcAddr, fmt.Sprintf("http://%s", httpLis.Addr().String()))
+	cell := paxos.NewCell(agentID, store, ident, acceptor, peerFactory, finalGrpcAddr, httpURL)
 	paxosSrv := server.NewPaxosServer(agentID, ident, store, acceptor, cell)
 
-	// Create userAPI and inject the lock checking logic into the cell
 	uAPI := userapi.New(cell)
 	cell.SetLockChecker(func(ctx context.Context, key string) error {
 		return uAPI.CheckLocks(ctx, key)
@@ -112,44 +255,17 @@ func main() {
 
 	var existingPeers map[string]state.PeerInfo
 	var joinClient *server.PaxosClient
-
 	if *peerAddr != "" {
 		glog.Infof("Attempting to fetch peer info from: %s", *peerAddr)
 		joinClient, err = server.NewPaxosClient("temp-peer", *peerAddr)
 		if err == nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			req := &paxosv1.GetKVEntryRequest{Key: constants.PeersKey}
-			ident.Authenticate(req)
-			kvResp, err := joinClient.GetKVEntry(ctx, req)
-			cancel()
-			if err == nil && kvResp.Value != nil {
-				json.Unmarshal(kvResp.Value, &existingPeers)
-			}
+			existingPeers = fetchExistingPeers(joinClient, ident)
 		} else {
 			glog.Errorf("Failed to connect to join peer %s: %v", *peerAddr, err)
 		}
 	}
 
-	index := len(existingPeers)
-
-	// If the node has no short name, generate one based on the cluster index.
-	for {
-		if shortName == "PendingName" || shortName == "" {
-			shortName = names.GenerateForIndex(index)
-		}
-		taken := false
-		for id, p := range existingPeers {
-			if id != agentID && p.ShortName == shortName {
-				taken = true
-				break
-			}
-		}
-		if !taken {
-			break
-		}
-		shortName = "" // Regenerate
-	}
-
+	shortName = resolveShortName(agentID, shortName, existingPeers)
 	if err := store.SetShortName(shortName); err != nil {
 		glog.Errorf("Failed to set new short name: %v", err)
 	}
@@ -165,123 +281,13 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Load trusted certs from directory
-	if *trustedCertsDir != "" {
-		glog.Infof("Loading trusted certificates from: %s", *trustedCertsDir)
-		entries, err := os.ReadDir(*trustedCertsDir)
-		if err == nil {
-			for _, entry := range entries {
-				if entry.IsDir() {
-					continue
-				}
-				path := filepath.Join(*trustedCertsDir, entry.Name())
-				certBytes, err := os.ReadFile(path)
-				if err != nil {
-					glog.Errorf("Failed to read cert file %s: %v", path, err)
-					continue
-				}
-				// Try to unmarshal to verify
-				cert, err := identity.UnmarshalCertificate(certBytes)
-				if err != nil {
-					glog.Errorf("Failed to unmarshal certificate %s: %v", path, err)
-					continue
-				}
+	loadTrustedCerts(*trustedCertsDir, agentID, store)
 
-				// Deriving agent ID from cert
-				identHelper := &identity.Identity{Certificate: cert}
-				peerID := identHelper.AgentID()
-
-				if peerID != agentID {
-					glog.Infof("Trusting peer %s from certificate %s", peerID, entry.Name())
-					store.AddMember(peerID, state.PeerInfo{
-						ShortName:   "TrustedPeer-" + peerID[:8],
-						Certificate: cert.Raw,
-					})
-				}
-			}
-		} else {
-			glog.Errorf("Failed to read trusted certs dir: %v", err)
-		}
-	}
-
-	// If a peer is provided, we join the cluster.
 	if *peerAddr != "" {
 		if joinClient != nil {
-			var joinedAgentID string
-
-			bo := backoff.New()
-			bo.MaxElapsedTime = 2 * time.Minute
-
-			err := bo.Retry(context.Background(), "JoinCluster", func() error {
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				defer cancel()
-
-				req := &paxosv1.JoinClusterRequest{
-					AgentId:   agentID,
-					HostPort:  finalGrpcAddr,
-					ShortName: shortName,
-					HttpUrl:   fmt.Sprintf("http://%s", httpLis.Addr().String()),
-				}
-
-				ident.Authenticate(req)
-
-				resp, err := joinClient.JoinCluster(ctx, req)
-
-				if err != nil {
-					return fmt.Errorf("JoinCluster failed: %w", err)
-				}
-
-				if !resp.Success {
-					glog.Warningf("JoinCluster rejected: %s. Generating new name and retrying...", resp.Message)
-					shortName = names.GenerateForIndex(index)
-					selfInfo.ShortName = shortName
-					store.SetShortName(shortName)
-					glog.V(2).Infof("Returns error to trigger backoff retry: JoinCluster rejected: %s", resp.Message)
-					return fmt.Errorf("JoinCluster rejected: %s", resp.Message)
-				}
-
-				glog.Infof("Successfully joined cluster via %s", resp.AgentId)
-				joinedAgentID = resp.AgentId
-				return nil
-			})
-
-			if err != nil {
-				glog.Errorf("Failed to join cluster after retries: %v", err)
-			}
-
-			if joinedAgentID != "" {
-				if err := store.AddMember(joinedAgentID, state.PeerInfo{ShortName: "Unknown", GRPCAddr: *peerAddr}); err != nil {
-					glog.Errorf("Failed to add join peer to membership: %v", err)
-				}
-
-				// Download the consensus value of the list of peers
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				req := &paxosv1.GetKVEntryRequest{Key: constants.PeersKey}
-				ident.Authenticate(req)
-				kvResp, err := joinClient.GetKVEntry(ctx, req)
-				cancel()
-				if err != nil {
-					glog.Errorf("Failed to get peers from join node: %v", err)
-				} else if kvResp.Value != nil {
-					if err := store.SetAcceptedValue(constants.PeersKey, &paxosv1.ProposalID{Number: kvResp.Version, AgentId: joinedAgentID}, kvResp.Value); err != nil {
-						glog.Errorf("Failed to set accepted value for peers: %v", err)
-					}
-					if err := store.CommitKV(constants.PeersKey, kvResp.Value, "membership", kvResp.Version); err != nil {
-						glog.Errorf("Failed to commit peers KV: %v", err)
-					}
-					cell.ApplyMembershipChange(kvResp.Value)
-				}
-
-				// After joining and getting the latest map, we must propose *ourselves* to the map!
-				glog.Infof("Proposing newly joined node self to /_internal/peers")
-				if err := cell.ProposeMembership(context.Background(), agentID, selfInfo); err != nil {
-					glog.Errorf("Failed to add self to membership after joining: %v", err)
-				}
-			}
-			joinClient.Close()
+			joinCluster(joinClient, *peerAddr, agentID, finalGrpcAddr, httpURL, len(existingPeers), &selfInfo, ident, store, cell)
 		}
 	} else {
-		// Bootstrap node: propose ourselves to the KV store
 		glog.Infof("Bootstrapping new cluster, proposing self to /_internal/peers")
 		if err := cell.ProposeMembership(context.Background(), agentID, selfInfo); err != nil {
 			glog.Errorf("Failed to bootstrap membership: %v", err)
@@ -290,35 +296,24 @@ func main() {
 	}
 
 	cell.SetSelfInfo(selfInfo)
-
-	// Start sync loop
 	cell.StartSyncLoop(context.Background(), 5*time.Second)
-
-	// Start ping loop
 	cell.StartPingLoop(context.Background(), *pingInterval)
-
-	// Start endpoint sync loop
 	cell.StartEndpointSyncLoop(context.Background(), 30*time.Second)
-
-	// Start self check loop
 	cell.StartSelfCheckLoop(context.Background(), 30*time.Second)
 
-	// Run servers
 	errChan := make(chan error, 2)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	go func() {
-		err := server.RunGRPCServer(ctx, grpcLis, paxosSrv)
-		if err != nil {
+		if err := server.RunGRPCServer(ctx, grpcLis, paxosSrv); err != nil {
 			errChan <- err
 		}
 	}()
 
 	go func() {
 		httpSrv := server.NewHTTPServer(*httpAddr, store, cell)
-		err := httpSrv.Run(httpLis)
-		if err != nil {
+		if err := httpSrv.Run(httpLis); err != nil {
 			errChan <- err
 		}
 	}()
@@ -328,9 +323,9 @@ func main() {
 		"Agent ID:   %s\n"+
 		"Short Name: %s\n"+
 		"gRPC Addr:  %s\n"+
-		"HTTP URL:   http://%s\n"+
+		"HTTP URL:   %s\n"+
 		"--------------------------------------------------\n",
-		agentID, shortName, finalGrpcAddr, httpLis.Addr().String())
+		agentID, selfInfo.ShortName, finalGrpcAddr, httpURL)
 
 	select {
 	case err := <-errChan:
