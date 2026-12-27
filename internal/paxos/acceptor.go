@@ -11,7 +11,8 @@ import (
 	"github.com/filmil/synod/internal/state"
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
 	"github.com/golang/glog"
-	"google.golang.org/protobuf/encoding/prototext"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 )
 
 // Acceptor handles the receiving end of the Paxos protocol, promising and accepting proposals.
@@ -78,13 +79,7 @@ func (a *Acceptor) Prepare(ctx context.Context, req *paxosv1.PrepareRequest) (*p
 
 	a.ident.Authenticate(resp)
 
-	// Log the message
-	opts := prototext.MarshalOptions{Multiline: true}
-	reqBytes := []byte(opts.Format(req))
-	respBytes := []byte(opts.Format(resp))
-	if err := a.store.LogMessage("Prepare", req.AgentId, a.agentID, reqBytes, respBytes); err != nil {
-		glog.Errorf("Acceptor(%s): Failed to log Prepare message: %v", a.agentID, err)
-	}
+	a.logMessage("Prepare", req.AgentId, req, resp)
 	return resp, nil
 }
 
@@ -113,13 +108,7 @@ func (a *Acceptor) Accept(ctx context.Context, req *paxosv1.AcceptRequest) (*pax
 				HighestPromisedId: promisedID,
 			}
 
-			// Log the rejection
-			opts := prototext.MarshalOptions{Multiline: true}
-			reqBytes := []byte(opts.Format(req))
-			respBytes := []byte(opts.Format(resp))
-			if logErr := a.store.LogMessage("Accept", req.AgentId, a.agentID, reqBytes, respBytes); logErr != nil {
-				glog.Errorf("Acceptor(%s): Failed to log Accept message: %v", a.agentID, logErr)
-			}
+			a.logMessage("Accept", req.AgentId, req, resp)
 			return resp, nil
 		}
 	}
@@ -147,14 +136,25 @@ func (a *Acceptor) Accept(ctx context.Context, req *paxosv1.AcceptRequest) (*pax
 
 	a.ident.Authenticate(resp)
 
-	// Log the message
-	opts := prototext.MarshalOptions{Multiline: true}
-	reqBytes := []byte(opts.Format(req))
-	respBytes := []byte(opts.Format(resp))
-	if err := a.store.LogMessage("Accept", req.AgentId, a.agentID, reqBytes, respBytes); err != nil {
-		glog.Errorf("Acceptor(%s): Failed to log Accept message: %v", a.agentID, err)
-	}
+	a.logMessage("Accept", req.AgentId, req, resp)
 	return resp, nil
+}
+
+func (a *Acceptor) logMessage(msgType, sender string, req, resp proto.Message) {
+	opts := protojson.MarshalOptions{UseProtoNames: true}
+	reqBytes, err := opts.Marshal(req)
+	if err != nil {
+		glog.Errorf("Acceptor(%s): Failed to marshal %s request: %v", a.agentID, msgType, err)
+		return
+	}
+	respBytes, err := opts.Marshal(resp)
+	if err != nil {
+		glog.Errorf("Acceptor(%s): Failed to marshal %s response: %v", a.agentID, msgType, err)
+		return
+	}
+	if err := a.store.LogMessage(msgType, sender, a.agentID, reqBytes, respBytes); err != nil {
+		glog.Errorf("Acceptor(%s): Failed to log %s message: %v", a.agentID, msgType, err)
+	}
 }
 
 func isGreater(a, b *paxosv1.ProposalID) bool {

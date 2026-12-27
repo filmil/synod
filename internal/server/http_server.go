@@ -5,6 +5,7 @@ package server
 import (
 	"context"
 	"embed"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -19,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bazelbuild/rules_go/go/runfiles"
 	"github.com/filmil/synod/internal/constants"
@@ -73,7 +75,6 @@ var (
 	jsonMapTemplate         = template.Must(template.New("jsonMap").Parse(jsonMapTmpl))
 	jsonArrayTemplate       = template.Must(template.New("jsonArray").Parse(jsonArrayTmpl))
 	wrappedValueTemplate    = template.Must(template.New("wrapped").Parse(wrappedValueTmpl))
-	ptTableTemplate         = template.Must(template.New("ptTable").Parse(ptTableTmpl))
 	ongoingRequestsTemplate = template.Must(template.New("ongoing").Parse(ongoingRequestsTmpl))
 	prefixResultsTemplate   = template.Must(template.New("prefixRes").Parse(prefixResultsTmpl))
 	fallbackPlainTemplate   = template.Must(template.New("plain").Parse(fallbackPlainTmpl))
@@ -231,22 +232,6 @@ const (
 </table>`
 
 	wrappedValueTmpl = `<div style="white-space: pre-wrap; font-family: monospace; word-break: break-all;">{{.}}</div>`
-
-	ptTableTmpl = `
-<table class="table table-sm table-bordered mb-0" style="font-size: 0.85em; width: auto; max-width: 100%;">
-  <tbody>
-    {{range .}}
-    <tr>
-      {{if .Key}}
-      <th class="table-light align-top" style="width: 1%; white-space: nowrap;">{{.Key}}</th>
-      <td>{{.Value}}</td>
-      {{else}}
-      <td colspan="2">{{.Value}}</td>
-      {{end}}
-    </tr>
-    {{end}}
-  </tbody>
-</table>`
 
 	ongoingRequestsTmpl = `
 <div class="card shadow-sm mb-4">
@@ -580,8 +565,8 @@ func (s *HTTPServer) handleMessages(w http.ResponseWriter, r *http.Request) {
 			Type:      e.Type,
 			Sender:    senderName,
 			Receiver:  receiverName,
-			Request:   template.HTML(prototextToTable(e.Message)),
-			Reply:     template.HTML(prototextToTable(e.Reply)),
+			Request:   template.HTML(maybeJSONToTable([]byte(e.Message))),
+			Reply:     template.HTML(maybeJSONToTable([]byte(e.Reply))),
 		})
 	}
 
@@ -1137,8 +1122,20 @@ func renderJSONNode(node interface{}, keyName string) string {
 		return sb.String()
 
 	case string:
-		if strings.ToLower(keyName) == "certificate" {
+		lowerKey := strings.ToLower(keyName)
+		if lowerKey == "certificate" || lowerKey == "signature" {
 			return string(renderWrapped(v, 40))
+		}
+		if lowerKey == "value" || lowerKey == "highest_accepted_value" {
+			if decoded, err := base64.StdEncoding.DecodeString(v); err == nil && len(decoded) > 0 {
+				var nested any
+				if err := json.Unmarshal(decoded, &nested); err == nil {
+					return renderJSONNode(nested, "")
+				}
+				if utf8.Valid(decoded) {
+					return html.EscapeString(string(decoded))
+				}
+			}
 		}
 		return html.EscapeString(v)
 	case float64:
@@ -1150,127 +1147,6 @@ func renderJSONNode(node interface{}, keyName string) string {
 	default:
 		return html.EscapeString(fmt.Sprintf("%v", v))
 	}
-}
-
-// ptField represents a node in a parsed Protobuf TextFormat AST.
-type ptField struct {
-	Key      string
-	Val      string
-	IsBlock  bool
-	Children []*ptField
-}
-
-func parsePT(lines []string, start int) ([]*ptField, int) {
-	var fields []*ptField
-	i := start
-	for i < len(lines) {
-		line := strings.TrimSpace(lines[i])
-		if line == "" {
-			i++
-			continue
-		}
-		if line == "}" {
-			i++
-			return fields, i
-		}
-		parts := strings.SplitN(line, ":", 2)
-		if len(parts) == 1 {
-			if strings.HasSuffix(line, "{") {
-				key := strings.TrimSpace(strings.TrimSuffix(line, "{"))
-				var children []*ptField
-				children, i = parsePT(lines, i+1)
-				fields = append(fields, &ptField{Key: key, IsBlock: true, Children: children})
-			} else {
-				fields = append(fields, &ptField{Key: "", Val: line})
-				i++
-			}
-		} else {
-			key := strings.TrimSpace(parts[0])
-			val := strings.TrimSpace(parts[1])
-			if strings.HasSuffix(val, "{") {
-				key2 := strings.TrimSpace(strings.TrimSuffix(val, "{"))
-				if key2 != "" {
-					key = key + " " + key2
-				}
-				var children []*ptField
-				children, i = parsePT(lines, i+1)
-				fields = append(fields, &ptField{Key: key, IsBlock: true, Children: children})
-			} else {
-				fields = append(fields, &ptField{Key: key, Val: val})
-				i++
-			}
-		}
-	}
-	return fields, i
-}
-
-func sortPTFields(fields []*ptField) {
-	sort.SliceStable(fields, func(i, j int) bool {
-		return fields[i].Key < fields[j].Key
-	})
-	for _, f := range fields {
-		if f.IsBlock {
-			sortPTFields(f.Children)
-		}
-	}
-}
-
-func renderPTFields(fields []*ptField) string {
-	if len(fields) == 0 {
-		return ""
-	}
-
-	type entry struct {
-		Key     string
-		Value   template.HTML
-		IsBlock bool
-	}
-	var entries []entry
-	for _, f := range fields {
-		e := entry{
-			Key:     f.Key,
-			IsBlock: f.IsBlock,
-		}
-		if f.IsBlock {
-			e.Value = template.HTML(renderPTFields(f.Children))
-		} else if f.Key == "value" {
-			// Decode embedded JSON on the 'value' field exclusively
-			if unquoted, err := strconv.Unquote(f.Val); err == nil {
-				var obj interface{}
-				if err := json.Unmarshal([]byte(unquoted), &obj); err == nil {
-					e.Value = template.HTML(renderJSONNode(obj, f.Key))
-				} else {
-					e.Value = template.HTML(html.EscapeString(unquoted))
-				}
-			} else {
-				e.Value = template.HTML(html.EscapeString(f.Val))
-			}
-		} else {
-			val := f.Val
-			if strings.HasPrefix(val, `"`) && strings.HasSuffix(val, `"`) {
-				val = val[1 : len(val)-1]
-			}
-			e.Value = template.HTML(html.EscapeString(val))
-		}
-		entries = append(entries, e)
-	}
-
-	var sb strings.Builder
-	ptTableTemplate.Execute(&sb, entries)
-	return sb.String()
-}
-
-// prototextToTable parses a simple Protobuf text format string into a hierarchical HTML table.
-// It explicitly parses the AST structure, orders all fields lexicographically,
-// and maps embedded JSON 'value' payloads into tables recursively.
-func prototextToTable(text string) string {
-	if len(text) == 0 {
-		return ""
-	}
-	lines := strings.Split(text, "\n")
-	fields, _ := parsePT(lines, 0)
-	sortPTFields(fields)
-	return renderPTFields(fields)
 }
 
 func (s *HTTPServer) handleSystem(w http.ResponseWriter, r *http.Request) {
