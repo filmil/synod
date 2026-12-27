@@ -21,10 +21,12 @@ type LockData struct {
 	ExpiresAt int64  `json:"expires_at"` // Unix timestamp in nanoseconds
 }
 
-// extractLockPaths returns all `_lockable` paths that need to be acquired for the given key path.
-// For example, if key_path is `/a/_lockable/b/_lockable/c`, it returns:
-// [`/a/_lockable`, `/a/_lockable/b/_lockable`]
-func extractLockPaths(keyPath string) []string {
+// extractLockPaths returns all `_lockable` paths that apply to keyPath.
+// When includeSelf is false (used by CheckLocks), a keyPath that itself ends at
+// a `_lockable` segment excludes that final segment so the lock key itself can
+// be mutated. When includeSelf is true (used by Acquire/Release/Renew), the
+// final `_lockable` segment is included.
+func extractLockPaths(keyPath string, includeSelf bool) []string {
 	var lockPaths []string
 	parts := strings.Split(keyPath, "/")
 
@@ -33,22 +35,9 @@ func extractLockPaths(keyPath string) []string {
 		if part == "" && i == 0 {
 			continue // Handle leading slash
 		}
-
-		if currentPath == "" {
-			currentPath = "/" + part
-		} else {
-			if currentPath == "/" {
-				currentPath = currentPath + part
-			} else {
-				currentPath = currentPath + "/" + part
-			}
-		}
-
-		if part == constants.LockableSegment {
-			// Don't require a lock on the lock file itself when we are mutating it
-			if keyPath != currentPath {
-				lockPaths = append(lockPaths, currentPath)
-			}
+		currentPath += "/" + part
+		if part == constants.LockableSegment && (includeSelf || keyPath != currentPath) {
+			lockPaths = append(lockPaths, currentPath)
 		}
 	}
 	return lockPaths
@@ -56,17 +45,12 @@ func extractLockPaths(keyPath string) []string {
 
 // AcquireLock attempts to acquire locks for all lockable segments in a key path.
 func (a *UserAPI) AcquireLock(ctx context.Context, req *paxosv1.AcquireLockRequest) (*paxosv1.AcquireLockResponse, error) {
-	lockPaths := extractLockPaths(req.KeyPath)
+	lockPaths := extractLockPaths(req.KeyPath, true)
 	if len(lockPaths) == 0 {
-		// If the path itself ends with _lockable, we might want to lock it directly.
-		if strings.HasSuffix(req.KeyPath, "/"+constants.LockableSegment) || req.KeyPath == constants.LockableSegment {
-			lockPaths = []string{req.KeyPath}
-		} else {
-			return &paxosv1.AcquireLockResponse{
-				Success: true,
-				Message: "No _lockable segments found in path",
-			}, nil
-		}
+		return &paxosv1.AcquireLockResponse{
+			Success: true,
+			Message: "No _lockable segments found in path",
+		}, nil
 	}
 
 	agentID, _ := a.cell.GetStore().GetAgentID()
@@ -125,12 +109,7 @@ func (a *UserAPI) acquireSingleLock(ctx context.Context, lockPath, agentID strin
 
 // ReleaseLock releases locks for all lockable segments in a key path that are held by this agent.
 func (a *UserAPI) ReleaseLock(ctx context.Context, req *paxosv1.ReleaseLockRequest) (*paxosv1.ReleaseLockResponse, error) {
-	lockPaths := extractLockPaths(req.KeyPath)
-	if len(lockPaths) == 0 {
-		if strings.HasSuffix(req.KeyPath, "/"+constants.LockableSegment) || req.KeyPath == constants.LockableSegment {
-			lockPaths = []string{req.KeyPath}
-		}
-	}
+	lockPaths := extractLockPaths(req.KeyPath, true)
 	agentID, _ := a.cell.GetStore().GetAgentID()
 
 	for i := len(lockPaths) - 1; i >= 0; i-- {
@@ -163,12 +142,7 @@ func (a *UserAPI) ReleaseLock(ctx context.Context, req *paxosv1.ReleaseLockReque
 
 // RenewLock attempts to renew the lease duration for all lockable segments in a key path.
 func (a *UserAPI) RenewLock(ctx context.Context, req *paxosv1.RenewLockRequest) (*paxosv1.RenewLockResponse, error) {
-	lockPaths := extractLockPaths(req.KeyPath)
-	if len(lockPaths) == 0 {
-		if strings.HasSuffix(req.KeyPath, "/"+constants.LockableSegment) || req.KeyPath == constants.LockableSegment {
-			lockPaths = []string{req.KeyPath}
-		}
-	}
+	lockPaths := extractLockPaths(req.KeyPath, true)
 	agentID, _ := a.cell.GetStore().GetAgentID()
 	duration := time.Duration(req.DurationMs) * time.Millisecond
 
@@ -212,7 +186,7 @@ func (a *UserAPI) RenewLock(ctx context.Context, req *paxosv1.RenewLockRequest) 
 
 // CheckLocks verifies that all locks for a path are held by this agent.
 func (a *UserAPI) CheckLocks(ctx context.Context, keyPath string) error {
-	lockPaths := extractLockPaths(keyPath)
+	lockPaths := extractLockPaths(keyPath, false)
 	if len(lockPaths) == 0 {
 		return nil
 	}

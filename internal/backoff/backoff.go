@@ -4,6 +4,7 @@ package backoff
 
 import (
 	"context"
+	"errors"
 	"math/rand"
 	"time"
 
@@ -102,27 +103,8 @@ func Permanent(err error) error {
 	return &PermanentError{Err: err}
 }
 
-// IsPermanent returns true if the error is a PermanentError.
+// IsPermanent returns true if the error is or wraps a PermanentError.
 func IsPermanent(err error) bool {
-	if err == nil {
-		return false
-	}
-	// Check if it's a PermanentError directly or wrapped.
-	curr := err
-	for curr != nil {
-		if _, ok := curr.(*PermanentError); ok {
-			return true
-		}
-		// In Go 1.13+, we should use errors.Unwrap or errors.As.
-		// Since we don't have errors package imported, we can use a simple interface check.
-		type unwrapper interface {
-			Unwrap() error
-		}
-		if u, ok := curr.(unwrapper); ok {
-			curr = u.Unwrap()
-		} else {
-			break
-		}
-	}
-	return false
+	var pe *PermanentError
+	return errors.As(err, &pe)
 }
