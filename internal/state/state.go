@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/filmil/synod/internal/constants"
 	"github.com/filmil/synod/internal/identity"
 	"github.com/golang/glog"
 	_ "github.com/mattn/go-sqlite3"
@@ -51,9 +52,10 @@ type Store struct {
 	db *sql.DB
 	mu sync.RWMutex
 
-	// In-memory storage for keys starting with /_internal
+	// In-memory storage for keys starting with /_internal and cluster membership
 	internalKVs           map[string]KVEntry
 	internalAcceptorState map[string]acceptorState
+	members               map[string]PeerInfo
 
 	// Identity of the agent
 	ident *identity.Identity
@@ -94,6 +96,7 @@ func NewStore(stateDir string) (*Store, error) {
 		db:                    db,
 		internalKVs:           make(map[string]KVEntry),
 		internalAcceptorState: make(map[string]acceptorState),
+		members:               make(map[string]PeerInfo),
 	}
 	if err := s.init(); err != nil {
 		db.Close()
@@ -149,11 +152,6 @@ func (s *Store) init() error {
 		type TEXT,
 		version INTEGER,
 		deleted BOOLEAN DEFAULT FALSE
-	);
-
-	CREATE TABLE IF NOT EXISTS membership (
-		agent_id TEXT PRIMARY KEY,
-		address TEXT
 	);
 
 	CREATE TABLE IF NOT EXISTS message_log (
@@ -446,50 +444,39 @@ func (p PeerInfo) Equal(other PeerInfo) bool {
 	return bytes.Equal(p.Certificate, other.Certificate)
 }
 
-// AddMember adds or updates a peer in the local membership list.
+// AddMember adds or updates a peer in the in-memory membership map.
 func (s *Store) AddMember(agentID string, info PeerInfo) error {
-	b, err := json.Marshal(info)
-	if err != nil {
-		return fmt.Errorf("failed to marshal peer info: %w", err)
-	}
-	_, err = s.db.Exec(`
-		INSERT INTO membership (agent_id, address) VALUES (?, ?)
-		ON CONFLICT(agent_id) DO UPDATE SET address = excluded.address`,
-		agentID, string(b))
-	if err != nil {
-		return fmt.Errorf("failed to add member: %w", err)
-	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.members[agentID] = info
 	return nil
 }
 
-// RemoveMember removes a peer from the local membership list.
+// RemoveMember removes a peer from the in-memory membership map.
 func (s *Store) RemoveMember(agentID string) error {
-	_, err := s.db.Exec("DELETE FROM membership WHERE agent_id = ?", agentID)
-	if err != nil {
-		return fmt.Errorf("failed to remove member: %w", err)
-	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.members, agentID)
 	return nil
 }
 
-// GetMembers retrieves the entire local membership list.
-func (s *Store) GetMembers() (map[string]PeerInfo, error) {
-	rows, err := s.db.Query("SELECT agent_id, address FROM membership")
-	if err != nil {
-		return nil, err
+// SetMembers atomically replaces the in-memory membership map.
+func (s *Store) SetMembers(peers map[string]PeerInfo) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	copied := make(map[string]PeerInfo, len(peers))
+	for id, info := range peers {
+		copied[id] = info
 	}
-	defer rows.Close()
+	s.members = copied
+}
 
-	members := make(map[string]PeerInfo)
-	for rows.Next() {
-		var id, infoStr string
-		if err := rows.Scan(&id, &infoStr); err != nil {
-			return nil, err
-		}
-		var info PeerInfo
-		if err := json.Unmarshal([]byte(infoStr), &info); err != nil {
-			// Fallback if it was just a string (though it shouldn't be anymore)
-			info = PeerInfo{ShortName: "Unknown"}
-		}
+// GetMembers returns a snapshot of the in-memory membership map.
+func (s *Store) GetMembers() (map[string]PeerInfo, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	members := make(map[string]PeerInfo, len(s.members))
+	for id, info := range s.members {
 		members[id] = info
 	}
 	return members, nil
@@ -511,6 +498,12 @@ func (s *Store) CommitKV(key string, value []byte, valType string, version uint6
 			Type:    valType,
 			Version: version,
 			Deleted: deleted,
+		}
+		if key == constants.PeersKey && len(value) > 0 {
+			var peers map[string]PeerInfo
+			if err := json.Unmarshal(value, &peers); err == nil {
+				s.members = peers
+			}
 		}
 		return nil
 	}
@@ -600,14 +593,7 @@ type KVEntry struct {
 	Deleted bool
 }
 
-// GetAllKVs retrieves all non-deleted entries from the Key-Value store.
-func (s *Store) GetAllKVs() ([]KVEntry, error) {
-	rows, err := s.db.Query("SELECT key, value, type, version, deleted FROM kv_store WHERE deleted = FALSE ORDER BY key")
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
+func scanKVRows(rows *sql.Rows) ([]KVEntry, error) {
 	var entries []KVEntry
 	for rows.Next() {
 		var e KVEntry
@@ -620,6 +606,21 @@ func (s *Store) GetAllKVs() ([]KVEntry, error) {
 		}
 		entries = append(entries, e)
 	}
+	return entries, rows.Err()
+}
+
+// GetAllKVs retrieves all non-deleted entries from the Key-Value store.
+func (s *Store) GetAllKVs() ([]KVEntry, error) {
+	rows, err := s.db.Query("SELECT key, value, type, version, deleted FROM kv_store WHERE deleted = FALSE ORDER BY key")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	entries, err := scanKVRows(rows)
+	if err != nil {
+		return nil, err
+	}
 
 	// Add in-memory internal KVs
 	s.mu.RLock()
@@ -630,7 +631,6 @@ func (s *Store) GetAllKVs() ([]KVEntry, error) {
 	}
 	s.mu.RUnlock()
 
-	// Sort the merged entries by key
 	sort.Slice(entries, func(i, j int) bool {
 		return entries[i].Key < entries[j].Key
 	})
@@ -659,17 +659,9 @@ func (s *Store) GetKVsByPrefix(prefix string) ([]KVEntry, error) {
 	}
 	defer rows.Close()
 
-	var entries []KVEntry
-	for rows.Next() {
-		var e KVEntry
-		var pn sql.NullInt64
-		if err := rows.Scan(&e.Key, &e.Value, &e.Type, &pn, &e.Deleted); err != nil {
-			return nil, err
-		}
-		if pn.Valid {
-			e.Version = uint64(pn.Int64)
-		}
-		entries = append(entries, e)
+	entries, err := scanKVRows(rows)
+	if err != nil {
+		return nil, err
 	}
 
 	// Add in-memory internal KVs that match the prefix

@@ -440,29 +440,7 @@ func (c *Cell) ApplyMembershipChange(value []byte) {
 		glog.Errorf("Cell(%s): Failed to unmarshal membership map: %v", c.agentID, err)
 		return
 	}
-
-	// Current membership in DB
-	currentMembers, err := c.store.GetMembers()
-	if err != nil {
-		glog.Errorf("Cell(%s): Failed to get current members from DB: %v", c.agentID, err)
-		return
-	}
-
-	// Delete members that are not in the new map
-	for id := range currentMembers {
-		if _, ok := peers[id]; !ok {
-			if err := c.store.RemoveMember(id); err != nil {
-				glog.Errorf("Cell(%s): Failed to remove member %s from DB: %v", c.agentID, id, err)
-			}
-		}
-	}
-
-	// Add/Update members
-	for id, info := range peers {
-		if err := c.store.AddMember(id, info); err != nil {
-			glog.Errorf("Cell(%s): Failed to add member %s to DB: %v", c.agentID, id, err)
-		}
-	}
+	c.store.SetMembers(peers)
 }
 
 func (c *Cell) refreshPeers(ctx context.Context) {
