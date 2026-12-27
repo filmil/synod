@@ -273,9 +273,10 @@ const (
 
 // HTTPServer provides a web dashboard for inspecting agent state and issuing commands.
 type HTTPServer struct {
-	store *state.Store
-	cell  *paxos.Cell
-	addr  string
+	store   *state.Store
+	cell    *paxos.Cell
+	userAPI *userapi.UserAPI
+	addr    string
 
 	mu              sync.Mutex
 	ongoingRequests []OngoingRequest
@@ -287,6 +288,7 @@ func NewHTTPServer(addr string, store *state.Store, cell *paxos.Cell) *HTTPServe
 		addr:            addr,
 		store:           store,
 		cell:            cell,
+		userAPI:         userapi.New(cell),
 		ongoingRequests: []OngoingRequest{},
 	}
 }
@@ -416,6 +418,14 @@ func (s *HTTPServer) prepareBaseData(title, activeNav string) (BaseData, error) 
 	}, nil
 }
 
+func renderHTTPLink(rawURL string) template.HTML {
+	if rawURL == "" {
+		return `<span class="text-muted">N/A</span>`
+	}
+	return template.HTML(fmt.Sprintf(`<a href="%s" class="text-decoration-none" target="_blank">%s</a>`,
+		html.EscapeString(sanitizeURL(rawURL)), html.EscapeString(rawURL)))
+}
+
 func (s *HTTPServer) prepareParticipants(members map[string]state.PeerInfo, selfID string) []Participant {
 	var ids []string
 	for id := range members {
@@ -425,19 +435,13 @@ func (s *HTTPServer) prepareParticipants(members map[string]state.PeerInfo, self
 
 	var participants []Participant
 	for _, id := range ids {
-		idWrapped := fmt.Sprintf(`<div style="white-space: pre-wrap; font-family: monospace; word-break: break-all;">%s</div>`, html.EscapeString(wrapString(id, 40)))
+		idWrapped := string(renderWrapped(id, 40))
 		label := idWrapped
 		if id == selfID {
-			label = fmt.Sprintf("%s <span class=\"badge bg-secondary\">self</span>", idWrapped)
+			label = fmt.Sprintf(`%s <span class="badge bg-secondary">self</span>`, idWrapped)
 		}
 		info := members[id]
 
-		httpLink := ""
-		if info.HTTPURL != "" {
-			httpLink = fmt.Sprintf("<a href=\"%s\" class=\"text-decoration-none\" target=\"_blank\">%s</a>", html.EscapeString(sanitizeURL(info.HTTPURL)), html.EscapeString(info.HTTPURL))
-		} else {
-			httpLink = "<span class=\"text-muted\">N/A</span>"
-		}
 		grpcAddr := info.GRPCAddr
 		if grpcAddr == "" {
 			grpcAddr = "unknown"
@@ -446,7 +450,7 @@ func (s *HTTPServer) prepareParticipants(members map[string]state.PeerInfo, self
 			IDLabel:   template.HTML(label),
 			ShortName: info.ShortName,
 			GRPCAddr:  grpcAddr,
-			HTTPLink:  template.HTML(httpLink),
+			HTTPLink:  renderHTTPLink(info.HTTPURL),
 		})
 	}
 	return participants
@@ -479,7 +483,7 @@ func (s *HTTPServer) handleIndex(w http.ResponseWriter, r *http.Request) {
 
 	data := IndexData{
 		BaseData:     base,
-		AgentID:      template.HTML(fmt.Sprintf(`<div style="white-space: pre-wrap; font-family: monospace; word-break: break-all;">%s</div>`, html.EscapeString(wrapString(agentID, 40)))),
+		AgentID:      renderWrapped(agentID, 40),
 		KeysCount:    len(kvs),
 		Participants: s.prepareParticipants(members, agentID),
 	}
@@ -613,12 +617,6 @@ func (s *HTTPServer) handlePeers(w http.ResponseWriter, r *http.Request) {
 		}
 		grpcURL := fmt.Sprintf("grpc://%s", grpcAddr)
 
-		httpLink := ""
-		if info.HTTPURL != "" {
-			httpLink = fmt.Sprintf("<a href=\"%s\" class=\"text-decoration-none\" target=\"_blank\">%s</a>", html.EscapeString(sanitizeURL(info.HTTPURL)), html.EscapeString(info.HTTPURL))
-		} else {
-			httpLink = "<span class=\"text-muted\">N/A</span>"
-		}
 		certPEM := ""
 		if len(info.Certificate) > 0 {
 			if cert, err := identity.UnmarshalCertificate(info.Certificate); err == nil {
@@ -630,7 +628,7 @@ func (s *HTTPServer) handlePeers(w http.ResponseWriter, r *http.Request) {
 			ID:       id,
 			Name:     info.ShortName,
 			GRPCURL:  grpcURL,
-			HTTPLink: template.HTML(httpLink),
+			HTTPLink: renderHTTPLink(info.HTTPURL),
 			HasCert:  len(info.Certificate) > 0,
 			CertPEM:  certPEM,
 		})
@@ -658,7 +656,7 @@ func (s *HTTPServer) handleStore(w http.ResponseWriter, r *http.Request) {
 
 	for _, kv := range kvs {
 		data.KVs = append(data.KVs, KV{
-			Key:     template.HTML(fmt.Sprintf(`<div style="white-space: pre-wrap; font-family: monospace; word-break: break-all;">%s</div>`, html.EscapeString(wrapString(kv.Key, 40)))),
+			Key:     renderWrapped(kv.Key, 40),
 			Value:   template.HTML(maybeJSONToTable(kv.Value)),
 			Type:    kv.Type,
 			Version: kv.Version,
@@ -797,17 +795,39 @@ func (s *HTTPServer) handleUserAPI(w http.ResponseWriter, r *http.Request) {
 	s.renderPage(w, "userapi.html", data)
 }
 
+// runUserAPIOp wraps the common POST validation, ongoing request tracking,
+// timeout context, and redirect handling for User API dashboard endpoints.
+func (s *HTTPServer) runUserAPIOp(
+	w http.ResponseWriter,
+	r *http.Request,
+	opName, key string,
+	fn func(ctx context.Context) (param, paramVal, summary string, err error),
+) {
+	reqID := s.addOngoingRequest(opName, key)
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	defer cancel()
+
+	param, paramVal, summary, err := fn(ctx)
+	if err != nil {
+		s.completeOngoingRequest(reqID, false, err.Error())
+		http.Redirect(w, r, "/userapi?error="+url.QueryEscape(err.Error()), http.StatusSeeOther)
+		return
+	}
+	s.completeOngoingRequest(reqID, true, summary)
+	if param == "" {
+		http.Redirect(w, r, "/userapi?success=true", http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/userapi?"+param+"="+url.QueryEscape(paramVal), http.StatusSeeOther)
+}
+
 func (s *HTTPServer) handleUserAPIRead(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/userapi", http.StatusSeeOther)
 		return
 	}
-
 	key := r.FormValue("key")
 	qStr := r.FormValue("quorum")
-
-	reqID := s.addOngoingRequest("Read ("+qStr+")", key)
-
 	quorum := paxosv1.ReadQuorum_READ_QUORUM_UNSPECIFIED
 	switch qStr {
 	case "LOCAL":
@@ -818,28 +838,17 @@ func (s *HTTPServer) handleUserAPIRead(w http.ResponseWriter, r *http.Request) {
 		quorum = paxosv1.ReadQuorum_READ_QUORUM_ALL
 	}
 
-	// 2 minute timeout
-	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
-	defer cancel()
-
-	userAPI := userapi.New(s.cell)
-	resp, err := userAPI.Read(ctx, key, quorum)
-
-	if err != nil {
-		s.completeOngoingRequest(reqID, false, err.Error())
-		http.Redirect(w, r, "/userapi?error="+url.QueryEscape(err.Error()), http.StatusSeeOther)
-		return
-	}
-
-	if resp == nil || resp.Value == nil {
-		s.completeOngoingRequest(reqID, false, "key not found")
-		http.Redirect(w, r, "/userapi?error="+url.QueryEscape("key not found"), http.StatusSeeOther)
-		return
-	}
-
-	resStr := string(resp.Value)
-	s.completeOngoingRequest(reqID, true, resStr)
-	http.Redirect(w, r, "/userapi?result="+url.QueryEscape(resStr), http.StatusSeeOther)
+	s.runUserAPIOp(w, r, "Read ("+qStr+")", key, func(ctx context.Context) (string, string, string, error) {
+		resp, err := s.userAPI.Read(ctx, key, quorum)
+		if err != nil {
+			return "", "", "", err
+		}
+		if resp == nil || resp.Value == nil {
+			return "", "", "", fmt.Errorf("key not found")
+		}
+		resStr := string(resp.Value)
+		return "result", resStr, resStr, nil
+	})
 }
 
 func (s *HTTPServer) handleUserAPIReadPrefix(w http.ResponseWriter, r *http.Request) {
@@ -847,52 +856,30 @@ func (s *HTTPServer) handleUserAPIReadPrefix(w http.ResponseWriter, r *http.Requ
 		http.Redirect(w, r, "/userapi", http.StatusSeeOther)
 		return
 	}
-
 	prefix := r.FormValue("prefix")
-	reqID := s.addOngoingRequest("ReadPrefix", prefix)
 
-	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
-	defer cancel()
-
-	userAPI := userapi.New(s.cell)
-	resp, err := userAPI.ReadPrefix(ctx, prefix)
-
-	if err != nil {
-		s.completeOngoingRequest(reqID, false, err.Error())
-		http.Redirect(w, r, "/userapi?error="+url.QueryEscape(err.Error()), http.StatusSeeOther)
-		return
-	}
-
-	if len(resp.Entries) == 0 {
-		s.completeOngoingRequest(reqID, true, "no keys found")
-		http.Redirect(w, r, "/userapi?prefix_result="+url.QueryEscape("No keys found with this prefix."), http.StatusSeeOther)
-		return
-	}
-
-	// Format results as JSON. Using a dedicated struct with string values
-	// ensures that the dashboard correctly escapes any HTML content
-	// when it is later unmarshaled and rendered.
-	type PrefixResEntry struct {
-		Key   string `json:"key"`
-		Value string `json:"value"`
-	}
-	var resEntries []PrefixResEntry
-	for _, e := range resp.Entries {
-		resEntries = append(resEntries, PrefixResEntry{
-			Key:   e.Key,
-			Value: string(e.Value),
-		})
-	}
-
-	jsonBytes, err := json.Marshal(resEntries)
-	if err != nil {
-		s.completeOngoingRequest(reqID, false, err.Error())
-		http.Redirect(w, r, "/userapi?error="+url.QueryEscape("failed to encode result"), http.StatusSeeOther)
-		return
-	}
-
-	s.completeOngoingRequest(reqID, true, fmt.Sprintf("found %d entries", len(resp.Entries)))
-	http.Redirect(w, r, "/userapi?prefix_result="+url.QueryEscape(string(jsonBytes)), http.StatusSeeOther)
+	s.runUserAPIOp(w, r, "ReadPrefix", prefix, func(ctx context.Context) (string, string, string, error) {
+		resp, err := s.userAPI.ReadPrefix(ctx, prefix)
+		if err != nil {
+			return "", "", "", err
+		}
+		if len(resp.Entries) == 0 {
+			return "prefix_result", "No keys found with this prefix.", "no keys found", nil
+		}
+		type PrefixResEntry struct {
+			Key   string `json:"key"`
+			Value string `json:"value"`
+		}
+		resEntries := make([]PrefixResEntry, 0, len(resp.Entries))
+		for _, e := range resp.Entries {
+			resEntries = append(resEntries, PrefixResEntry{Key: e.Key, Value: string(e.Value)})
+		}
+		jsonBytes, err := json.Marshal(resEntries)
+		if err != nil {
+			return "", "", "", fmt.Errorf("failed to encode result")
+		}
+		return "prefix_result", string(jsonBytes), fmt.Sprintf("found %d entries", len(resp.Entries)), nil
+	})
 }
 
 func (s *HTTPServer) handleUserAPIWrite(w http.ResponseWriter, r *http.Request) {
@@ -900,33 +887,20 @@ func (s *HTTPServer) handleUserAPIWrite(w http.ResponseWriter, r *http.Request) 
 		http.Redirect(w, r, "/userapi", http.StatusSeeOther)
 		return
 	}
-
 	key := r.FormValue("key")
 	oldVal := r.FormValue("old_value")
 	newVal := r.FormValue("new_value")
 
-	reqID := s.addOngoingRequest("CompareAndWrite", key)
-
-	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
-	defer cancel()
-
-	userAPI := userapi.New(s.cell)
-	resp, err := userAPI.CompareAndWrite(ctx, key, []byte(oldVal), []byte(newVal), paxos.QuorumMajority)
-
-	if err != nil {
-		s.completeOngoingRequest(reqID, false, err.Error())
-		http.Redirect(w, r, "/userapi?error="+url.QueryEscape(err.Error()), http.StatusSeeOther)
-		return
-	}
-
-	if !resp.Success {
-		s.completeOngoingRequest(reqID, false, resp.Message)
-		http.Redirect(w, r, "/userapi?error="+url.QueryEscape(resp.Message), http.StatusSeeOther)
-		return
-	}
-
-	s.completeOngoingRequest(reqID, true, "Success (Version "+strconv.FormatUint(resp.Version, 10)+")")
-	http.Redirect(w, r, "/userapi?success=true", http.StatusSeeOther)
+	s.runUserAPIOp(w, r, "CompareAndWrite", key, func(ctx context.Context) (string, string, string, error) {
+		resp, err := s.userAPI.CompareAndWrite(ctx, key, []byte(oldVal), []byte(newVal), paxos.QuorumMajority)
+		if err != nil {
+			return "", "", "", err
+		}
+		if !resp.Success {
+			return "", "", "", fmt.Errorf("%s", resp.Message)
+		}
+		return "", "", "Success (Version " + strconv.FormatUint(resp.Version, 10) + ")", nil
+	})
 }
 
 func (s *HTTPServer) handleUserAPILockAcquire(w http.ResponseWriter, r *http.Request) {
@@ -935,32 +909,22 @@ func (s *HTTPServer) handleUserAPILockAcquire(w http.ResponseWriter, r *http.Req
 		return
 	}
 	keyPath := r.FormValue("key_path")
-	durationStr := r.FormValue("duration")
-	dur, err := strconv.ParseInt(durationStr, 10, 64)
+	dur, err := strconv.ParseInt(r.FormValue("duration"), 10, 64)
 	if err != nil {
 		http.Redirect(w, r, "/userapi?error="+url.QueryEscape("invalid duration format"), http.StatusSeeOther)
 		return
 	}
 
-	reqID := s.addOngoingRequest("AcquireLock", keyPath)
-
-	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
-	defer cancel()
-
-	userAPI := userapi.New(s.cell)
-	resp, err := userAPI.AcquireLock(ctx, &paxosv1.AcquireLockRequest{KeyPath: keyPath, DurationMs: dur})
-	if err != nil {
-		s.completeOngoingRequest(reqID, false, err.Error())
-		http.Redirect(w, r, "/userapi?error="+url.QueryEscape(err.Error()), http.StatusSeeOther)
-		return
-	}
-	if !resp.Success {
-		s.completeOngoingRequest(reqID, false, resp.Message)
-		http.Redirect(w, r, "/userapi?error="+url.QueryEscape(resp.Message), http.StatusSeeOther)
-		return
-	}
-	s.completeOngoingRequest(reqID, true, "Lock Acquired")
-	http.Redirect(w, r, "/userapi?success=true", http.StatusSeeOther)
+	s.runUserAPIOp(w, r, "AcquireLock", keyPath, func(ctx context.Context) (string, string, string, error) {
+		resp, err := s.userAPI.AcquireLock(ctx, &paxosv1.AcquireLockRequest{KeyPath: keyPath, DurationMs: dur})
+		if err != nil {
+			return "", "", "", err
+		}
+		if !resp.Success {
+			return "", "", "", fmt.Errorf("%s", resp.Message)
+		}
+		return "", "", "Lock Acquired", nil
+	})
 }
 
 func (s *HTTPServer) handleUserAPILockRelease(w http.ResponseWriter, r *http.Request) {
@@ -970,25 +934,16 @@ func (s *HTTPServer) handleUserAPILockRelease(w http.ResponseWriter, r *http.Req
 	}
 	keyPath := r.FormValue("key_path")
 
-	reqID := s.addOngoingRequest("ReleaseLock", keyPath)
-
-	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
-	defer cancel()
-
-	userAPI := userapi.New(s.cell)
-	resp, err := userAPI.ReleaseLock(ctx, &paxosv1.ReleaseLockRequest{KeyPath: keyPath})
-	if err != nil {
-		s.completeOngoingRequest(reqID, false, err.Error())
-		http.Redirect(w, r, "/userapi?error="+url.QueryEscape(err.Error()), http.StatusSeeOther)
-		return
-	}
-	if !resp.Success {
-		s.completeOngoingRequest(reqID, false, resp.Message)
-		http.Redirect(w, r, "/userapi?error="+url.QueryEscape(resp.Message), http.StatusSeeOther)
-		return
-	}
-	s.completeOngoingRequest(reqID, true, "Lock Released")
-	http.Redirect(w, r, "/userapi?success=true", http.StatusSeeOther)
+	s.runUserAPIOp(w, r, "ReleaseLock", keyPath, func(ctx context.Context) (string, string, string, error) {
+		resp, err := s.userAPI.ReleaseLock(ctx, &paxosv1.ReleaseLockRequest{KeyPath: keyPath})
+		if err != nil {
+			return "", "", "", err
+		}
+		if !resp.Success {
+			return "", "", "", fmt.Errorf("%s", resp.Message)
+		}
+		return "", "", "Lock Released", nil
+	})
 }
 
 func (s *HTTPServer) handleUserAPILockRenew(w http.ResponseWriter, r *http.Request) {
@@ -997,32 +952,22 @@ func (s *HTTPServer) handleUserAPILockRenew(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	keyPath := r.FormValue("key_path")
-	durationStr := r.FormValue("duration")
-	dur, err := strconv.ParseInt(durationStr, 10, 64)
+	dur, err := strconv.ParseInt(r.FormValue("duration"), 10, 64)
 	if err != nil {
 		http.Redirect(w, r, "/userapi?error="+url.QueryEscape("invalid duration format"), http.StatusSeeOther)
 		return
 	}
 
-	reqID := s.addOngoingRequest("RenewLock", keyPath)
-
-	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
-	defer cancel()
-
-	userAPI := userapi.New(s.cell)
-	resp, err := userAPI.RenewLock(ctx, &paxosv1.RenewLockRequest{KeyPath: keyPath, DurationMs: dur})
-	if err != nil {
-		s.completeOngoingRequest(reqID, false, err.Error())
-		http.Redirect(w, r, "/userapi?error="+url.QueryEscape(err.Error()), http.StatusSeeOther)
-		return
-	}
-	if !resp.Success {
-		s.completeOngoingRequest(reqID, false, resp.Message)
-		http.Redirect(w, r, "/userapi?error="+url.QueryEscape(resp.Message), http.StatusSeeOther)
-		return
-	}
-	s.completeOngoingRequest(reqID, true, "Lock Renewed")
-	http.Redirect(w, r, "/userapi?success=true", http.StatusSeeOther)
+	s.runUserAPIOp(w, r, "RenewLock", keyPath, func(ctx context.Context) (string, string, string, error) {
+		resp, err := s.userAPI.RenewLock(ctx, &paxosv1.RenewLockRequest{KeyPath: keyPath, DurationMs: dur})
+		if err != nil {
+			return "", "", "", err
+		}
+		if !resp.Success {
+			return "", "", "", fmt.Errorf("%s", resp.Message)
+		}
+		return "", "", "Lock Renewed", nil
+	})
 }
 
 // maybeJSONToTable attempts to parse a string/byte slice as JSON.
@@ -1193,25 +1138,14 @@ func (s *HTTPServer) handleUserAPIShutdown(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	reqID := s.addOngoingRequest("Shutdown", "node")
-	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
-	defer cancel()
-
-	userAPI := userapi.New(s.cell)
-	resp, err := userAPI.Shutdown(ctx, &paxosv1.ShutdownRequest{})
-
-	if err != nil {
-		s.completeOngoingRequest(reqID, false, err.Error())
-		http.Redirect(w, r, "/userapi?error="+url.QueryEscape(err.Error()), http.StatusSeeOther)
-		return
-	}
-
-	if !resp.Success {
-		s.completeOngoingRequest(reqID, false, resp.Message)
-		http.Redirect(w, r, "/userapi?error="+url.QueryEscape(resp.Message), http.StatusSeeOther)
-		return
-	}
-
-	s.completeOngoingRequest(reqID, true, resp.Message)
-	http.Redirect(w, r, "/userapi?success=true", http.StatusSeeOther)
+	s.runUserAPIOp(w, r, "Shutdown", "node", func(ctx context.Context) (string, string, string, error) {
+		resp, err := s.userAPI.Shutdown(ctx, &paxosv1.ShutdownRequest{})
+		if err != nil {
+			return "", "", "", err
+		}
+		if !resp.Success {
+			return "", "", "", fmt.Errorf("%s", resp.Message)
+		}
+		return "", "", resp.Message, nil
+	})
 }
