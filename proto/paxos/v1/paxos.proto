@@ -101,6 +101,9 @@ service UserService {
 
   // Shut down the node.
   rpc Shutdown(ShutdownRequest) returns (ShutdownResponse) {}
+
+  // Watch streams updates for keys matching a prefix with version > since_version.
+  rpc Watch(WatchRequest) returns (stream WatchEvent) {}
 }
 
 // ReadQuorum defines the consistency level required for a read operation.
@@ -459,4 +462,23 @@ message ReadPrefixResponse {
   repeated ReadResponse entries = 1;
   // Authentication information.
   Authentication auth = 2;
+}
+
+// WatchRequest subscribes to updates for keys matching prefix.
+message WatchRequest {
+  // The absolute Unix path prefix to watch (e.g., "/tns/" or "/cells/").
+  string prefix = 1;
+  // Only emit initial entries with version strictly greater than since_version.
+  uint64 since_version = 2;
+  // Authentication information.
+  Authentication auth = 3;
+}
+
+// WatchEvent notifies a subscriber that a key matching the watched prefix changed.
+message WatchEvent {
+  string key = 1;
+  bytes value = 2;
+  string type = 3;
+  uint64 version = 4;
+  bool deleted = 5;
 }

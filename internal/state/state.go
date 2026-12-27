@@ -59,6 +59,16 @@ type Store struct {
 
 	// Identity of the agent
 	ident *identity.Identity
+
+	// In-memory pub/sub watchers for Watch RPC
+	watchMu       sync.Mutex
+	nextWatcherID uint64
+	watchers      map[uint64]*kvWatcher
+}
+
+type kvWatcher struct {
+	prefix string
+	ch     chan KVEntry
 }
 
 type acceptorState struct {
@@ -97,6 +107,7 @@ func NewStore(stateDir string) (*Store, error) {
 		internalKVs:           make(map[string]KVEntry),
 		internalAcceptorState: make(map[string]acceptorState),
 		members:               make(map[string]PeerInfo),
+		watchers:              make(map[uint64]*kvWatcher),
 	}
 	if err := s.init(); err != nil {
 		db.Close()
@@ -482,6 +493,43 @@ func (s *Store) GetMembers() (map[string]PeerInfo, error) {
 	return members, nil
 }
 
+// Subscribe registers a watcher for committed KV updates matching prefix.
+// The returned cancel function unsubscribes and closes the channel.
+func (s *Store) Subscribe(prefix string) (<-chan KVEntry, func()) {
+	s.watchMu.Lock()
+	defer s.watchMu.Unlock()
+	id := s.nextWatcherID
+	s.nextWatcherID++
+	w := &kvWatcher{
+		prefix: prefix,
+		ch:     make(chan KVEntry, 64),
+	}
+	s.watchers[id] = w
+	unsub := func() {
+		s.watchMu.Lock()
+		defer s.watchMu.Unlock()
+		if existing, ok := s.watchers[id]; ok {
+			delete(s.watchers, id)
+			close(existing.ch)
+		}
+	}
+	return w.ch, unsub
+}
+
+func (s *Store) notifyWatchers(entry KVEntry) {
+	s.watchMu.Lock()
+	defer s.watchMu.Unlock()
+	for _, w := range s.watchers {
+		if strings.HasPrefix(entry.Key, w.prefix) {
+			select {
+			case w.ch <- entry:
+			default:
+				glog.Warningf("Store: dropping watch event for %s (slow subscriber on %s)", entry.Key, w.prefix)
+			}
+		}
+	}
+}
+
 // CommitKV saves a value to the Key-Value store after consensus is reached.
 // If the value is empty, the entry is marked as deleted.
 func (s *Store) CommitKV(key string, value []byte, valType string, version uint64) error {
@@ -489,22 +537,24 @@ func (s *Store) CommitKV(key string, value []byte, valType string, version uint6
 		return err
 	}
 	deleted := len(value) == 0
+	entry := KVEntry{
+		Key:     key,
+		Value:   append([]byte(nil), value...),
+		Type:    valType,
+		Version: version,
+		Deleted: deleted,
+	}
 	if strings.HasPrefix(key, "/_internal") {
 		s.mu.Lock()
-		defer s.mu.Unlock()
-		s.internalKVs[key] = KVEntry{
-			Key:     key,
-			Value:   value,
-			Type:    valType,
-			Version: version,
-			Deleted: deleted,
-		}
+		s.internalKVs[key] = entry
 		if key == constants.PeersKey && len(value) > 0 {
 			var peers map[string]PeerInfo
 			if err := json.Unmarshal(value, &peers); err == nil {
 				s.members = peers
 			}
 		}
+		s.mu.Unlock()
+		s.notifyWatchers(entry)
 		return nil
 	}
 
@@ -519,6 +569,7 @@ func (s *Store) CommitKV(key string, value []byte, valType string, version uint6
 	if err != nil {
 		return fmt.Errorf("failed to commit KV: %w", err)
 	}
+	s.notifyWatchers(entry)
 	return nil
 }
 

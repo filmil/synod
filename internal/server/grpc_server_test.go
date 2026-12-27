@@ -12,6 +12,7 @@ import (
 	"github.com/filmil/synod/internal/state"
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 )
 
 func setupTestGRPCServer(t *testing.T) (string, *state.Store, *paxos.Acceptor, *paxos.Cell, func()) {
@@ -119,5 +120,64 @@ func TestAuthInterceptor_VerifiesAndSigns(t *testing.T) {
 	}
 	if ok, err := identity.VerifyAuthenticated(resp); err != nil || !ok {
 		t.Fatalf("expected signed response to verify, got ok=%v err=%v", ok, err)
+	}
+}
+
+type fakeWatchStream struct {
+	ctx    context.Context
+	events []*paxosv1.WatchEvent
+	notify chan struct{}
+}
+
+func (f *fakeWatchStream) Send(ev *paxosv1.WatchEvent) error {
+	f.events = append(f.events, ev)
+	select {
+	case f.notify <- struct{}{}:
+	default:
+	}
+	return nil
+}
+func (f *fakeWatchStream) SetHeader(metadata.MD) error  { return nil }
+func (f *fakeWatchStream) SendHeader(metadata.MD) error { return nil }
+func (f *fakeWatchStream) SetTrailer(metadata.MD)       {}
+func (f *fakeWatchStream) Context() context.Context     { return f.ctx }
+func (f *fakeWatchStream) SendMsg(any) error            { return nil }
+func (f *fakeWatchStream) RecvMsg(any) error            { return nil }
+
+func TestWatchStreamsInitialAndLiveUpdates(t *testing.T) {
+	agentID, store, acceptor, cell, cleanup := setupTestGRPCServer(t)
+	defer cleanup()
+
+	ident, _ := store.GetIdentity("")
+	srv := NewPaxosServer(agentID, ident, store, acceptor, cell)
+
+	if err := store.CommitKV("/tns/c1/u/j/0", []byte("10.0.0.1:1000"), "data", 1); err != nil {
+		t.Fatalf("CommitKV failed: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	stream := &fakeWatchStream{ctx: ctx, notify: make(chan struct{}, 4)}
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Watch(&paxosv1.WatchRequest{Prefix: "/tns/", SinceVersion: 0}, stream)
+	}()
+
+	<-stream.notify
+	if err := store.CommitKV("/tns/c1/u/j/1", []byte("10.0.0.2:1001"), "data", 1); err != nil {
+		t.Fatalf("CommitKV live failed: %v", err)
+	}
+	<-stream.notify
+	cancel()
+
+	if err := <-done; err != nil {
+		t.Fatalf("Watch returned error: %v", err)
+	}
+	if len(stream.events) != 2 {
+		t.Fatalf("expected 2 watch events, got %d", len(stream.events))
+	}
+	if stream.events[0].Key != "/tns/c1/u/j/0" || stream.events[1].Key != "/tns/c1/u/j/1" {
+		t.Fatalf("unexpected event keys: %+v", stream.events)
 	}
 }

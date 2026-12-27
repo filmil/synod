@@ -188,6 +188,62 @@ func (s *PaxosServer) Shutdown(ctx context.Context, req *paxosv1.ShutdownRequest
 	return s.userAPI.Shutdown(ctx, req)
 }
 
+// Watch streams updates for all keys matching req.Prefix with version > req.SinceVersion.
+func (s *PaxosServer) Watch(req *paxosv1.WatchRequest, stream paxosv1.UserService_WatchServer) error {
+	if err := state.ValidateKey(req.Prefix); err != nil {
+		return err
+	}
+
+	ch, unsub := s.store.Subscribe(req.Prefix)
+	defer unsub()
+
+	lastSent := make(map[string]uint64)
+	entries, err := s.store.GetKVsByPrefix(req.Prefix)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if e.Version <= req.SinceVersion {
+			continue
+		}
+		if err := stream.Send(&paxosv1.WatchEvent{
+			Key:     e.Key,
+			Value:   e.Value,
+			Type:    e.Type,
+			Version: e.Version,
+			Deleted: e.Deleted,
+		}); err != nil {
+			return err
+		}
+		lastSent[e.Key] = e.Version
+	}
+
+	ctx := stream.Context()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case ev, ok := <-ch:
+			if !ok {
+				return nil
+			}
+			if prev, seen := lastSent[ev.Key]; seen && ev.Version <= prev {
+				continue
+			}
+			if err := stream.Send(&paxosv1.WatchEvent{
+				Key:     ev.Key,
+				Value:   ev.Value,
+				Type:    ev.Type,
+				Version: ev.Version,
+				Deleted: ev.Deleted,
+			}); err != nil {
+				return err
+			}
+			lastSent[ev.Key] = ev.Version
+		}
+	}
+}
+
 func timeoutInterceptor(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 	ctx, cancel := context.WithTimeout(ctx, 1*time.Minute)
 	defer cancel()

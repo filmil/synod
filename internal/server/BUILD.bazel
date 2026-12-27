@@ -44,5 +44,6 @@ go_test(
     deps = [
         "//internal/paxos",
         "//internal/state",
+        "@org_golang_google_grpc//metadata",
     ],
 )
