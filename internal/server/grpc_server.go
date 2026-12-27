@@ -85,16 +85,7 @@ func (s *PaxosServer) JoinCluster(ctx context.Context, req *paxosv1.JoinClusterR
 
 // Sync returns the highest known version numbers for all keys in the local store.
 func (s *PaxosServer) Sync(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
-	members, err := s.store.GetMembers()
-	if err == nil {
-		if info, ok := members[req.AgentId]; ok {
-			if info.GRPCAddr != req.HostPort || info.HTTPURL != req.HttpUrl {
-				info.GRPCAddr = req.HostPort
-				info.HTTPURL = req.HttpUrl
-				s.cell.ProposeMembership(context.Background(), req.AgentId, info)
-			}
-		}
-	}
+	s.cell.UpdatePeerEndpoint(req.AgentId, req.HostPort, req.HttpUrl)
 
 	keys, err := s.cell.GetSyncState()
 	if err != nil {
@@ -122,21 +113,14 @@ func (s *PaxosServer) GetKVEntry(ctx context.Context, req *paxosv1.GetKVEntryReq
 
 // Ping responds to a liveness check and exchanges endpoint information.
 func (s *PaxosServer) Ping(ctx context.Context, req *paxosv1.PingRequest) (*paxosv1.PingResponse, error) {
-	members, err := s.store.GetMembers()
-	if err == nil {
-		if info, ok := members[req.AgentId]; ok {
-			if info.GRPCAddr != req.HostPort || info.HTTPURL != req.HttpUrl {
-				info.GRPCAddr = req.HostPort
-				info.HTTPURL = req.HttpUrl
-				s.cell.ProposeMembership(context.Background(), req.AgentId, info)
-			}
-		}
-	}
+	s.cell.UpdatePeerEndpoint(req.AgentId, req.HostPort, req.HttpUrl)
 
 	var grpcAddr, httpUrl string
-	if selfInfo, ok := members[s.agentID]; ok {
-		grpcAddr = selfInfo.GRPCAddr
-		httpUrl = selfInfo.HTTPURL
+	if members, err := s.store.GetMembers(); err == nil {
+		if selfInfo, ok := members[s.agentID]; ok {
+			grpcAddr = selfInfo.GRPCAddr
+			httpUrl = selfInfo.HTTPURL
+		}
 	}
 
 	return &paxosv1.PingResponse{

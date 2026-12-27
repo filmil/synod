@@ -75,15 +75,7 @@ func (p *Proposer) Propose(ctx context.Context, key string, value []byte, qt Quo
 			highestPromised = resp.HighestPromisedId.Number
 		}
 	}
-
-	if highestPromised >= p.nextNum {
-		p.mu.Lock()
-		if highestPromised >= p.nextNum {
-			p.nextNum = highestPromised + 1
-			glog.Infof("Proposer(%s): Fast-forwarded next proposal number to %d based on observed promises", p.agentID, p.nextNum)
-		}
-		p.mu.Unlock()
-	}
+	p.fastForwardNextNum(highestPromised, "promises")
 
 	if len(promises) < required {
 		glog.Warningf("Proposer(%s): Phase 1 failed for key %s: no quorum (got %d, need %d)", p.agentID, key, len(promises), required)
@@ -115,15 +107,7 @@ func (p *Proposer) Propose(ctx context.Context, key string, value []byte, qt Quo
 			highestPromised = resp.HighestPromisedId.Number
 		}
 	}
-
-	if highestPromised >= p.nextNum {
-		p.mu.Lock()
-		if highestPromised >= p.nextNum {
-			p.nextNum = highestPromised + 1
-			glog.Infof("Proposer(%s): Fast-forwarded next proposal number to %d based on observed accept rejections", p.agentID, p.nextNum)
-		}
-		p.mu.Unlock()
-	}
+	p.fastForwardNextNum(highestPromised, "accept rejections")
 
 	if len(accepts) < required {
 		glog.Warningf("Proposer(%s): Phase 2 failed for key %s: no quorum (got %d, need %d)", p.agentID, key, len(accepts), required)
@@ -132,6 +116,18 @@ func (p *Proposer) Propose(ctx context.Context, key string, value []byte, qt Quo
 
 	glog.Infof("Proposer(%s): Consensus reached for key %s", p.agentID, key)
 	return value, nil
+}
+
+func (p *Proposer) fastForwardNextNum(highestPromised uint64, phase string) {
+	if highestPromised == 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if highestPromised >= p.nextNum {
+		p.nextNum = highestPromised + 1
+		glog.Infof("Proposer(%s): Fast-forwarded next proposal number to %d based on observed %s", p.agentID, p.nextNum, phase)
+	}
 }
 
 func (p *Proposer) required(qt QuorumType) int {
