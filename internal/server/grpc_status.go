@@ -75,10 +75,7 @@ func (s *HTTPServer) handleGRPC(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *HTTPServer) renderGRPCStatus(w http.ResponseWriter, data GRPCStatusData) {
-	w.Header().Set("Content-Type", "text/html")
-	if err := templates.ExecuteTemplate(w, "grpc.html", data); err != nil {
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-	}
+	s.renderPage(w, "grpc.html", data)
 }
 
 func (s *HTTPServer) fetchGRPCServers(ctx context.Context, client grpc_channelz_v1.ChannelzClient) ([]GRPCServerData, error) {

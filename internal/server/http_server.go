@@ -51,7 +51,33 @@ type OngoingRequest struct {
 //go:embed templates/*.html
 var templateFS embed.FS
 
-var templates = template.Must(template.ParseFS(templateFS, "templates/*.html"))
+var pageTemplates = func() map[string]*template.Template {
+	pages := []string{
+		"command.html",
+		"grpc.html",
+		"index.html",
+		"messages.html",
+		"peers.html",
+		"store.html",
+		"system.html",
+		"userapi.html",
+	}
+	m := make(map[string]*template.Template, len(pages))
+	for _, p := range pages {
+		m[p] = template.Must(template.ParseFS(templateFS, "templates/layout.html", "templates/"+p))
+	}
+	return m
+}()
+
+var (
+	jsonMapTemplate         = template.Must(template.New("jsonMap").Parse(jsonMapTmpl))
+	jsonArrayTemplate       = template.Must(template.New("jsonArray").Parse(jsonArrayTmpl))
+	wrappedValueTemplate    = template.Must(template.New("wrapped").Parse(wrappedValueTmpl))
+	ptTableTemplate         = template.Must(template.New("ptTable").Parse(ptTableTmpl))
+	ongoingRequestsTemplate = template.Must(template.New("ongoing").Parse(ongoingRequestsTmpl))
+	prefixResultsTemplate   = template.Must(template.New("prefixRes").Parse(prefixResultsTmpl))
+	fallbackPlainTemplate   = template.Must(template.New("plain").Parse(fallbackPlainTmpl))
+)
 
 // HTTPServer provides a web dashboard for inspecting agent state and issuing commands.
 type BaseData struct {
@@ -379,6 +405,20 @@ func (s *HTTPServer) getConsensusMembers() (map[string]state.PeerInfo, error) {
 	return members, nil
 }
 
+func (s *HTTPServer) renderPage(w http.ResponseWriter, page string, data any) {
+	tmpl, ok := pageTemplates[page]
+	if !ok {
+		glog.Errorf("Unknown template %q", page)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html")
+	if err := tmpl.ExecuteTemplate(w, "layout.html", data); err != nil {
+		glog.Errorf("Template execution failed for %s: %v", page, err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+	}
+}
+
 func (s *HTTPServer) prepareBaseData(title, activeNav string) (BaseData, error) {
 	shortName, err := s.store.GetShortName()
 	if err != nil {
@@ -463,11 +503,7 @@ func (s *HTTPServer) handleIndex(w http.ResponseWriter, r *http.Request) {
 		data.AgentCert = string(identity.MarshalCertificate(ident.Certificate))
 	}
 
-	w.Header().Set("Content-Type", "text/html")
-	if err := templates.ExecuteTemplate(w, "index.html", data); err != nil {
-		glog.Errorf("Template execution failed: %v", err)
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-	}
+	s.renderPage(w, "index.html", data)
 }
 
 func (s *HTTPServer) handleMessages(w http.ResponseWriter, r *http.Request) {
@@ -549,11 +585,7 @@ func (s *HTTPServer) handleMessages(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	w.Header().Set("Content-Type", "text/html")
-	if err := templates.ExecuteTemplate(w, "messages.html", data); err != nil {
-		glog.Errorf("Template execution failed: %v", err)
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-	}
+	s.renderPage(w, "messages.html", data)
 }
 
 func (s *HTTPServer) handlePeers(w http.ResponseWriter, r *http.Request) {
@@ -619,11 +651,7 @@ func (s *HTTPServer) handlePeers(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	w.Header().Set("Content-Type", "text/html")
-	if err := templates.ExecuteTemplate(w, "peers.html", data); err != nil {
-		glog.Errorf("Template execution failed: %v", err)
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-	}
+	s.renderPage(w, "peers.html", data)
 }
 
 func (s *HTTPServer) handleStore(w http.ResponseWriter, r *http.Request) {
@@ -652,11 +680,7 @@ func (s *HTTPServer) handleStore(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	w.Header().Set("Content-Type", "text/html")
-	if err := templates.ExecuteTemplate(w, "store.html", data); err != nil {
-		glog.Errorf("Template execution failed: %v", err)
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-	}
+	s.renderPage(w, "store.html", data)
 }
 
 func (s *HTTPServer) handleCommand(w http.ResponseWriter, r *http.Request) {
@@ -701,11 +725,7 @@ func (s *HTTPServer) handleCommand(w http.ResponseWriter, r *http.Request) {
 		Value:    val,
 	}
 
-	w.Header().Set("Content-Type", "text/html")
-	if err := templates.ExecuteTemplate(w, "command.html", data); err != nil {
-		glog.Errorf("Template execution failed: %v", err)
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-	}
+	s.renderPage(w, "command.html", data)
 }
 
 func (s *HTTPServer) handleUserAPI(w http.ResponseWriter, r *http.Request) {
@@ -756,8 +776,7 @@ func (s *HTTPServer) handleUserAPI(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 		var sb strings.Builder
-		t := template.Must(template.New("ongoing").Parse(ongoingRequestsTmpl))
-		t.Execute(&sb, entries)
+		ongoingRequestsTemplate.Execute(&sb, entries)
 		ongoingHTML = sb.String()
 	}
 	data.OngoingHTML = template.HTML(ongoingHTML)
@@ -784,18 +803,13 @@ func (s *HTTPServer) handleUserAPI(w http.ResponseWriter, r *http.Request) {
 			statusMsg = fmt.Sprintf(`<div class="alert alert-info mb-4" role="alert"><h6 class="alert-heading">Prefix Read Result:</h6>%s</div>`, html.EscapeString(prefixResult))
 		} else {
 			var sb strings.Builder
-			t := template.Must(template.New("prefixRes").Parse(prefixResultsTmpl))
-			t.Execute(&sb, resEntries)
+			prefixResultsTemplate.Execute(&sb, resEntries)
 			statusMsg = fmt.Sprintf(`<div class="alert alert-info mb-4" role="alert"><h6 class="alert-heading">Prefix Read Result:</h6>%s</div>`, sb.String())
 		}
 	}
 	data.StatusMsg = template.HTML(statusMsg)
 
-	w.Header().Set("Content-Type", "text/html")
-	if err := templates.ExecuteTemplate(w, "userapi.html", data); err != nil {
-		glog.Errorf("Template execution failed: %v", err)
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-	}
+	s.renderPage(w, "userapi.html", data)
 }
 
 func (s *HTTPServer) handleUserAPIRead(w http.ResponseWriter, r *http.Request) {
@@ -1050,8 +1064,7 @@ func maybeJSONToTable(data []byte) string {
 	if err := json.Unmarshal(data, &obj); err != nil {
 		glog.V(2).Infof("maybeJSONToTable: Not JSON, returning as plain text")
 		var sb strings.Builder
-		t := template.Must(template.New("plain").Parse(fallbackPlainTmpl))
-		t.Execute(&sb, string(data))
+		fallbackPlainTemplate.Execute(&sb, string(data))
 		return sb.String()
 	}
 
@@ -1073,9 +1086,8 @@ func wrapString(s string, limit int) string {
 }
 
 func renderWrapped(s string, limit int) template.HTML {
-	t := template.Must(template.New("wrapped").Parse(wrappedValueTmpl))
 	var sb strings.Builder
-	t.Execute(&sb, wrapString(s, limit))
+	wrappedValueTemplate.Execute(&sb, wrapString(s, limit))
 	return template.HTML(sb.String())
 }
 
@@ -1103,8 +1115,7 @@ func renderJSONNode(node interface{}, keyName string) string {
 				Value: template.HTML(renderJSONNode(v[k], k)),
 			})
 		}
-		t := template.Must(template.New("jsonMap").Parse(jsonMapTmpl))
-		t.Execute(&sb, entries)
+		jsonMapTemplate.Execute(&sb, entries)
 		return sb.String()
 
 	case []interface{}:
@@ -1122,8 +1133,7 @@ func renderJSONNode(node interface{}, keyName string) string {
 				Value: template.HTML(renderJSONNode(val, "")),
 			})
 		}
-		t := template.Must(template.New("jsonArray").Parse(jsonArrayTmpl))
-		t.Execute(&sb, entries)
+		jsonArrayTemplate.Execute(&sb, entries)
 		return sb.String()
 
 	case string:
@@ -1246,8 +1256,7 @@ func renderPTFields(fields []*ptField) string {
 	}
 
 	var sb strings.Builder
-	t := template.Must(template.New("ptTable").Parse(ptTableTmpl))
-	t.Execute(&sb, entries)
+	ptTableTemplate.Execute(&sb, entries)
 	return sb.String()
 }
 
@@ -1299,11 +1308,7 @@ func (s *HTTPServer) handleSystem(w http.ResponseWriter, r *http.Request) {
 		data.Dump = sb.String()
 	}
 
-	w.Header().Set("Content-Type", "text/html")
-	if err := templates.ExecuteTemplate(w, "system.html", data); err != nil {
-		glog.Errorf("Template execution failed: %v", err)
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-	}
+	s.renderPage(w, "system.html", data)
 }
 
 func (s *HTTPServer) handleUserAPIShutdown(w http.ResponseWriter, r *http.Request) {
