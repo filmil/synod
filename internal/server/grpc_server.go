@@ -15,6 +15,7 @@ import (
 	"github.com/golang/glog"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/channelz/service"
+	"google.golang.org/protobuf/proto"
 )
 
 // PaxosServer implements both the internal PaxosService and the client-facing UserService over gRPC.
@@ -43,43 +44,16 @@ func NewPaxosServer(agentID string, ident *identity.Identity, store *state.Store
 
 // Prepare handles the Phase 1a of the Paxos protocol.
 func (s *PaxosServer) Prepare(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
-	if req.Auth != nil {
-		if cert, err := identity.UnmarshalCertificate(req.Auth.Certificate); err == nil {
-			if err := identity.VerifyMessage(cert, req, req.Auth.Signature); err != nil {
-				glog.Warningf("gRPC: Prepare from %s: signature verification failed: %v", req.AgentId, err)
-			} else {
-				glog.V(2).Infof("gRPC: Prepare from %s: signature verified", req.AgentId)
-			}
-		}
-	}
 	return s.acceptor.Prepare(ctx, req)
 }
 
 // Accept handles the Phase 2a of the Paxos protocol.
 func (s *PaxosServer) Accept(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
-	if req.Auth != nil {
-		if cert, err := identity.UnmarshalCertificate(req.Auth.Certificate); err == nil {
-			if err := identity.VerifyMessage(cert, req, req.Auth.Signature); err != nil {
-				glog.Warningf("gRPC: Accept from %s: signature verification failed: %v", req.AgentId, err)
-			} else {
-				glog.V(2).Infof("gRPC: Accept from %s: signature verified", req.AgentId)
-			}
-		}
-	}
 	return s.acceptor.Accept(ctx, req)
 }
 
 // JoinCluster processes a request from a new node attempting to join the cluster.
 func (s *PaxosServer) JoinCluster(ctx context.Context, req *paxosv1.JoinClusterRequest) (*paxosv1.JoinClusterResponse, error) {
-	if req.Auth != nil {
-		if cert, err := identity.UnmarshalCertificate(req.Auth.Certificate); err == nil {
-			if err := identity.VerifyMessage(cert, req, req.Auth.Signature); err != nil {
-				glog.Warningf("gRPC: JoinCluster from %s: signature verification failed: %v", req.AgentId, err)
-			} else {
-				glog.V(2).Infof("gRPC: JoinCluster from %s: signature verified", req.AgentId)
-			}
-		}
-	}
 	glog.Infof("gRPC: Received JoinCluster from %s at %s", req.AgentId, req.HostPort)
 
 	var cert []byte
@@ -106,22 +80,11 @@ func (s *PaxosServer) JoinCluster(ctx context.Context, req *paxosv1.JoinClusterR
 		resp.Message = "Join accepted"
 	}
 
-	s.ident.Authenticate(resp)
-
 	return resp, nil
 }
 
 // Sync returns the highest known version numbers for all keys in the local store.
 func (s *PaxosServer) Sync(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
-	if req.Auth != nil {
-		if cert, err := identity.UnmarshalCertificate(req.Auth.Certificate); err == nil {
-			if err := identity.VerifyMessage(cert, req, req.Auth.Signature); err != nil {
-				glog.Warningf("gRPC: Sync from %s: signature verification failed: %v", req.AgentId, err)
-			} else {
-				glog.V(2).Infof("gRPC: Sync from %s: signature verified", req.AgentId)
-			}
-		}
-	}
 	members, err := s.store.GetMembers()
 	if err == nil {
 		if info, ok := members[req.AgentId]; ok {
@@ -137,54 +100,28 @@ func (s *PaxosServer) Sync(ctx context.Context, req *paxosv1.SyncRequest) (*paxo
 	if err != nil {
 		glog.Errorf("gRPC Sync failed to get sync state: %v", err)
 	}
-	resp := &paxosv1.SyncResponse{
+	return &paxosv1.SyncResponse{
 		AgentId: s.agentID,
 		Keys:    keys,
-	}
-
-	s.ident.Authenticate(resp)
-
-	return resp, nil
+	}, nil
 }
 
 // GetKVEntry returns the current state of a specific key from the local store.
 func (s *PaxosServer) GetKVEntry(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
-	if req.Auth != nil {
-		if cert, err := identity.UnmarshalCertificate(req.Auth.Certificate); err == nil {
-			if err := identity.VerifyMessage(cert, req, req.Auth.Signature); err != nil {
-				glog.Warningf("gRPC: GetKVEntry for %s: signature verification failed: %v", req.Key, err)
-			} else {
-				glog.V(2).Infof("gRPC: GetKVEntry for %s: signature verified", req.Key)
-			}
-		}
-	}
 	val, valType, propNum, _, err := s.store.GetKVEntry(req.Key)
 	if err != nil {
 		return nil, err
 	}
-	resp := &paxosv1.GetKVEntryResponse{
+	return &paxosv1.GetKVEntryResponse{
 		Key:     req.Key,
 		Value:   val,
 		Type:    valType,
 		Version: propNum,
-	}
-
-	s.ident.Authenticate(resp)
-
-	return resp, nil
+	}, nil
 }
 
 // Ping responds to a liveness check and exchanges endpoint information.
 func (s *PaxosServer) Ping(ctx context.Context, req *paxosv1.PingRequest) (*paxosv1.PingResponse, error) {
-	if req.Auth != nil {
-		if cert, err := identity.UnmarshalCertificate(req.Auth.Certificate); err == nil {
-			if err := identity.VerifyMessage(cert, req, req.Auth.Signature); err != nil {
-				glog.Warningf("gRPC: Ping from %s: signature verification failed: %v", req.AgentId, err)
-			} else {
-				glog.V(2).Infof("gRPC: Ping from %s: signature verified", req.AgentId)
-			}
-		}
-	}
 	members, err := s.store.GetMembers()
 	if err == nil {
 		if info, ok := members[req.AgentId]; ok {
@@ -202,29 +139,16 @@ func (s *PaxosServer) Ping(ctx context.Context, req *paxosv1.PingRequest) (*paxo
 		httpUrl = selfInfo.HTTPURL
 	}
 
-	resp := &paxosv1.PingResponse{
+	return &paxosv1.PingResponse{
 		AgentId:  s.agentID,
 		Nonce:    req.Nonce,
 		HostPort: grpcAddr,
 		HttpUrl:  httpUrl,
-	}
-
-	s.ident.Authenticate(resp)
-
-	return resp, nil
+	}, nil
 }
 
 // GetPeerEndpoints returns a snapshot of all known peers and their endpoints.
 func (s *PaxosServer) GetPeerEndpoints(ctx context.Context, req *paxosv1.GetPeerEndpointsRequest) (*paxosv1.GetPeerEndpointsResponse, error) {
-	if req.Auth != nil {
-		if cert, err := identity.UnmarshalCertificate(req.Auth.Certificate); err == nil {
-			if err := identity.VerifyMessage(cert, req, req.Auth.Signature); err != nil {
-				glog.Warningf("gRPC: GetPeerEndpoints from %s: signature verification failed: %v", req.AgentId, err)
-			} else {
-				glog.V(2).Infof("gRPC: GetPeerEndpoints from %s: signature verified", req.AgentId)
-			}
-		}
-	}
 	resp := &paxosv1.GetPeerEndpointsResponse{
 		Endpoints: make(map[string]*paxosv1.EndpointInfo),
 	}
@@ -239,77 +163,26 @@ func (s *PaxosServer) GetPeerEndpoints(ctx context.Context, req *paxosv1.GetPeer
 		}
 	}
 
-	s.ident.Authenticate(resp)
-
 	return resp, nil
 }
 
 // Read handles a client request to read a key with a specified consistency quorum.
 func (s *PaxosServer) Read(ctx context.Context, req *paxosv1.ReadRequest) (*paxosv1.ReadResponse, error) {
-	if req.Auth != nil {
-		if cert, err := identity.UnmarshalCertificate(req.Auth.Certificate); err == nil {
-			if err := identity.VerifyMessage(cert, req, req.Auth.Signature); err != nil {
-				glog.Warningf("gRPC: Read for %s: signature verification failed: %v", req.Key, err)
-			} else {
-				glog.V(2).Infof("gRPC: Read for %s: signature verified", req.Key)
-			}
-		}
-	}
-	resp, err := s.userAPI.Read(ctx, req.Key, req.Quorum)
-	if err != nil {
-		return nil, err
-	}
-
-	s.ident.Authenticate(resp)
-
-	return resp, nil
+	return s.userAPI.Read(ctx, req.Key, req.Quorum)
 }
 
 // CompareAndWrite handles a client request to atomically update a key's value.
 func (s *PaxosServer) CompareAndWrite(ctx context.Context, req *paxosv1.CompareAndWriteRequest) (*paxosv1.CompareAndWriteResponse, error) {
-	if req.Auth != nil {
-		if cert, err := identity.UnmarshalCertificate(req.Auth.Certificate); err == nil {
-			if err := identity.VerifyMessage(cert, req, req.Auth.Signature); err != nil {
-				glog.Warningf("gRPC: CompareAndWrite for %s: signature verification failed: %v", req.Key, err)
-			} else {
-				glog.V(2).Infof("gRPC: CompareAndWrite for %s: signature verified", req.Key)
-			}
-		}
-	}
 	qt := paxos.QuorumMajority
 	if req.Quorum == paxosv1.WriteQuorum_WRITE_QUORUM_ALL {
 		qt = paxos.QuorumAll
 	}
-	resp, err := s.userAPI.CompareAndWrite(ctx, req.Key, req.OldValue, req.NewValue, qt)
-	if err != nil {
-		return nil, err
-	}
-
-	s.ident.Authenticate(resp)
-
-	return resp, nil
+	return s.userAPI.CompareAndWrite(ctx, req.Key, req.OldValue, req.NewValue, qt)
 }
 
 // ReadPrefix handles a client request to read all entries with a specified prefix.
 func (s *PaxosServer) ReadPrefix(ctx context.Context, req *paxosv1.ReadPrefixRequest) (*paxosv1.ReadPrefixResponse, error) {
-	if req.Auth != nil {
-		if cert, err := identity.UnmarshalCertificate(req.Auth.Certificate); err == nil {
-			if err := identity.VerifyMessage(cert, req, req.Auth.Signature); err != nil {
-				glog.Warningf("gRPC: ReadPrefix for %s: signature verification failed: %v", req.Prefix, err)
-			} else {
-				glog.V(2).Infof("gRPC: ReadPrefix for %s: signature verified", req.Prefix)
-			}
-		}
-	}
-
-	resp, err := s.userAPI.ReadPrefix(ctx, req.Prefix)
-	if err != nil {
-		return nil, err
-	}
-
-	s.ident.Authenticate(resp)
-
-	return resp, nil
+	return s.userAPI.ReadPrefix(ctx, req.Prefix)
 }
 
 // AcquireLock handles a client request to acquire a distributed lock.
@@ -331,15 +204,36 @@ func (s *PaxosServer) Shutdown(ctx context.Context, req *paxosv1.ShutdownRequest
 	return s.userAPI.Shutdown(ctx, req)
 }
 
-func timeoutInterceptor(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+func timeoutInterceptor(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 	ctx, cancel := context.WithTimeout(ctx, 1*time.Minute)
 	defer cancel()
 	return handler(ctx, req)
 }
 
+func (s *PaxosServer) authInterceptor(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+	if msg, ok := req.(proto.Message); ok {
+		verified, err := identity.VerifyAuthenticated(msg)
+		if err != nil {
+			glog.Warningf("gRPC: %s: signature verification failed: %v", info.FullMethod, err)
+		} else if verified {
+			glog.V(2).Infof("gRPC: %s: signature verified", info.FullMethod)
+		}
+	}
+
+	resp, err := handler(ctx, req)
+	if err == nil && s.ident != nil {
+		if respMsg, ok := resp.(proto.Message); ok {
+			s.ident.Authenticate(respMsg)
+		}
+	}
+	return resp, err
+}
+
 // RunGRPCServer starts the gRPC server and registers the Paxos and User APIs.
 func RunGRPCServer(ctx context.Context, lis net.Listener, srv *PaxosServer) error {
-	s := grpc.NewServer(grpc.UnaryInterceptor(timeoutInterceptor))
+	s := grpc.NewServer(
+		grpc.ChainUnaryInterceptor(timeoutInterceptor, srv.authInterceptor),
+	)
 
 	paxosv1.RegisterPaxosServiceServer(s, srv)
 	paxosv1.RegisterUserServiceServer(s, srv)

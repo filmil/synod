@@ -28,6 +28,7 @@ go_library(
         "@org_golang_google_grpc//channelz/grpc_channelz_v1",
         "@org_golang_google_grpc//channelz/service",
         "@org_golang_google_grpc//credentials/insecure",
+        "@org_golang_google_protobuf//proto",
         "@rules_go//go/runfiles",
     ],
 )

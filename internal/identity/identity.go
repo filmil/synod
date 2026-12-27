@@ -284,3 +284,45 @@ func (i *Identity) Authenticate(msg proto.Message) {
 		authMsg.Set(certField, protoreflect.ValueOfBytes(cert))
 	}
 }
+
+// VerifyAuthenticated inspects the 'auth' field of a protobuf message and, if
+// present, verifies the message signature against the attached X.509
+// certificate (accepting either DER or PEM encoding). It returns (false, nil)
+// when the message has no 'auth' field or the field is unset.
+func VerifyAuthenticated(msg proto.Message) (bool, error) {
+	if msg == nil {
+		return false, nil
+	}
+	m := msg.ProtoReflect()
+	authField := m.Descriptor().Fields().ByName("auth")
+	if authField == nil || authField.Kind() != protoreflect.MessageKind || !m.Has(authField) {
+		return false, nil
+	}
+
+	authMsg := m.Get(authField).Message()
+	authDesc := authMsg.Descriptor()
+	certField := authDesc.Fields().ByName("certificate")
+	sigField := authDesc.Fields().ByName("signature")
+	if certField == nil || sigField == nil {
+		return false, fmt.Errorf("auth message missing certificate or signature field")
+	}
+
+	certBytes := authMsg.Get(certField).Bytes()
+	sigBytes := authMsg.Get(sigField).Bytes()
+	if len(certBytes) == 0 {
+		return false, fmt.Errorf("empty certificate in auth field")
+	}
+
+	cert, err := x509.ParseCertificate(certBytes)
+	if err != nil {
+		cert, err = UnmarshalCertificate(certBytes)
+		if err != nil {
+			return false, fmt.Errorf("failed to parse certificate: %w", err)
+		}
+	}
+
+	if err := VerifyMessage(cert, msg, sigBytes); err != nil {
+		return false, err
+	}
+	return true, nil
+}
