@@ -3,10 +3,12 @@
 package state
 
 import (
+	"encoding/json"
 	"os"
 	"strings"
 	"testing"
 
+	"github.com/filmil/synod/internal/constants"
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
 )
 
@@ -184,5 +186,39 @@ func TestGetKVsByPrefix(t *testing.T) {
 		if len(entries) != tt.want {
 			t.Errorf("GetKVsByPrefix(%q) got %d entries, want %d", tt.prefix, len(entries), tt.want)
 		}
+	}
+}
+
+func TestCommitPeersKeySyncsMembers(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "state-members-test-*")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	s, err := NewStore(tmpDir)
+	if err != nil {
+		t.Fatalf("failed to create store: %v", err)
+	}
+	defer s.Close()
+
+	peers := map[string]PeerInfo{
+		"a1": {ShortName: "Alpha", GRPCAddr: "127.0.0.1:50051"},
+		"a2": {ShortName: "Beta", GRPCAddr: "127.0.0.1:50052"},
+	}
+	raw, err := json.Marshal(peers)
+	if err != nil {
+		t.Fatalf("marshal failed: %v", err)
+	}
+	if err := s.CommitKV(constants.PeersKey, raw, "membership", 1); err != nil {
+		t.Fatalf("CommitKV failed: %v", err)
+	}
+
+	got, err := s.GetMembers()
+	if err != nil {
+		t.Fatalf("GetMembers failed: %v", err)
+	}
+	if len(got) != 2 || got["a1"].ShortName != "Alpha" || got["a2"].GRPCAddr != "127.0.0.1:50052" {
+		t.Fatalf("unexpected members map: %+v", got)
 	}
 }
