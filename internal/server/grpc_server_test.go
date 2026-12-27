@@ -3,11 +3,15 @@
 package server
 
 import (
+	"context"
 	"os"
 	"testing"
 
+	"github.com/filmil/synod/internal/identity"
 	"github.com/filmil/synod/internal/paxos"
 	"github.com/filmil/synod/internal/state"
+	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
+	"google.golang.org/grpc"
 )
 
 func setupTestGRPCServer(t *testing.T) (string, *state.Store, *paxos.Acceptor, *paxos.Cell, func()) {
@@ -76,5 +80,44 @@ func TestNewPaxosServer(t *testing.T) {
 
 	if srv.userAPI == nil {
 		t.Error("expected userAPI to be initialized, got nil")
+	}
+}
+
+func TestAuthInterceptor_VerifiesAndSigns(t *testing.T) {
+	agentID, store, acceptor, cell, cleanup := setupTestGRPCServer(t)
+	defer cleanup()
+
+	ident, err := store.GetIdentity("")
+	if err != nil {
+		t.Fatalf("GetIdentity failed: %v", err)
+	}
+	srv := NewPaxosServer(agentID, ident, store, acceptor, cell)
+
+	req := &paxosv1.GetKVEntryRequest{Key: "/test/key"}
+	ident.Authenticate(req)
+
+	verified, err := identity.VerifyAuthenticated(req)
+	if err != nil || !verified {
+		t.Fatalf("expected request to verify, got verified=%v err=%v", verified, err)
+	}
+
+	rawResp, err := srv.authInterceptor(
+		context.Background(),
+		req,
+		&grpc.UnaryServerInfo{FullMethod: "/paxos.v1.PaxosService/GetKVEntry"},
+		func(ctx context.Context, r any) (any, error) {
+			return srv.GetKVEntry(ctx, r.(*paxosv1.GetKVEntryRequest))
+		},
+	)
+	if err != nil {
+		t.Fatalf("authInterceptor failed: %v", err)
+	}
+
+	resp := rawResp.(*paxosv1.GetKVEntryResponse)
+	if resp.Auth == nil || len(resp.Auth.Signature) == 0 {
+		t.Fatal("expected authInterceptor to sign response")
+	}
+	if ok, err := identity.VerifyAuthenticated(resp); err != nil || !ok {
+		t.Fatalf("expected signed response to verify, got ok=%v err=%v", ok, err)
 	}
 }
