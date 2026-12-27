@@ -222,3 +222,32 @@ func TestCommitPeersKeySyncsMembers(t *testing.T) {
 		t.Fatalf("unexpected members map: %+v", got)
 	}
 }
+
+func TestStoreSubscribeReceivesCommits(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "state-watch-test-*")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	s, err := NewStore(tmpDir)
+	if err != nil {
+		t.Fatalf("failed to create store: %v", err)
+	}
+	defer s.Close()
+
+	ch, unsub := s.Subscribe("/tns/")
+	defer unsub()
+
+	if err := s.CommitKV("/other/key", []byte("ignore"), "data", 1); err != nil {
+		t.Fatalf("CommitKV failed: %v", err)
+	}
+	if err := s.CommitKV("/tns/prod/alex/orders/0", []byte("10.0.0.1:9000"), "data", 1); err != nil {
+		t.Fatalf("CommitKV failed: %v", err)
+	}
+
+	ev := <-ch
+	if ev.Key != "/tns/prod/alex/orders/0" || string(ev.Value) != "10.0.0.1:9000" || ev.Version != 1 {
+		t.Fatalf("unexpected watch event: %+v", ev)
+	}
+}
