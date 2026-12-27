@@ -3,9 +3,11 @@
 package server
 
 import (
+	"encoding/base64"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -187,5 +189,54 @@ func TestHTTPServer_handleSystem(t *testing.T) {
 	assertHTML(t, string(body), "<title>System Introspection")
 	if !strings.Contains(string(body), "Go Runtime Statistics") {
 		t.Errorf("expected 'Go Runtime Statistics' in body")
+	}
+}
+
+func TestMaybeJSONToTable_DecodesBase64Value(t *testing.T) {
+	inner := `{"nested":"<script>alert(1)</script>"}`
+	encoded := base64.StdEncoding.EncodeToString([]byte(inner))
+	raw := []byte(`{"key":"/test","value":"` + encoded + `"}`)
+
+	rendered := maybeJSONToTable(raw)
+	if !strings.Contains(rendered, "nested") {
+		t.Errorf("expected nested JSON key in rendered table, got: %s", rendered)
+	}
+	if strings.Contains(rendered, "<script>") {
+		t.Errorf("expected HTML to be escaped, got: %s", rendered)
+	}
+}
+
+func TestHTTPServer_UserAPIWriteAndRead(t *testing.T) {
+	server, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	form := url.Values{
+		"key":       {"/demo/key"},
+		"old_value": {""},
+		"new_value": {"hello"},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/user/write", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	w := httptest.NewRecorder()
+	server.handleUserAPIWrite(w, req)
+
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 redirect, got %d", w.Code)
+	}
+	if loc := w.Header().Get("Location"); loc != "/userapi?success=true" {
+		t.Fatalf("expected redirect to /userapi?success=true, got %q", loc)
+	}
+
+	readForm := url.Values{"key": {"/demo/key"}, "quorum": {"LOCAL"}}
+	readReq := httptest.NewRequest(http.MethodPost, "/api/user/read", strings.NewReader(readForm.Encode()))
+	readReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rw := httptest.NewRecorder()
+	server.handleUserAPIRead(rw, readReq)
+
+	if rw.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 redirect, got %d", rw.Code)
+	}
+	if loc := rw.Header().Get("Location"); loc != "/userapi?result=hello" {
+		t.Fatalf("expected redirect to /userapi?result=hello, got %q", loc)
 	}
 }
