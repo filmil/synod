@@ -203,19 +203,23 @@ func (c *Cell) TriggerShutdown() {
 	close(c.ShutdownChan)
 }
 
-func (c *Cell) StartSelfCheckLoop(ctx context.Context, interval time.Duration) {
+func startLoop(ctx context.Context, interval time.Duration, fn func(context.Context)) {
 	ticker := time.NewTicker(interval)
 	go func() {
+		defer ticker.Stop()
 		for {
 			select {
 			case <-ticker.C:
-				c.checkAndRejoin(ctx)
+				fn(ctx)
 			case <-ctx.Done():
-				ticker.Stop()
 				return
 			}
 		}
 	}()
+}
+
+func (c *Cell) StartSelfCheckLoop(ctx context.Context, interval time.Duration) {
+	startLoop(ctx, interval, c.checkAndRejoin)
 }
 
 func (c *Cell) checkAndRejoin(ctx context.Context) {
@@ -311,42 +315,32 @@ func (c *Cell) Propose(ctx context.Context, key string, value []byte, qt QuorumT
 	})
 }
 
-// ProposeMembership initiates a proposal to add or update an agent's membership in the cluster.
-func (c *Cell) ProposeMembership(ctx context.Context, agentID string, info state.PeerInfo) error {
+func (c *Cell) updateMembership(ctx context.Context, opName string, mutate func(peers map[string]state.PeerInfo) (changed bool, err error)) error {
 	key := constants.PeersKey
 	bo := backoff.New()
 	bo.MaxElapsedTime = 2 * time.Minute
 
-	return bo.Retry(ctx, "ProposeMembership", func() error {
+	return bo.Retry(ctx, opName, func() error {
 		val, _, version, _, err := c.store.GetKVEntry(key)
 		if err != nil {
 			return fmt.Errorf("failed to get KV entry for peers: %w", err)
 		}
-		var peers map[string]state.PeerInfo
+		peers := make(map[string]state.PeerInfo)
 		if val != nil {
 			if err := json.Unmarshal(val, &peers); err != nil {
 				glog.Errorf("Cell(%s): Failed to unmarshal peers map: %v", c.agentID, err)
 				peers = make(map[string]state.PeerInfo)
 			}
-		} else {
-			peers = make(map[string]state.PeerInfo)
 		}
 
-		// Check if already correct
-		if existing, ok := peers[agentID]; ok && existing.Equal(info) {
-			glog.V(2).Infof("Cell(%s): Membership for %s is already correct", c.agentID, agentID)
+		changed, err := mutate(peers)
+		if err != nil {
+			return err
+		}
+		if !changed {
 			return nil
 		}
 
-		// Enforce cell-unique short name
-		for id, peerInfo := range peers {
-			if id != agentID && peerInfo.ShortName == info.ShortName {
-				glog.V(2).Infof("Cell(%s): Enforce cell-unique short name: name rejected %q is already taken", c.agentID, info.ShortName)
-				return fmt.Errorf("name rejected: short name %q is already taken", info.ShortName)
-			}
-		}
-
-		peers[agentID] = info
 		newVal, err := json.Marshal(peers)
 		if err != nil {
 			return fmt.Errorf("failed to marshal membership: %w", err)
@@ -355,7 +349,7 @@ func (c *Cell) ProposeMembership(ctx context.Context, agentID string, info state
 		nextVersion := version + 1
 		instanceKey := fmt.Sprintf("%s@%d", key, nextVersion)
 
-		glog.Infof("Cell(%s): Proposing membership for %s", c.agentID, instanceKey)
+		glog.Infof("Cell(%s): %s for %s", c.agentID, opName, instanceKey)
 
 		chosenValue, err := c.proposer.Propose(ctx, instanceKey, newVal, QuorumMajority)
 		if err != nil {
@@ -376,61 +370,55 @@ func (c *Cell) ProposeMembership(ctx context.Context, agentID string, info state
 	})
 }
 
+// ProposeMembership initiates a proposal to add or update an agent's membership in the cluster.
+func (c *Cell) ProposeMembership(ctx context.Context, agentID string, info state.PeerInfo) error {
+	return c.updateMembership(ctx, "ProposeMembership", func(peers map[string]state.PeerInfo) (bool, error) {
+		if existing, ok := peers[agentID]; ok && existing.Equal(info) {
+			glog.V(2).Infof("Cell(%s): Membership for %s is already correct", c.agentID, agentID)
+			return false, nil
+		}
+
+		// Enforce cell-unique short name
+		for id, peerInfo := range peers {
+			if id != agentID && peerInfo.ShortName == info.ShortName {
+				glog.V(2).Infof("Cell(%s): Enforce cell-unique short name: name rejected %q is already taken", c.agentID, info.ShortName)
+				return false, fmt.Errorf("name rejected: short name %q is already taken", info.ShortName)
+			}
+		}
+
+		peers[agentID] = info
+		return true, nil
+	})
+}
+
 // ProposeRemoval initiates a proposal to remove an agent from the cluster's membership.
 func (c *Cell) ProposeRemoval(ctx context.Context, agentID string) error {
-	key := constants.PeersKey
-	bo := backoff.New()
-	bo.MaxElapsedTime = 2 * time.Minute
-
-	return bo.Retry(ctx, "ProposeRemoval", func() error {
-		val, _, version, _, err := c.store.GetKVEntry(key)
-		if err != nil {
-			return fmt.Errorf("failed to get KV entry for peers: %w", err)
-		}
-		var peers map[string]state.PeerInfo
-		if val != nil {
-			if err := json.Unmarshal(val, &peers); err != nil {
-				glog.Errorf("Cell(%s): Failed to unmarshal peers map: %v", c.agentID, err)
-				peers = make(map[string]state.PeerInfo)
-			}
-		} else {
-			peers = make(map[string]state.PeerInfo)
-		}
-
-		// Check if already correct
+	return c.updateMembership(ctx, "ProposeRemoval", func(peers map[string]state.PeerInfo) (bool, error) {
 		if _, ok := peers[agentID]; !ok {
 			glog.V(2).Infof("Cell(%s): Peer %s is already removed", c.agentID, agentID)
-			return nil
+			return false, nil
 		}
-
 		delete(peers, agentID)
-		newVal, err := json.Marshal(peers)
-		if err != nil {
-			return fmt.Errorf("failed to marshal membership removal: %w", err)
-		}
-
-		nextVersion := version + 1
-		instanceKey := fmt.Sprintf("%s@%d", key, nextVersion)
-
-		glog.Infof("Cell(%s): Proposing removal for %s", c.agentID, agentID)
-
-		chosenValue, err := c.proposer.Propose(ctx, instanceKey, newVal, QuorumMajority)
-		if err != nil {
-			return err
-		}
-
-		if err := c.store.CommitKV(key, chosenValue, "membership", nextVersion); err != nil {
-			return fmt.Errorf("failed to commit kv: %w", err)
-		}
-
-		c.ApplyMembershipChange(chosenValue)
-
-		if bytes.Equal(chosenValue, newVal) {
-			return nil
-		}
-		glog.Infof("Cell(%s): Membership at %s was updated concurrently, retrying via backoff...", c.agentID, instanceKey)
-		return fmt.Errorf("concurrent membership update during removal")
+		return true, nil
 	})
+}
+
+// UpdatePeerEndpoint proposes a membership update if a known peer's gRPC or HTTP endpoint changed.
+func (c *Cell) UpdatePeerEndpoint(agentID, grpcAddr, httpURL string) {
+	members, err := c.store.GetMembers()
+	if err != nil {
+		return
+	}
+	info, ok := members[agentID]
+	if !ok {
+		return
+	}
+	if info.GRPCAddr == grpcAddr && info.HTTPURL == httpURL {
+		return
+	}
+	info.GRPCAddr = grpcAddr
+	info.HTTPURL = httpURL
+	c.ProposeMembership(context.Background(), agentID, info)
 }
 
 // ApplyMembershipChange updates the local state to reflect a new cluster membership map.
@@ -493,34 +481,12 @@ func (c *Cell) refreshPeers(ctx context.Context) {
 
 // StartSyncLoop periodically triggers synchronization of state with all active peers.
 func (c *Cell) StartSyncLoop(ctx context.Context, interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	go func() {
-		for {
-			select {
-			case <-ticker.C:
-				c.SyncWithPeers(ctx)
-			case <-ctx.Done():
-				ticker.Stop()
-				return
-			}
-		}
-	}()
+	startLoop(ctx, interval, c.SyncWithPeers)
 }
 
 // StartPingLoop periodically triggers liveness checks and endpoint updates for all active peers.
 func (c *Cell) StartPingLoop(ctx context.Context, interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	go func() {
-		for {
-			select {
-			case <-ticker.C:
-				c.PingPeers(ctx)
-			case <-ctx.Done():
-				ticker.Stop()
-				return
-			}
-		}
-	}()
+	startLoop(ctx, interval, c.PingPeers)
 }
 
 // PingPeers performs a one-off ping to all active peers.
@@ -557,16 +523,7 @@ func (c *Cell) PingPeers(ctx context.Context) {
 			}
 		} else {
 			// Update membership with the latest address info from Ping response
-			members, err := c.store.GetMembers()
-			if err == nil {
-				if info, ok := members[resp.AgentId]; ok {
-					if info.GRPCAddr != resp.HostPort || info.HTTPURL != resp.HttpUrl {
-						info.GRPCAddr = resp.HostPort
-						info.HTTPURL = resp.HttpUrl
-						c.ProposeMembership(context.Background(), resp.AgentId, info)
-					}
-				}
-			}
+			c.UpdatePeerEndpoint(resp.AgentId, resp.HostPort, resp.HttpUrl)
 		}
 	}
 }
@@ -678,18 +635,7 @@ func (c *Cell) GetStore() *state.Store {
 
 // StartEndpointSyncLoop periodically requests updated endpoints for missing peers from active peers.
 func (c *Cell) StartEndpointSyncLoop(ctx context.Context, interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	go func() {
-		for {
-			select {
-			case <-ticker.C:
-				c.syncMissingEndpoints(ctx)
-			case <-ctx.Done():
-				ticker.Stop()
-				return
-			}
-		}
-	}()
+	startLoop(ctx, interval, c.syncMissingEndpoints)
 }
 
 func (c *Cell) syncMissingEndpoints(ctx context.Context) {
