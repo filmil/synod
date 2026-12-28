@@ -4,6 +4,7 @@ package paxos
 
 import (
 	"context"
+	"errors"
 	"os"
 	"sync"
 	"testing"
@@ -445,8 +446,10 @@ func TestProposer_ResolveSlot_UndecidedAndPreemptionRetry(t *testing.T) {
 		t.Fatalf("expected undecided slot (false, nil, nil), got decided=%v val=%q err=%v", decided, val, err)
 	}
 
-	// 2. Phase 1 rejection triggers jittered fast-forward retry and resolves accepted value.
+	// 2. Phase 1 rejection triggers jittered fast-forward retry (asserting proposal number > 4)
+	// and selects the highest accepted ballot across differing promises.
 	prepCalls := 0
+	var secondPropNum uint64
 	retriedPeer := &hookPeer{
 		mockPeer: mockPeer{agentID: "p1"},
 		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
@@ -458,6 +461,7 @@ func TestProposer_ResolveSlot_UndecidedAndPreemptionRetry(t *testing.T) {
 					HighestPromisedId: &paxosv1.ProposalID{Number: 4, AgentId: "other"},
 				}, nil
 			}
+			secondPropNum = req.ProposalId.Number
 			return &paxosv1.PromiseResponse{
 				AgentId:              "p1",
 				Promised:             true,
@@ -469,10 +473,132 @@ func TestProposer_ResolveSlot_UndecidedAndPreemptionRetry(t *testing.T) {
 	offline := &mockPeer{agentID: "p2", err: context.Canceled}
 	pRetry := NewProposer("proposer-agent", nil, []PeerClient{retriedPeer, offline}, acceptor)
 	decided, val, err = pRetry.resolveSlot(context.Background(), "/res/retry", QuorumMajority)
-	if err != nil || !decided || prepCalls < 2 {
-		t.Fatalf("expected resolveSlot preemption retry to succeed, got decided=%v prepCalls=%d err=%v", decided, prepCalls, err)
+	if err != nil || !decided || prepCalls < 2 || secondPropNum <= 4 {
+		t.Fatalf("expected fast-forwarded resolveSlot retry (>4), got decided=%v prepCalls=%d secondPropNum=%d err=%v", decided, prepCalls, secondPropNum, err)
 	}
 	if _, payload := unwrapSlotValue(val); string(payload) != "repaired" {
 		t.Fatalf("expected repaired payload \"repaired\", got %q", payload)
+	}
+
+	// 3. HighestAcceptedId selection across multiple differing accepted promises.
+	if err := store.SetAcceptedValue("/res/pick", &paxosv1.ProposalID{Number: 2, AgentId: "a"}, wrapSlotValue("op-low", []byte("low"))); err != nil {
+		t.Fatalf("SetAcceptedValue: %v", err)
+	}
+	highPeer := &mockPeer{
+		agentID: "p1",
+		prepareResp: &paxosv1.PromiseResponse{
+			AgentId:              "p1",
+			Promised:             true,
+			HighestAcceptedId:    &paxosv1.ProposalID{Number: 6, AgentId: "z"},
+			HighestAcceptedValue: wrapSlotValue("op-high", []byte("high")),
+		},
+	}
+	pPick := NewProposer("proposer-agent", nil, []PeerClient{highPeer, offline}, acceptor)
+	if decided, got, err := pPick.resolveSlot(context.Background(), "/res/pick", QuorumMajority); err != nil || !decided {
+		t.Fatalf("resolveSlot pick failed: decided=%v err=%v", decided, err)
+	} else if _, payload := unwrapSlotValue(got); string(payload) != "high" {
+		t.Fatalf("expected highest ballot payload \"high\", got %q", payload)
+	}
+
+	// 4. Phase 2 rejection triggers jittered retry and succeeds on attempt 2.
+	accCalls := 0
+	p2Retry := &hookPeer{
+		mockPeer: mockPeer{
+			agentID: "p1",
+			prepareResp: &paxosv1.PromiseResponse{
+				AgentId:              "p1",
+				Promised:             true,
+				HighestAcceptedId:    &paxosv1.ProposalID{Number: 2, AgentId: "other"},
+				HighestAcceptedValue: wrapSlotValue("op-2", []byte("v2")),
+			},
+		},
+		acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+			accCalls++
+			if accCalls == 1 {
+				return &paxosv1.AcceptedResponse{
+					AgentId:           "p1",
+					Accepted:          false,
+					HighestPromisedId: &paxosv1.ProposalID{Number: 7, AgentId: "other"},
+				}, nil
+			}
+			return &paxosv1.AcceptedResponse{AgentId: "p1", Accepted: true, HighestPromisedId: req.ProposalId}, nil
+		},
+	}
+	pAccRetry := NewProposer("proposer-agent", nil, []PeerClient{p2Retry, offline}, acceptor)
+	if decided, got, err := pAccRetry.resolveSlot(context.Background(), "/res/acc-retry", QuorumMajority); err != nil || !decided || accCalls != 2 {
+		t.Fatalf("expected Phase 2 rejection retry to succeed on attempt 2, got decided=%v accCalls=%d err=%v", decided, accCalls, err)
+	} else if _, payload := unwrapSlotValue(got); string(payload) != "v2" {
+		t.Fatalf("expected \"v2\", got %q", payload)
+	}
+
+	// 5. Exhausting maxAttempts (3) on persistent Phase 1 rejections returns error.
+	exhaustCalls := 0
+	alwaysReject := &hookPeer{
+		mockPeer: mockPeer{agentID: "p1"},
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			exhaustCalls++
+			return &paxosv1.PromiseResponse{
+				AgentId:           "p1",
+				Promised:          false,
+				HighestPromisedId: &paxosv1.ProposalID{Number: req.ProposalId.Number + 1, AgentId: "other"},
+			}, nil
+		},
+	}
+	pExhaust := NewProposer("proposer-agent", nil, []PeerClient{alwaysReject, offline}, acceptor)
+	if _, _, err := pExhaust.resolveSlot(context.Background(), "/res/exhaust", QuorumMajority); err == nil || exhaustCalls != 3 {
+		t.Fatalf("expected 3 attempts before failing, got calls=%d err=%v", exhaustCalls, err)
+	}
+
+	// 6. Unreachable quorum (offline peer fails before rejectOne finishes under QuorumAll) fails immediately without retrying.
+	var unreachMu sync.Mutex
+	unreachCalls := 0
+	rejectOne := &hookPeer{
+		mockPeer: mockPeer{agentID: "p1"},
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			unreachMu.Lock()
+			unreachCalls++
+			unreachMu.Unlock()
+			time.Sleep(25 * time.Millisecond)
+			return &paxosv1.PromiseResponse{
+				AgentId:           "p1",
+				Promised:          false,
+				HighestPromisedId: &paxosv1.ProposalID{Number: req.ProposalId.Number + 1, AgentId: "other"},
+			}, nil
+		},
+	}
+	pUnreach := NewProposer("proposer-agent", nil, []PeerClient{rejectOne, offline}, acceptor)
+	_, _, err = pUnreach.resolveSlot(context.Background(), "/res/unreach", QuorumAll)
+	unreachMu.Lock()
+	gotUnreachCalls := unreachCalls
+	unreachMu.Unlock()
+	if err == nil || gotUnreachCalls > 1 {
+		t.Fatalf("expected immediate failure (<=1 call) when QuorumAll is unreachable, got calls=%d err=%v", gotUnreachCalls, err)
+	}
+
+	// 7. Zero-rejection failure fails in 1 attempt.
+	noRej := NewProposer("proposer-agent", nil, []PeerClient{offline, &mockPeer{agentID: "p3", err: context.Canceled}}, acceptor)
+	if _, _, err := noRej.resolveSlot(context.Background(), "/res/norej", QuorumMajority); err == nil {
+		t.Fatalf("expected error on zero-rejection Phase 1 failure")
+	}
+
+	// 8. Context cancellation during sleepJitter returns ctx.Err().
+	ctxCancel, cancel := context.WithCancel(context.Background())
+	cancelling := &hookPeer{
+		mockPeer: mockPeer{agentID: "p1"},
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			time.AfterFunc(3*time.Millisecond, cancel)
+			return &paxosv1.PromiseResponse{
+				AgentId:           "p1",
+				Promised:          false,
+				HighestPromisedId: &paxosv1.ProposalID{Number: req.ProposalId.Number + 1, AgentId: "other"},
+			}, nil
+		},
+	}
+	pCancel := NewProposer("proposer-agent", nil, []PeerClient{cancelling}, acceptor)
+	if _, _, err := pCancel.resolveSlot(ctxCancel, "/res/cancel", QuorumMajority); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled during jitter sleep, got %v", err)
+	}
+	if _, _, err := pCancel.resolveSlot(ctxCancel, "/res/cancel-pre", QuorumMajority); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on pre-cancelled context, got %v", err)
 	}
 }

@@ -928,3 +928,93 @@ func TestUserAPI_CompareAndWrite_RepairsMajorityAcceptedPrecondition(t *testing.
 		t.Fatalf("expected stored \"v2\" at v2, got val=%q ver=%d err=%v", string(got), ver, err)
 	}
 }
+
+func TestUserAPI_CompareAndWrite_RetryLoopReadRepairHooks(t *testing.T) {
+	api, store, cleanup := setupTest(t)
+	defer cleanup()
+
+	key := "/repair/retry-hooks"
+	var mu sync.Mutex
+	prepCalls := 0
+	peer1 := &mockPeer{
+		agentID: "peer-1",
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			mu.Lock()
+			prepCalls++
+			n := prepCalls
+			mu.Unlock()
+			// Call 1 is startup ReadRepair; return empty so retry-loop pre-mismatch ReadRepair executes.
+			if n >= 2 && req.Key == key+"@1" {
+				return &paxosv1.PromiseResponse{
+					AgentId:              "peer-1",
+					Promised:             true,
+					HighestAcceptedId:    &paxosv1.ProposalID{Number: 2, AgentId: "leader-0"},
+					HighestAcceptedValue: []byte("\x00synod-slot-v1:op-1\x00v1"),
+				}, nil
+			}
+			return &paxosv1.PromiseResponse{AgentId: "peer-1", Promised: true}, nil
+		},
+	}
+	peer2 := &mockPeer{agentID: "peer-2", err: errors.New("partitioned leader")}
+	_ = store.AddMember(peer1.agentID, state.PeerInfo{ShortName: "P1", GRPCAddr: "localhost:1"})
+	_ = store.AddMember(peer2.agentID, state.PeerInfo{ShortName: "P2", GRPCAddr: "localhost:2"})
+	api.cell.SetPeers([]paxos.PeerClient{peer1, peer2})
+
+	resp, err := api.CompareAndWrite(context.Background(), key, []byte("v1"), []byte("v2"), paxos.QuorumMajority)
+	if err != nil || !resp.GetSuccess() || resp.GetVersion() != 2 {
+		t.Fatalf("expected retry-loop pre-mismatch ReadRepair to heal v1 and win v2, got resp=%+v err=%v", resp, err)
+	}
+}
+
+func TestUserAPI_Read_ConcurrentHigherVersionAndReadQuorumAllLagging(t *testing.T) {
+	api, store, cleanup := setupTest(t)
+	defer cleanup()
+
+	key := "/repair/conflict-and-all"
+	if err := store.CommitKV(key, []byte("v1"), "data", 1); err != nil {
+		t.Fatalf("seed v1: %v", err)
+	}
+	// Peer 1 is lagging in kv_store (v0) but accepted v1; Peer 2 already advanced to v2.
+	peer1 := &mockPeer{
+		agentID:   "peer-1",
+		kvEntries: map[string]*paxosv1.GetKVEntryResponse{key: {Key: key, Version: 0}},
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			if req.Key == key+"@1" {
+				return &paxosv1.PromiseResponse{
+					AgentId:              "peer-1",
+					Promised:             true,
+					HighestAcceptedId:    &paxosv1.ProposalID{Number: 1, AgentId: "self"},
+					HighestAcceptedValue: []byte("\x00synod-slot-v1:op-1\x00v1"),
+				}, nil
+			}
+			return &paxosv1.PromiseResponse{AgentId: "peer-1", Promised: true}, nil
+		},
+	}
+	peer2 := &mockPeer{
+		agentID:   "peer-2",
+		kvEntries: map[string]*paxosv1.GetKVEntryResponse{key: {Key: key, Value: []byte("v2"), Version: 2}},
+	}
+	_ = store.AddMember(peer1.agentID, state.PeerInfo{ShortName: "P1", GRPCAddr: "localhost:1"})
+	_ = store.AddMember(peer2.agentID, state.PeerInfo{ShortName: "P2", GRPCAddr: "localhost:2"})
+	api.cell.SetPeers([]paxos.PeerClient{peer1, peer2})
+
+	// READ_QUORUM_MAJORITY still succeeds via {self, peer1} even though peer2 has v2.
+	resp, err := api.Read(context.Background(), key, paxosv1.ReadQuorum_READ_QUORUM_MAJORITY)
+	if err != nil || string(resp.GetValue()) != "v1" || resp.GetVersion() != 1 {
+		t.Fatalf("expected majority read to succeed despite concurrent v2 on minority peer2, got resp=%+v err=%v", resp, err)
+	}
+
+	// READ_QUORUM_ALL succeeds when both peers are lagging in kv_store yet hold accepted v1.
+	peer2.kvEntries[key] = &paxosv1.GetKVEntryResponse{Key: key, Version: 0}
+	peer2.prepareFn = peer1.prepareFn
+	resp, err = api.Read(context.Background(), key, paxosv1.ReadQuorum_READ_QUORUM_ALL)
+	if err != nil || string(resp.GetValue()) != "v1" || resp.GetVersion() != 1 {
+		t.Fatalf("expected READ_QUORUM_ALL with lagging peers holding v1 to succeed, got resp=%+v err=%v", resp, err)
+	}
+
+	// READ_QUORUM_ALL fails when peer2 is unreachable.
+	peer2.err = errors.New("partitioned")
+	if _, err := api.Read(context.Background(), key, paxosv1.ReadQuorum_READ_QUORUM_ALL); err == nil {
+		t.Fatalf("expected READ_QUORUM_ALL to fail with partitioned peer2")
+	}
+}
