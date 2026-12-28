@@ -379,8 +379,8 @@ func TestCell_ProposeSlotAndResolveSlot_PermanentValidationErrors(t *testing.T) 
 			t.Fatalf("ResolveSlot(%s): expected permanent error, got %v", tc.name, err)
 		}
 	}
-	if err := cell.Propose(ctx, constants.PeersKey, []byte("{}"), QuorumMajority); !backoff.IsPermanent(err) {
-		t.Fatalf("Propose(PeersKey): expected permanent error, got %v", err)
+	if err := cell.Propose(ctx, constants.PeersKey, []byte("{}"), QuorumMajority); err == nil || backoff.IsPermanent(err) {
+		t.Fatalf("Propose(PeersKey): expected unwrapped error outside bo.Retry, got %v", err)
 	}
 }
 
@@ -603,5 +603,174 @@ func TestCell_CatchUpZeroBallotAsSoleAcceptedAndMembershipUnwrapped(t *testing.T
 	_, _, accRaw, err := store.GetAcceptorState(constants.PeersKey + "@2")
 	if err != nil || !bytes.Equal(accRaw, rawPeers) {
 		t.Fatalf("expected unwrapped membership payload in acceptor_state, got %q (err=%v)", accRaw, err)
+	}
+}
+
+func TestCell_ProposeSlot_CommitKVFailureUncertainFlag(t *testing.T) {
+	// Case 1: winning opID with CommitKV failure returns uncertain=true.
+	store1, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	cell1 := NewCell("agent-a", store1, nil, NewAcceptor("agent-a", nil, store1), nil, "localhost:1", "http://localhost:2")
+	peer1 := &hookPeer{
+		mockPeer: mockPeer{agentID: "p1"},
+		acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+			_ = store1.Close()
+			return &paxosv1.AcceptedResponse{AgentId: "p1", Accepted: true, HighestPromisedId: req.ProposalId}, nil
+		},
+	}
+	cell1.SetPeers([]PeerClient{peer1})
+	if won, uncertain, err := cell1.ProposeSlot(context.Background(), "/c/win", 1, "op-win", []byte("v"), QuorumMajority); err == nil || won || !uncertain {
+		t.Fatalf("expected (false, true, err) on CommitKV failure after win, got (%v, %v, %v)", won, uncertain, err)
+	}
+
+	// Case 2: competing opID with CommitKV failure returns uncertain=false.
+	store2, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	cell2 := NewCell("agent-a", store2, nil, NewAcceptor("agent-a", nil, store2), nil, "localhost:1", "http://localhost:2")
+	peer2 := &hookPeer{
+		mockPeer: mockPeer{
+			agentID: "p1",
+			prepareResp: &paxosv1.PromiseResponse{
+				AgentId:              "p1",
+				Promised:             true,
+				HighestAcceptedId:    &paxosv1.ProposalID{Number: 1, AgentId: "other"},
+				HighestAcceptedValue: wrapSlotValue("op-other", []byte("other")),
+			},
+		},
+		acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+			_ = store2.Close()
+			return &paxosv1.AcceptedResponse{AgentId: "p1", Accepted: true, HighestPromisedId: req.ProposalId}, nil
+		},
+	}
+	cell2.SetPeers([]PeerClient{peer2})
+	if won, uncertain, err := cell2.ProposeSlot(context.Background(), "/c/lose", 1, "op-self", []byte("v"), QuorumMajority); err == nil || won || uncertain {
+		t.Fatalf("expected (false, false, err) on CommitKV failure after loss, got (%v, %v, %v)", won, uncertain, err)
+	}
+}
+
+func TestCell_ResolveSlot_LockPolicyOnFreshVsAcceptedSlot(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	cell := NewCell("agent-a", store, nil, NewAcceptor("agent-a", nil, store), nil, "localhost:1", "http://localhost:2")
+	lockErr := errors.New("locked by other")
+	cell.SetLockChecker(func(ctx context.Context, key string) error {
+		return lockErr
+	})
+
+	// Fresh slot (highestID == nil): lock policy blocks fresh Phase 2 Accept.
+	cell.SetPeers([]PeerClient{&mockPeer{agentID: "p1"}})
+	if _, err := cell.ResolveSlot(context.Background(), "/l/fresh", 1, "op-1", []byte("v"), QuorumMajority); !backoff.IsPermanent(err) || !errors.Is(err, lockErr) {
+		t.Fatalf("expected permanent lock refusal on fresh slot, got %v", err)
+	}
+
+	// Already-accepted slot (highestID != nil): completes P2c despite lock checker.
+	peerAccepted := &mockPeer{
+		agentID: "p1",
+		prepareResp: &paxosv1.PromiseResponse{
+			AgentId:              "p1",
+			Promised:             true,
+			HighestAcceptedId:    &paxosv1.ProposalID{Number: 1, AgentId: "other"},
+			HighestAcceptedValue: wrapSlotValue("op-prev", []byte("prev")),
+		},
+	}
+	cell.SetPeers([]PeerClient{peerAccepted})
+	won, err := cell.ResolveSlot(context.Background(), "/l/accepted", 1, "op-prev", []byte("prev"), QuorumMajority)
+	if err != nil || !won {
+		t.Fatalf("expected ResolveSlot to complete already-accepted P2c value, got won=%v err=%v", won, err)
+	}
+}
+
+type syncHookPeer struct {
+	mockPeer
+	syncFn func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error)
+	getFn  func(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error)
+}
+
+func (s *syncHookPeer) Sync(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+	if s.syncFn != nil {
+		return s.syncFn(ctx, req)
+	}
+	return &paxosv1.SyncResponse{AgentId: s.agentID}, nil
+}
+
+func (s *syncHookPeer) GetKVEntry(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
+	if s.getFn != nil {
+		return s.getFn(ctx, req)
+	}
+	return &paxosv1.GetKVEntryResponse{}, nil
+}
+
+func TestCell_SyncQuorumAndSyncKeyQuorum(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	cell := NewCell("agent-a", store, nil, NewAcceptor("agent-a", nil, store), nil, "localhost:1", "http://localhost:2")
+	_ = store.AddMember("p1", state.PeerInfo{ShortName: "P1", GRPCAddr: "localhost:1"})
+	_ = store.AddMember("p2", state.PeerInfo{ShortName: "P2", GRPCAddr: "localhost:2"})
+
+	// p1 succeeds on /target but errors on unrelated /other; p2 is offline.
+	p1 := &syncHookPeer{
+		mockPeer: mockPeer{agentID: "p1"},
+		syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+			return &paxosv1.SyncResponse{
+				AgentId: "p1",
+				Keys:    map[string]uint64{"/target": 1, "/other": 1},
+			}, nil
+		},
+		getFn: func(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
+			if req.Key == "/other" {
+				return nil, errors.New("unrelated key error")
+			}
+			return &paxosv1.GetKVEntryResponse{Key: "/target", Value: []byte("ok"), Type: "data", Version: 1}, nil
+		},
+	}
+	p2 := &syncHookPeer{
+		mockPeer: mockPeer{agentID: "p2"},
+		syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+			return nil, errors.New("offline")
+		},
+	}
+	cell.SetPeers([]PeerClient{p1, p2})
+
+	if err := cell.SyncQuorum(context.Background(), QuorumMajority); err == nil {
+		t.Fatalf("expected SyncQuorum to fail when /other catchUp fails on only reachable peer")
+	}
+	if err := cell.SyncKeyQuorum(context.Background(), "/target", QuorumMajority); err != nil {
+		t.Fatalf("expected SyncKeyQuorum(/target) to ignore unrelated /other error, got %v", err)
+	}
+	if err := cell.SyncKeyQuorum(context.Background(), "/target", QuorumAll); err == nil {
+		t.Fatalf("expected SyncKeyQuorum(QuorumAll) to fail with offline p2")
+	}
+
+	// ctx expiring while waiting on a blackholed minority peer must still return nil once majority synced.
+	p1Healthy := &syncHookPeer{
+		mockPeer: mockPeer{agentID: "p1"},
+		syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+			return &paxosv1.SyncResponse{AgentId: "p1"}, nil
+		},
+	}
+	p2Blackhole := &syncHookPeer{
+		mockPeer: mockPeer{agentID: "p2"},
+		syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+	cell.SetPeers([]PeerClient{p1Healthy, p2Blackhole})
+	shortCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if err := cell.SyncKeyQuorum(shortCtx, "/target", QuorumMajority); err != nil {
+		t.Fatalf("expected SyncKeyQuorum to return nil once majority synced despite ctx deadline on minority, got %v", err)
 	}
 }

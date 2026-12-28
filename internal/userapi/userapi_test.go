@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/filmil/synod/internal/constants"
 	"github.com/filmil/synod/internal/paxos"
 	"github.com/filmil/synod/internal/state"
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
@@ -746,4 +747,118 @@ func TestUserAPI_CompareAndWrite_UncertainAcceptResolvesSameSlot(t *testing.T) {
 	if err != nil || string(got) != "once" || ver != 1 {
 		t.Fatalf("expected stored \"once\" at v1, got val=%q ver=%d err=%v", string(got), ver, err)
 	}
+}
+
+func TestUserAPI_CompareAndWrite_RejectsPeersKey(t *testing.T) {
+	api, _, cleanup := setupTest(t)
+	defer cleanup()
+
+	resp, err := api.CompareAndWrite(context.Background(), constants.PeersKey, nil, []byte("{}"), paxos.QuorumMajority)
+	if err != nil {
+		t.Fatalf("expected failure via response, got err=%v", err)
+	}
+	if resp.GetSuccess() {
+		t.Fatalf("expected CompareAndWrite on %s to be rejected", constants.PeersKey)
+	}
+}
+
+func TestUserAPI_CompareAndWrite_LosingPendingSlot(t *testing.T) {
+	// Subcase A: losing pendingSlot to a value != oldValue returns mismatch.
+	t.Run("mismatch", func(t *testing.T) {
+		api, store, cleanup := setupTest(t)
+		defer cleanup()
+
+		var mu sync.Mutex
+		acceptCalls := 0
+		peer1 := &mockPeer{
+			agentID: "peer-1",
+			prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+				mu.Lock()
+				n := acceptCalls
+				mu.Unlock()
+				if n >= 1 {
+					return &paxosv1.PromiseResponse{
+						AgentId:              "peer-1",
+						Promised:             true,
+						HighestAcceptedId:    &paxosv1.ProposalID{Number: 5, AgentId: "other"},
+						HighestAcceptedValue: []byte("\x00synod-slot-v1:op-other\x00different"),
+					}, nil
+				}
+				return &paxosv1.PromiseResponse{AgentId: "peer-1", Promised: true}, nil
+			},
+			acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+				mu.Lock()
+				acceptCalls++
+				n := acceptCalls
+				mu.Unlock()
+				if n == 1 {
+					return nil, errors.New("transient phase2 failure")
+				}
+				return &paxosv1.AcceptedResponse{AgentId: "peer-1", Accepted: true, HighestPromisedId: req.ProposalId}, nil
+			},
+			kvEntries: map[string]*paxosv1.GetKVEntryResponse{
+				"/cas/lose": {Key: "/cas/lose", Value: []byte("different"), Type: "data", Version: 1},
+			},
+			syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+				return &paxosv1.SyncResponse{AgentId: "peer-1", Keys: map[string]uint64{"/cas/lose": 1}}, nil
+			},
+		}
+		peer2 := &mockPeer{agentID: "peer-2", err: errors.New("offline")}
+		_ = store.AddMember(peer1.agentID, state.PeerInfo{ShortName: "P1", GRPCAddr: "localhost:1"})
+		_ = store.AddMember(peer2.agentID, state.PeerInfo{ShortName: "P2", GRPCAddr: "localhost:2"})
+		api.cell.SetPeers([]paxos.PeerClient{peer1, peer2})
+
+		resp, err := api.CompareAndWrite(context.Background(), "/cas/lose", nil, []byte("mine"), paxos.QuorumMajority)
+		if err != nil || resp.GetSuccess() || !strings.Contains(resp.GetMessage(), "old value mismatch") {
+			t.Fatalf("expected permanent mismatch after losing pendingSlot, got resp=%+v err=%v", resp, err)
+		}
+	})
+
+	// Subcase B: losing pendingSlot to an identical-state value retries and wins slot 2.
+	t.Run("same-value-retry", func(t *testing.T) {
+		api, store, cleanup := setupTest(t)
+		defer cleanup()
+
+		if err := store.CommitKV("/cas/lose-same", []byte("same"), "data", 1); err != nil {
+			t.Fatalf("seed v1: %v", err)
+		}
+		var mu sync.Mutex
+		acceptCalls := 0
+		peer1 := &mockPeer{
+			agentID: "peer-1",
+			prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+				mu.Lock()
+				n := acceptCalls
+				mu.Unlock()
+				if n >= 1 && req.Key == "/cas/lose-same@2" {
+					return &paxosv1.PromiseResponse{
+						AgentId:              "peer-1",
+						Promised:             true,
+						HighestAcceptedId:    &paxosv1.ProposalID{Number: 5, AgentId: "other"},
+						HighestAcceptedValue: []byte("\x00synod-slot-v1:op-other\x00same"),
+					}, nil
+				}
+				return &paxosv1.PromiseResponse{AgentId: "peer-1", Promised: true}, nil
+			},
+			acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+				mu.Lock()
+				acceptCalls++
+				n := acceptCalls
+				mu.Unlock()
+				if n == 1 {
+					return nil, errors.New("transient phase2 failure")
+				}
+				return &paxosv1.AcceptedResponse{AgentId: "peer-1", Accepted: true, HighestPromisedId: req.ProposalId}, nil
+			},
+		}
+		peer2 := &mockPeer{agentID: "peer-2", err: errors.New("offline")}
+		_ = store.AddMember(peer1.agentID, state.PeerInfo{ShortName: "P1", GRPCAddr: "localhost:1"})
+		_ = store.AddMember(peer2.agentID, state.PeerInfo{ShortName: "P2", GRPCAddr: "localhost:2"})
+		api.cell.SetPeers([]paxos.PeerClient{peer1, peer2})
+
+		resp, err := api.CompareAndWrite(context.Background(), "/cas/lose-same", []byte("same"), []byte("same"), paxos.QuorumMajority)
+		if err != nil || !resp.GetSuccess() || resp.GetVersion() != 3 {
+			t.Fatalf("expected retry to win slot 3 after losing pendingSlot 2, got resp=%+v err=%v", resp, err)
+		}
+	})
 }

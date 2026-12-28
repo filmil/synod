@@ -26,6 +26,7 @@ go_test(
     srcs = ["userapi_test.go"],
     embed = [":userapi"],
     deps = [
+        "//internal/constants",
         "//internal/paxos",
         "//internal/state",
         "//proto/paxos/v1:paxosv1_go_proto",
