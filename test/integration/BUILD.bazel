@@ -4,12 +4,13 @@ load("@rules_go//go:def.bzl", "go_test")
 
 go_test(
     name = "integration_test",
-    size = "large",
     srcs = [
         "integration_test.go",
         "lock_test.go",
         "ping_test.go",
     ],
+    # Multi-node SQLite integration tests run exclusively to avoid competing
+    # with parallel unit tests for disk fsync bandwidth (see issue #129).
     tags = [
         "exclusive",
     ],
