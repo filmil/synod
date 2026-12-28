@@ -56,6 +56,11 @@ func (p *Proposer) SetPeers(peers []PeerClient) {
 
 // Propose executes the full Paxos protocol (Phase 1 and Phase 2) to establish consensus on a value for a key.
 func (p *Proposer) Propose(ctx context.Context, key string, value []byte, qt QuorumType) ([]byte, error) {
+	chosen, _, err := p.proposeTracked(ctx, key, value, nil, qt)
+	return chosen, err
+}
+
+func (p *Proposer) proposeTracked(ctx context.Context, key string, proposed []byte, isOwn func([]byte) bool, qt QuorumType) ([]byte, bool, error) {
 	p.mu.Lock()
 	proposalID := &paxosv1.ProposalID{
 		Number:  p.nextNum,
@@ -90,10 +95,12 @@ func (p *Proposer) Propose(ctx context.Context, key string, value []byte, qt Quo
 
 	if len(promises) < required {
 		glog.Warningf("Proposer(%s): Phase 1 failed for key %s: no quorum (got %d, need %d)", p.agentID, key, len(promises), required)
-		return nil, fmt.Errorf("failed to reach quorum in Phase 1 (Prepare): got %d, need %d", len(promises), required)
+		// Phase 1 carries no value, so our proposal cannot have been accepted.
+		return nil, false, fmt.Errorf("failed to reach quorum in Phase 1 (Prepare): got %d, need %d", len(promises), required)
 	}
 
 	// Pick the value from the highest accepted proposal
+	value := proposed
 	var highestID *paxosv1.ProposalID
 	for _, promise := range promises {
 		if promise.HighestAcceptedId != nil {
@@ -103,6 +110,7 @@ func (p *Proposer) Propose(ctx context.Context, key string, value []byte, qt Quo
 			}
 		}
 	}
+	sentOwn := isOwn != nil && isOwn(value)
 
 	// Phase 2: Accept
 	accepts, acceptRejections := p.sendAccept(ctx, peers, key, proposalID, value, nonce, required)
@@ -122,11 +130,87 @@ func (p *Proposer) Propose(ctx context.Context, key string, value []byte, qt Quo
 
 	if len(accepts) < required {
 		glog.Warningf("Proposer(%s): Phase 2 failed for key %s: no quorum (got %d, need %d)", p.agentID, key, len(accepts), required)
-		return nil, fmt.Errorf("failed to reach quorum in Phase 2 (Accept): got %d, need %d", len(accepts), required)
+		return nil, sentOwn, fmt.Errorf("failed to reach quorum in Phase 2 (Accept): got %d, need %d", len(accepts), required)
 	}
 
 	glog.Infof("Proposer(%s): Consensus reached for key %s", p.agentID, key)
-	return value, nil
+	return value, false, nil
+}
+
+func (p *Proposer) resolveSlot(ctx context.Context, key string, qt QuorumType) (bool, []byte, error) {
+	const maxAttempts = 3
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return false, nil, ctx.Err()
+		}
+		p.mu.Lock()
+		proposalID := &paxosv1.ProposalID{
+			Number:  p.nextNum,
+			AgentId: p.agentID,
+		}
+		p.nextNum++
+		peers := append([]PeerClient(nil), p.peers...)
+		p.mu.Unlock()
+
+		nonce := uuid.New().String()
+		required := requiredWithPeers(peers, qt)
+
+		promises, rejections := p.sendPrepare(ctx, peers, key, proposalID, nonce, required)
+		var highestPromised uint64
+		for _, resp := range promises {
+			if resp.HighestPromisedId != nil && resp.HighestPromisedId.Number > highestPromised {
+				highestPromised = resp.HighestPromisedId.Number
+			}
+		}
+		for _, resp := range rejections {
+			if resp.HighestPromisedId != nil && resp.HighestPromisedId.Number > highestPromised {
+				highestPromised = resp.HighestPromisedId.Number
+			}
+		}
+		p.fastForwardNextNum(highestPromised, "resolve promises")
+
+		if len(promises) < required {
+			if len(rejections) > 0 && attempt < maxAttempts-1 {
+				continue
+			}
+			return false, nil, fmt.Errorf("failed to reach quorum in Phase 1 (Prepare) while resolving %s: got %d, need %d", key, len(promises), required)
+		}
+
+		var highestID *paxosv1.ProposalID
+		var highestVal []byte
+		for _, promise := range promises {
+			if promise.HighestAcceptedId != nil && isGreater(promise.HighestAcceptedId, highestID) {
+				highestID = promise.HighestAcceptedId
+				highestVal = promise.HighestAcceptedValue
+			}
+		}
+		if highestID == nil {
+			return false, nil, nil
+		}
+
+		accepts, acceptRejections := p.sendAccept(ctx, peers, key, proposalID, highestVal, nonce, required)
+		highestPromised = 0
+		for _, resp := range accepts {
+			if resp.HighestPromisedId != nil && resp.HighestPromisedId.Number > highestPromised {
+				highestPromised = resp.HighestPromisedId.Number
+			}
+		}
+		for _, resp := range acceptRejections {
+			if resp.HighestPromisedId != nil && resp.HighestPromisedId.Number > highestPromised {
+				highestPromised = resp.HighestPromisedId.Number
+			}
+		}
+		p.fastForwardNextNum(highestPromised, "resolve accept rejections")
+
+		if len(accepts) < required {
+			if len(acceptRejections) > 0 && attempt < maxAttempts-1 {
+				continue
+			}
+			return false, nil, fmt.Errorf("failed to reach quorum in Phase 2 (Accept) while resolving %s: got %d, need %d", key, len(accepts), required)
+		}
+		return true, highestVal, nil
+	}
+	return false, nil, fmt.Errorf("failed to resolve slot %s after %d attempts", key, maxAttempts)
 }
 
 func (p *Proposer) fastForwardNextNum(highestPromised uint64, phase string) {
@@ -216,16 +300,18 @@ func (p *Proposer) sendPrepare(ctx context.Context, peers []PeerClient, key stri
 	for remaining := len(peers); remaining > 0; remaining-- {
 		select {
 		case res := <-ch:
-			if res.err != nil || res.resp == nil {
-				continue
-			}
-			if res.resp.Promised {
-				promises = append(promises, res.resp)
-				if len(promises) >= required {
-					return promises, rejections
+			if res.err == nil && res.resp != nil {
+				if res.resp.Promised {
+					promises = append(promises, res.resp)
+					if len(promises) >= required {
+						return promises, rejections
+					}
+				} else {
+					rejections = append(rejections, res.resp)
 				}
-			} else {
-				rejections = append(rejections, res.resp)
+			}
+			if len(promises)+remaining-1 < required {
+				return promises, rejections
 			}
 		case <-rpcCtx.Done():
 			return promises, rejections
@@ -294,31 +380,34 @@ func (p *Proposer) sendAccept(ctx context.Context, peers []PeerClient, key strin
 	for remaining := len(peers); remaining > 0; remaining-- {
 		select {
 		case res := <-ch:
-			if res.err != nil || res.resp == nil {
-				continue
-			}
-			if res.resp.Accepted {
-				accepts = append(accepts, res.resp)
-				if len(accepts) >= required {
-					left := remaining - 1
-					if left == 0 {
-						drained = true
-					} else {
-						go func(n int) {
-							defer cancel()
-							for i := 0; i < n; i++ {
-								select {
-								case <-ch:
-								case <-rpcCtx.Done():
-									return
+			if res.err == nil && res.resp != nil {
+				if res.resp.Accepted {
+					accepts = append(accepts, res.resp)
+					if len(accepts) >= required {
+						left := remaining - 1
+						if left == 0 {
+							drained = true
+						} else {
+							go func(n int) {
+								defer cancel()
+								for i := 0; i < n; i++ {
+									select {
+									case <-ch:
+									case <-rpcCtx.Done():
+										return
+									}
 								}
-							}
-						}(left)
+							}(left)
+						}
+						return accepts, rejections
 					}
-					return accepts, rejections
+				} else {
+					rejections = append(rejections, res.resp)
 				}
-			} else {
-				rejections = append(rejections, res.resp)
+			}
+			if len(accepts)+remaining-1 < required {
+				drained = true
+				return accepts, rejections
 			}
 		case <-rpcCtx.Done():
 			drained = true

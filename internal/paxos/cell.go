@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"math/rand"
 	"strings"
 	"sync"
@@ -287,12 +288,9 @@ func (c *Cell) SetPeers(peers []PeerClient) {
 	c.proposer.SetPeers(peers)
 }
 
-const slotEnvelopeMagic = "\x00synod-op:"
+const slotEnvelopeMagic = "\x00synod-slot-v1:"
 
 func wrapSlotValue(opID string, payload []byte) []byte {
-	if opID == "" {
-		return append([]byte(nil), payload...)
-	}
 	hdr := slotEnvelopeMagic + opID + "\x00"
 	out := make([]byte, len(hdr)+len(payload))
 	copy(out, hdr)
@@ -313,49 +311,106 @@ func unwrapSlotValue(raw []byte) (string, []byte) {
 }
 
 // ProposeSlot runs a single Paxos consensus instance at key@targetVersion
-// carrying an internal opID envelope, commits the unwrapped payload to kv_store,
-// and reports whether this opID won the slot (without retrying at higher versions).
-func (c *Cell) ProposeSlot(ctx context.Context, key string, targetVersion uint64, opID string, value []byte, qt QuorumType) (bool, error) {
+// carrying opID inside an internal slot envelope, commits the unwrapped
+// payload to kv_store, and reports the consensus outcome without retrying at
+// higher versions.
+//
+// Parameters:
+//   - ctx: context bounding RPC calls for this consensus round.
+//   - key: validated absolute Unix-style key path to update.
+//   - targetVersion: Paxos slot version to propose; must be >= 1.
+//   - opID: unique non-empty operation identifier containing no NUL bytes.
+//   - value: raw payload bytes to store if opID wins the slot.
+//   - qt: quorum requirement for Phase 1 and Phase 2.
+//
+// Returns:
+//   - won: true only when a qt quorum decided this exact opID for the slot.
+//   - uncertain: true when an error occurred after Phase 2 Accept may have
+//     carried opID (or CommitKV failed after opID won), meaning the caller
+//     should call ResolveSlot before abandoning or re-proposing.
+//   - err: validation/policy error (wrapped with backoff.Permanent) or
+//     transient consensus/storage failure.
+func (c *Cell) ProposeSlot(ctx context.Context, key string, targetVersion uint64, opID string, value []byte, qt QuorumType) (won bool, uncertain bool, err error) {
 	if err := state.ValidateKey(key); err != nil {
-		return false, err
+		return false, false, backoff.Permanent(err)
+	}
+	if targetVersion == 0 {
+		return false, false, backoff.Permanent(fmt.Errorf("targetVersion must be >= 1"))
+	}
+	if opID == "" || strings.ContainsRune(opID, 0) {
+		return false, false, backoff.Permanent(fmt.Errorf("invalid proposal opID"))
 	}
 	if checker := c.getLockChecker(); checker != nil {
 		if err := checker(ctx, key); err != nil {
-			return false, backoff.Permanent(fmt.Errorf("write refused by lock policy: %w", err))
+			return false, false, backoff.Permanent(fmt.Errorf("write refused by lock policy: %w", err))
 		}
 	}
 
 	instanceKey := fmt.Sprintf("%s@%d", key, targetVersion)
 	glog.Infof("Cell(%s): Proposing slot %s (op=%s)", c.agentID, instanceKey, opID)
 
-	chosenRaw, err := c.proposer.Propose(ctx, instanceKey, wrapSlotValue(opID, value), qt)
+	chosenRaw, uncertain, err := c.proposer.proposeTracked(
+		ctx,
+		instanceKey,
+		wrapSlotValue(opID, value),
+		func(raw []byte) bool {
+			gotOp, _ := unwrapSlotValue(raw)
+			return gotOp == opID
+		},
+		qt,
+	)
+	if err != nil {
+		return false, uncertain, err
+	}
+
+	chosenOpID, chosenPayload := unwrapSlotValue(chosenRaw)
+	if err := c.store.CommitKV(key, chosenPayload, "data", targetVersion); err != nil {
+		return false, chosenOpID == opID, fmt.Errorf("failed to commit kv: %w", err)
+	}
+	return chosenOpID == opID, false, nil
+}
+
+// ResolveSlot runs a quorum Phase 1 (and Phase 2 if a value was already
+// accepted) on key@targetVersion to determine whether opID won consensus,
+// committing any decided payload to kv_store.
+//
+// Parameters:
+//   - ctx: context bounding quorum RPC calls.
+//   - key: validated absolute Unix-style key path.
+//   - targetVersion: Paxos slot version to resolve; must be >= 1.
+//   - opID: non-empty operation identifier containing no NUL bytes.
+//   - qt: quorum requirement for resolution.
+//
+// Returns:
+//   - won: true only if a qt quorum confirmed opID is the decided value for
+//     key@targetVersion; false if the slot is undecided or decided by another
+//     operation.
+//   - err: validation error (wrapped with backoff.Permanent) or transient
+//     consensus/storage failure.
+func (c *Cell) ResolveSlot(ctx context.Context, key string, targetVersion uint64, opID string, qt QuorumType) (won bool, err error) {
+	if err := state.ValidateKey(key); err != nil {
+		return false, backoff.Permanent(err)
+	}
+	if targetVersion == 0 {
+		return false, backoff.Permanent(fmt.Errorf("targetVersion must be >= 1"))
+	}
+	if opID == "" || strings.ContainsRune(opID, 0) {
+		return false, backoff.Permanent(fmt.Errorf("invalid proposal opID"))
+	}
+
+	decided, chosenRaw, err := c.proposer.resolveSlot(ctx, fmt.Sprintf("%s@%d", key, targetVersion), qt)
 	if err != nil {
 		return false, err
+	}
+	if !decided {
+		return false, nil
 	}
 
 	chosenOpID, chosenPayload := unwrapSlotValue(chosenRaw)
 	if err := c.store.CommitKV(key, chosenPayload, "data", targetVersion); err != nil {
 		return false, fmt.Errorf("failed to commit kv: %w", err)
 	}
-	return opID != "" && chosenOpID == opID, nil
-}
-
-// DidWinSlot reports whether opID won any local Paxos acceptor slot for key in
-// the inclusive version range [fromVersion, toVersion], returning that version.
-func (c *Cell) DidWinSlot(key, opID string, fromVersion, toVersion uint64) (uint64, bool) {
-	if opID == "" || fromVersion == 0 || toVersion < fromVersion {
-		return 0, false
-	}
-	for ver := fromVersion; ver <= toVersion; ver++ {
-		_, _, acceptedRaw, err := c.store.GetAcceptorState(fmt.Sprintf("%s@%d", key, ver))
-		if err != nil {
-			continue
-		}
-		if gotOp, _ := unwrapSlotValue(acceptedRaw); gotOp == opID {
-			return ver, true
-		}
-	}
-	return 0, false
+	return chosenOpID == opID, nil
 }
 
 // Propose attempts to reach consensus on updating a key with a new value using the
@@ -365,28 +420,36 @@ func (c *Cell) Propose(ctx context.Context, key string, value []byte, qt QuorumT
 		return err
 	}
 	opID := uuid.New().String()
-	var startCheckDone bool
-	var firstTargetVer uint64
+	var pendingSlot uint64
 
 	bo := backoff.New()
 	bo.MaxElapsedTime = 2 * time.Minute
 
 	return bo.Retry(ctx, "Propose", func() error {
-		_, _, version, _, err := c.store.GetKVEntry(key)
-		if err != nil {
-			return fmt.Errorf("failed to get KV entry for %s: %w", key, err)
-		}
-		if !startCheckDone {
-			startCheckDone = true
-			firstTargetVer = version + 1
-		} else if version >= firstTargetVer {
-			if _, ok := c.DidWinSlot(key, opID, firstTargetVer, version); ok {
+		if pendingSlot != 0 {
+			won, err := c.ResolveSlot(ctx, key, pendingSlot, opID, qt)
+			if err != nil {
+				return err
+			}
+			pendingSlot = 0
+			if won {
 				return nil
 			}
 		}
 
-		won, err := c.ProposeSlot(ctx, key, version+1, opID, value, qt)
+		_, _, version, _, err := c.store.GetKVEntry(key)
 		if err != nil {
+			return fmt.Errorf("failed to get KV entry for %s: %w", key, err)
+		}
+		if version == math.MaxUint64 {
+			return backoff.Permanent(fmt.Errorf("version overflow for key %s", key))
+		}
+
+		won, uncertain, err := c.ProposeSlot(ctx, key, version+1, opID, value, qt)
+		if err != nil {
+			if uncertain {
+				pendingSlot = version + 1
+			}
 			return err
 		}
 		if won {
@@ -719,11 +782,21 @@ func (c *Cell) CatchUp(ctx context.Context, p PeerClient, key string) {
 	glog.Infof("Cell(%s): Catching up entry %s type %s version %d", c.agentID, key, resp.Type, resp.Version)
 
 	// Record the caught-up value on its versioned slot key when Version > 0
-	// and no accepted value already exists (preserving any opID envelope).
+	// and no accepted value already exists. Use synthetic ballot Number 0 so a
+	// real Paxos ballot (Number >= 1) carrying the winning opID envelope always
+	// takes precedence in Phase 1, and wrap non-membership payloads with an
+	// empty opID envelope so binary bytes matching slotEnvelopeMagic round-trip
+	// intact.
 	if resp.Version > 0 {
 		slotKey := fmt.Sprintf("%s@%d", key, resp.Version)
-		if _, curAccID, _, _ := c.store.GetAcceptorState(slotKey); curAccID == nil {
-			if err := c.store.SetAcceptedValue(slotKey, &paxosv1.ProposalID{Number: resp.Version, AgentId: p.AgentID()}, val); err != nil {
+		if _, curAccID, _, gErr := c.store.GetAcceptorState(slotKey); gErr != nil {
+			glog.Errorf("Cell(%s): Failed to read acceptor state for %s during catchup: %v", c.agentID, slotKey, gErr)
+		} else if curAccID == nil {
+			slotVal := val
+			if resp.Type != "membership" && key != constants.PeersKey {
+				slotVal = wrapSlotValue("", val)
+			}
+			if err := c.store.SetAcceptedValue(slotKey, &paxosv1.ProposalID{Number: 0, AgentId: p.AgentID()}, slotVal); err != nil {
 				glog.Errorf("Cell(%s): Failed to set accepted value during catchup: %v", c.agentID, err)
 			}
 		}
