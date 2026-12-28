@@ -974,29 +974,37 @@ func TestUserAPI_Read_ConcurrentHigherVersionAndReadQuorumAllLagging(t *testing.
 	if err := store.CommitKV(key, []byte("v1"), "data", 1); err != nil {
 		t.Fatalf("seed v1: %v", err)
 	}
-	// Peer 1 is lagging in kv_store (v0) but accepted v1; Peer 2 already advanced to v2.
-	peer1 := &mockPeer{
-		agentID:   "peer-1",
-		kvEntries: map[string]*paxosv1.GetKVEntryResponse{key: {Key: key, Version: 0}},
-		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+	// Seed self's acceptor_state for v1 so any quorum intersecting self sees v1
+	// accepted regardless of peer reply ordering.
+	if err := store.SetAcceptedValue(key+"@1", &paxosv1.ProposalID{Number: 1, AgentId: "self"}, []byte("\x00synod-slot-v1:op-1\x00v1")); err != nil {
+		t.Fatalf("seed acceptor v1: %v", err)
+	}
+	v1PrepareFn := func(agentID string) func(context.Context, *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+		return func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
 			if req.Key == key+"@1" {
 				return &paxosv1.PromiseResponse{
-					AgentId:              "peer-1",
+					AgentId:              agentID,
 					Promised:             true,
 					HighestAcceptedId:    &paxosv1.ProposalID{Number: 1, AgentId: "self"},
 					HighestAcceptedValue: []byte("\x00synod-slot-v1:op-1\x00v1"),
 				}, nil
 			}
-			return &paxosv1.PromiseResponse{AgentId: "peer-1", Promised: true}, nil
-		},
+			return &paxosv1.PromiseResponse{AgentId: agentID, Promised: true}, nil
+		}
 	}
-	peer2 := &mockPeer{
+	// Peer 1 is lagging in kv_store (v0) but accepted v1; Peer 2 already advanced to v2.
+	peer1 := &mockPeer{
+		agentID:   "peer-1",
+		kvEntries: map[string]*paxosv1.GetKVEntryResponse{key: {Key: key, Version: 0}},
+		prepareFn: v1PrepareFn("peer-1"),
+	}
+	peer2Advanced := &mockPeer{
 		agentID:   "peer-2",
 		kvEntries: map[string]*paxosv1.GetKVEntryResponse{key: {Key: key, Value: []byte("v2"), Version: 2}},
 	}
 	_ = store.AddMember(peer1.agentID, state.PeerInfo{ShortName: "P1", GRPCAddr: "localhost:1"})
-	_ = store.AddMember(peer2.agentID, state.PeerInfo{ShortName: "P2", GRPCAddr: "localhost:2"})
-	api.cell.SetPeers([]paxos.PeerClient{peer1, peer2})
+	_ = store.AddMember(peer2Advanced.agentID, state.PeerInfo{ShortName: "P2", GRPCAddr: "localhost:2"})
+	api.cell.SetPeers([]paxos.PeerClient{peer1, peer2Advanced})
 
 	// READ_QUORUM_MAJORITY still succeeds via {self, peer1} even though peer2 has v2.
 	resp, err := api.Read(context.Background(), key, paxosv1.ReadQuorum_READ_QUORUM_MAJORITY)
@@ -1005,15 +1013,24 @@ func TestUserAPI_Read_ConcurrentHigherVersionAndReadQuorumAllLagging(t *testing.
 	}
 
 	// READ_QUORUM_ALL succeeds when both peers are lagging in kv_store yet hold accepted v1.
-	peer2.kvEntries[key] = &paxosv1.GetKVEntryResponse{Key: key, Version: 0}
-	peer2.prepareFn = peer1.prepareFn
+	// Use fresh mockPeer instances so concurrent in-flight goroutines from the prior Read cannot race.
+	peer2Lagging := &mockPeer{
+		agentID:   "peer-2",
+		kvEntries: map[string]*paxosv1.GetKVEntryResponse{key: {Key: key, Version: 0}},
+		prepareFn: v1PrepareFn("peer-2"),
+	}
+	api.cell.SetPeers([]paxos.PeerClient{peer1, peer2Lagging})
 	resp, err = api.Read(context.Background(), key, paxosv1.ReadQuorum_READ_QUORUM_ALL)
 	if err != nil || string(resp.GetValue()) != "v1" || resp.GetVersion() != 1 {
 		t.Fatalf("expected READ_QUORUM_ALL with lagging peers holding v1 to succeed, got resp=%+v err=%v", resp, err)
 	}
 
 	// READ_QUORUM_ALL fails when peer2 is unreachable.
-	peer2.err = errors.New("partitioned")
+	peer2Down := &mockPeer{
+		agentID: "peer-2",
+		err:     errors.New("partitioned"),
+	}
+	api.cell.SetPeers([]paxos.PeerClient{peer1, peer2Down})
 	if _, err := api.Read(context.Background(), key, paxosv1.ReadQuorum_READ_QUORUM_ALL); err == nil {
 		t.Fatalf("expected READ_QUORUM_ALL to fail with partitioned peer2")
 	}
