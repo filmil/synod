@@ -271,8 +271,8 @@ func TestCell_CatchUpAppliesEmptyValueDeletion(t *testing.T) {
 	if err != nil || !del || ver != 2 || len(val) != 0 {
 		t.Fatalf("CatchUp dropped empty-value deletion: val=%q ver=%d del=%v err=%v", string(val), ver, del, err)
 	}
-	if _, aID, _, err := store.GetAcceptorState("/foo/_lockable"); err != nil || aID == nil || aID.Number != 2 {
-		t.Fatalf("expected CatchUp to record acceptor state v2, got aID=%+v err=%v", aID, err)
+	if _, aID, _, err := store.GetAcceptorState("/foo/_lockable@2"); err != nil || aID == nil || aID.Number != 2 {
+		t.Fatalf("expected CatchUp to record acceptor state on /foo/_lockable@2, got aID=%+v err=%v", aID, err)
 	}
 
 	// Stale CatchUp (v1 <= local v2) must not regress kv_store or acceptor_state.
@@ -289,7 +289,7 @@ func TestCell_CatchUpAppliesEmptyValueDeletion(t *testing.T) {
 	if val, _, ver, del, err = store.GetKVEntry("/foo/_lockable"); err != nil || !del || ver != 2 || len(val) != 0 {
 		t.Fatalf("stale CatchUp regressed kv_store: val=%q ver=%d del=%v err=%v", string(val), ver, del, err)
 	}
-	if _, aID, _, err := store.GetAcceptorState("/foo/_lockable"); err != nil || aID == nil || aID.Number != 2 {
+	if _, aID, _, err := store.GetAcceptorState("/foo/_lockable@2"); err != nil || aID == nil || aID.Number != 2 {
 		t.Fatalf("stale CatchUp regressed acceptor state: aID=%+v err=%v", aID, err)
 	}
 

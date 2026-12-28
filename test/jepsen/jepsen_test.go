@@ -662,8 +662,6 @@ func TestJepsen_LockReleaseAndDeletionReplication(t *testing.T) {
 // SetAcceptedValue / CatchUp never lowers an Acceptor's promised proposal ID
 // (Paxos P2b invariant) and that concurrent SyncWithPeers + Propose runs cleanly.
 func TestJepsen_CatchUpPreservesAcceptorPromisesAndRaceFreeProposer(t *testing.T) {
-	requireOpenBugs(t, "https://github.com/filmil/synod/issues/122")
-
 	c := NewJepsenCluster(t, ClusterOptions{
 		NumNodes:     3,
 		EnableMTLS:   false,

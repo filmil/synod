@@ -340,18 +340,38 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
-// GetAcceptorState retrieves the highest promised and accepted proposal IDs, and the
-// accepted value for a given key.
-func (s *Store) GetAcceptorState(key string) (promisedID *paxosv1.ProposalID, acceptedID *paxosv1.ProposalID, acceptedValue []byte, err error) {
-	if err := ValidateKey(key); err != nil {
-		return nil, nil, nil, err
+func compareProposalID(a, b *paxosv1.ProposalID) int {
+	if a == nil && b == nil {
+		return 0
 	}
+	if a == nil {
+		return -1
+	}
+	if b == nil {
+		return 1
+	}
+	if a.Number < b.Number {
+		return -1
+	}
+	if a.Number > b.Number {
+		return 1
+	}
+	switch {
+	case a.AgentId < b.AgentId:
+		return -1
+	case a.AgentId > b.AgentId:
+		return 1
+	default:
+		return 0
+	}
+}
 
+func (s *Store) getAcceptorStateLocked(key string) (promisedID *paxosv1.ProposalID, acceptedID *paxosv1.ProposalID, acceptedValue []byte, err error) {
 	var pIDNum, aIDNum sql.NullInt64
 	var pIDAgent, aIDAgent sql.NullString
 
 	err = s.db.QueryRow(`
-		SELECT promised_id_num, promised_id_agent, accepted_id_num, accepted_id_agent, accepted_value 
+		SELECT promised_id_num, promised_id_agent, accepted_id_num, accepted_id_agent, accepted_value
 		FROM acceptor_state WHERE key = ?`, key).Scan(
 		&pIDNum, &pIDAgent, &aIDNum, &aIDAgent, &acceptedValue)
 
@@ -372,19 +392,46 @@ func (s *Store) GetAcceptorState(key string) (promisedID *paxosv1.ProposalID, ac
 	return promisedID, acceptedID, acceptedValue, nil
 }
 
+// GetAcceptorState retrieves the highest promised and accepted proposal IDs, and the
+// accepted value for a given key.
+func (s *Store) GetAcceptorState(key string) (promisedID *paxosv1.ProposalID, acceptedID *paxosv1.ProposalID, acceptedValue []byte, err error) {
+	if err := ValidateKey(key); err != nil {
+		return nil, nil, nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.getAcceptorStateLocked(key)
+}
+
 // SetPromisedID records a promise not to accept proposals with a lower ID for a given key.
+// It never lowers an existing higher promise.
 func (s *Store) SetPromisedID(key string, id *paxosv1.ProposalID) error {
 	if err := ValidateKey(key); err != nil {
 		return err
 	}
+	if id == nil {
+		return fmt.Errorf("proposal ID is required")
+	}
+	if id.Number > math.MaxInt64 {
+		return fmt.Errorf("proposal ID number %d exceeds int64 range", id.Number)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	curPromised, _, _, err := s.getAcceptorStateLocked(key)
+	if err != nil {
+		return fmt.Errorf("failed to read acceptor state: %w", err)
+	}
+	if compareProposalID(id, curPromised) <= 0 {
+		return nil
+	}
 
-	_, err := s.db.Exec(`
+	_, err = s.db.Exec(`
 		INSERT INTO acceptor_state (key, promised_id_num, promised_id_agent)
 		VALUES (?, ?, ?)
 		ON CONFLICT(key) DO UPDATE SET
 			promised_id_num = excluded.promised_id_num,
 			promised_id_agent = excluded.promised_id_agent`,
-		key, id.Number, id.AgentId)
+		key, int64(id.Number), id.AgentId)
 	if err != nil {
 		return fmt.Errorf("failed to set promised ID: %w", err)
 	}
@@ -392,12 +439,32 @@ func (s *Store) SetPromisedID(key string, id *paxosv1.ProposalID) error {
 }
 
 // SetAcceptedValue records the acceptance of a proposal for a given key.
+// To uphold Paxos P2b and prevent equivocation, calls with id < promised_id or
+// id <= accepted_id are ignored without mutating persisted state.
 func (s *Store) SetAcceptedValue(key string, id *paxosv1.ProposalID, value []byte) error {
 	if err := ValidateKey(key); err != nil {
 		return err
 	}
+	if id == nil {
+		return fmt.Errorf("proposal ID is required")
+	}
+	if id.Number > math.MaxInt64 {
+		return fmt.Errorf("proposal ID number %d exceeds int64 range", id.Number)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	curPromised, curAccepted, _, err := s.getAcceptorStateLocked(key)
+	if err != nil {
+		return fmt.Errorf("failed to read acceptor state: %w", err)
+	}
+	if compareProposalID(id, curPromised) < 0 {
+		return nil
+	}
+	if curAccepted != nil && compareProposalID(id, curAccepted) <= 0 {
+		return nil
+	}
 
-	_, err := s.db.Exec(`
+	_, err = s.db.Exec(`
 		INSERT INTO acceptor_state (key, promised_id_num, promised_id_agent, accepted_id_num, accepted_id_agent, accepted_value)
 		VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT(key) DO UPDATE SET
@@ -406,7 +473,7 @@ func (s *Store) SetAcceptedValue(key string, id *paxosv1.ProposalID, value []byt
 			accepted_id_num = excluded.accepted_id_num,
 			accepted_id_agent = excluded.accepted_id_agent,
 			accepted_value = excluded.accepted_value`,
-		key, id.Number, id.AgentId, id.Number, id.AgentId, value)
+		key, int64(id.Number), id.AgentId, int64(id.Number), id.AgentId, value)
 	if err != nil {
 		return fmt.Errorf("failed to set accepted value: %w", err)
 	}

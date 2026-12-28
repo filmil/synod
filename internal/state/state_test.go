@@ -4,6 +4,7 @@ package state
 
 import (
 	"encoding/json"
+	"math"
 	"os"
 	"strings"
 	"testing"
@@ -431,5 +432,82 @@ func TestCommitKV_PropagatesEmptyValueDeletion(t *testing.T) {
 	}
 	if _, _, ver, del, err := s.GetKVEntry("/del/nil-val"); err != nil || !del || ver != 1 {
 		t.Fatalf("expected nil CommitKV to record deleted=true v1, got ver=%d del=%v err=%v", ver, del, err)
+	}
+}
+
+func TestSetAcceptedValue_PreservesHigherPromisedID(t *testing.T) {
+	s, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer s.Close()
+
+	key := "/p2b/slot@1"
+	high := &paxosv1.ProposalID{Number: 10, AgentId: "z"}
+	low := &paxosv1.ProposalID{Number: 2, AgentId: "a"}
+	mid := &paxosv1.ProposalID{Number: 5, AgentId: "m"}
+	higherA := &paxosv1.ProposalID{Number: 12, AgentId: "a"}
+	higherB := &paxosv1.ProposalID{Number: 12, AgentId: "b"}
+
+	// Validation error paths.
+	if err := s.SetPromisedID(key, nil); err == nil {
+		t.Fatalf("expected error for nil promised ProposalID")
+	}
+	if err := s.SetPromisedID(key, &paxosv1.ProposalID{Number: uint64(math.MaxInt64) + 1}); err == nil {
+		t.Fatalf("expected overflow error for promised ProposalID")
+	}
+	if err := s.SetAcceptedValue(key, nil, []byte("x")); err == nil {
+		t.Fatalf("expected error for nil accepted ProposalID")
+	}
+	if err := s.SetAcceptedValue(key, &paxosv1.ProposalID{Number: uint64(math.MaxInt64) + 1}, []byte("x")); err == nil {
+		t.Fatalf("expected overflow error for accepted ProposalID")
+	}
+
+	if err := s.SetPromisedID(key, high); err != nil {
+		t.Fatalf("SetPromisedID high: %v", err)
+	}
+	// Lower SetPromisedID and lower SetAcceptedValue must both be no-ops (P2b).
+	if err := s.SetPromisedID(key, low); err != nil {
+		t.Fatalf("SetPromisedID low: %v", err)
+	}
+	if err := s.SetAcceptedValue(key, low, []byte("low-val")); err != nil {
+		t.Fatalf("SetAcceptedValue low: %v", err)
+	}
+	if err := s.SetAcceptedValue(key, mid, []byte("mid-val")); err != nil {
+		t.Fatalf("SetAcceptedValue mid: %v", err)
+	}
+	promised, accepted, val, err := s.GetAcceptorState(key)
+	if err != nil {
+		t.Fatalf("GetAcceptorState: %v", err)
+	}
+	if promised == nil || promised.Number != 10 || promised.AgentId != "z" {
+		t.Fatalf("promised_id regressed: got %+v, want {10, z}", promised)
+	}
+	if accepted != nil || val != nil {
+		t.Fatalf("P2b violated: accepted lower proposal below promised #10: id=%+v val=%q", accepted, string(val))
+	}
+
+	// Equal to promised_id IS accepted, and duplicate equal ProposalID cannot equivocate.
+	if err := s.SetAcceptedValue(key, high, []byte("val-10")); err != nil {
+		t.Fatalf("SetAcceptedValue high: %v", err)
+	}
+	if err := s.SetAcceptedValue(key, high, []byte("equivocate")); err != nil {
+		t.Fatalf("SetAcceptedValue dup high: %v", err)
+	}
+	promised, accepted, val, err = s.GetAcceptorState(key)
+	if err != nil || promised.Number != 10 || accepted.Number != 10 || string(val) != "val-10" {
+		t.Fatalf("equal-ballot check failed: promised=%+v accepted=%+v val=%q err=%v", promised, accepted, string(val), err)
+	}
+
+	// Strictly higher ProposalID (including AgentId tie-break) advances both promised and accepted.
+	if err := s.SetAcceptedValue(key, higherA, []byte("val-12a")); err != nil {
+		t.Fatalf("SetAcceptedValue higherA: %v", err)
+	}
+	if err := s.SetAcceptedValue(key, higherB, []byte("val-12b")); err != nil {
+		t.Fatalf("SetAcceptedValue higherB: %v", err)
+	}
+	promised, accepted, val, err = s.GetAcceptorState(key)
+	if err != nil || promised.Number != 12 || promised.AgentId != "b" || accepted.Number != 12 || accepted.AgentId != "b" || string(val) != "val-12b" {
+		t.Fatalf("AgentId tie-break failed: promised=%+v accepted=%+v val=%q err=%v", promised, accepted, string(val), err)
 	}
 }
