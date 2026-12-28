@@ -10,9 +10,12 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"io"
 	"math/big"
 	"net"
 	"os"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -268,4 +271,107 @@ func TestRunGRPCServerWithTLS13MTLS(t *testing.T) {
 	if string(resp.GetValue()) != "ok" {
 		t.Fatalf("unexpected value %q, want ok", string(resp.GetValue()))
 	}
+}
+
+func TestNewPaxosClient_BoundedReconnectBackoff(t *testing.T) {
+	cp := defaultConnectParams()
+	if cp.Backoff.BaseDelay != 100*time.Millisecond || cp.Backoff.MaxDelay != 2*time.Second || cp.MinConnectTimeout != 20*time.Second {
+		t.Fatalf("unexpected defaultConnectParams: %+v", cp)
+	}
+
+	agentID, store, acceptor, cell, cleanup := setupTestGRPCServer(t)
+	defer cleanup()
+
+	ident, err := store.GetIdentity("")
+	if err != nil {
+		t.Fatalf("GetIdentity: %v", err)
+	}
+	srvLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen backend: %v", err)
+	}
+	srv := NewPaxosServer(agentID, ident, store, acceptor, cell)
+	ctx, cancel := context.WithCancel(context.Background())
+	srvErr := make(chan error, 1)
+	go func() {
+		srvErr <- RunGRPCServer(ctx, srvLis, srv)
+	}()
+	defer func() {
+		cancel()
+		if err := <-srvErr; err != nil && !strings.Contains(err.Error(), "closed network connection") {
+			t.Errorf("unexpected gRPC server exit error: %v", err)
+		}
+	}()
+
+	// Use a live toggleable TCP relay so the test port is never released (no TOCTOU race).
+	var down atomic.Bool
+	down.Store(true)
+	proxyLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen proxy: %v", err)
+	}
+	defer proxyLis.Close()
+	go func() {
+		for {
+			c, err := proxyLis.Accept()
+			if err != nil {
+				return
+			}
+			if down.Load() {
+				_ = c.Close()
+				continue
+			}
+			go func(client net.Conn) {
+				defer client.Close()
+				up, err := net.DialTimeout("tcp", srvLis.Addr().String(), time.Second)
+				if err != nil {
+					return
+				}
+				defer up.Close()
+				done := make(chan struct{}, 2)
+				go func() { _, _ = io.Copy(up, client); done <- struct{}{} }()
+				go func() { _, _ = io.Copy(client, up); done <- struct{}{} }()
+				<-done
+			}(c)
+		}
+	}()
+
+	pc, err := NewPaxosClient("peer", proxyLis.Addr().String())
+	if err != nil {
+		t.Fatalf("NewPaxosClient: %v", err)
+	}
+	defer pc.Close()
+
+	// Keep the outage active across multiple real subchannel reconnect attempts so
+	// grpc-go's default backoff (1s, 1.6s, 2.56s, ...) would exceed the recovery window.
+	outageEnd := time.Now().Add(4 * time.Second)
+	sawFailure := false
+	for time.Now().Before(outageEnd) {
+		rCtx, rCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		if _, err := pc.Ping(rCtx, &paxosv1.PingRequest{AgentId: "probe", Nonce: "fail"}); err != nil {
+			sawFailure = true
+		}
+		rCancel()
+		time.Sleep(150 * time.Millisecond)
+	}
+	if !sawFailure {
+		t.Fatalf("expected Ping RPCs to fail while relay was closed")
+	}
+
+	down.Store(false)
+
+	// With MaxDelay=2s (up to 2.4s with Jitter=0.2), recovery completes within 3.5s.
+	deadline := time.Now().Add(3500 * time.Millisecond)
+	var lastErr error
+	for time.Now().Before(deadline) {
+		rCtx, rCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		resp, err := pc.Ping(rCtx, &paxosv1.PingRequest{AgentId: "probe", Nonce: "recover"})
+		rCancel()
+		if err == nil && resp.GetAgentId() == agentID {
+			return
+		}
+		lastErr = err
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("PaxosClient failed to reconnect within 3.5s after 4s outage (last err: %v)", lastErr)
 }

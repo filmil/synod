@@ -26,6 +26,7 @@ go_library(
         "//proto/paxos/v1:paxosv1_go_proto",
         "@com_github_golang_glog//:glog",
         "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//backoff",
         "@org_golang_google_grpc//channelz/grpc_channelz_v1",
         "@org_golang_google_grpc//channelz/service",
         "@org_golang_google_grpc//credentials",

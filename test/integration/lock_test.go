@@ -77,8 +77,11 @@ func TestIntegration_Locks(t *testing.T) {
 	defer cancel()
 
 	resp, err := agents[0].srv.AcquireLock(ctx, &paxosv1.AcquireLockRequest{
-		KeyPath:    "/foo/_lockable/bar",
-		DurationMs: 10000, // 10 seconds
+		KeyPath: "/foo/_lockable/bar",
+		// Use a 25s lease (not 10s) so slow SQLite fsyncs do not expire the
+		// lease before ReleaseLock finishes (see issue #129). Test5 acquires
+		// after ReleaseLock succeeds once #121 lands, or after TTL expiry before.
+		DurationMs: 25000,
 	})
 	if err != nil {
 		t.Fatalf("AcquireLock failed: %v", err)
@@ -126,12 +129,13 @@ func TestIntegration_Locks(t *testing.T) {
 	glog.V(1).Infof("Test 4: attempt to reacquire the lock via a different agent.")
 	// Agent 1 must acquire the lock first because /foo/_lockable/bar is a lockable path.
 	bo := backoff.New()
-	bo.MaxElapsedTime = 30 * time.Second
+	// Exceeds the 25s lease TTL while #121 stays open on pre-#121 branches.
+	bo.MaxElapsedTime = 45 * time.Second
 
 	err = bo.Retry(ctx, "Test5_AcquireLock", func() error {
 		resp, err = agents[1].srv.AcquireLock(ctx, &paxosv1.AcquireLockRequest{
 			KeyPath:    "/foo/_lockable/bar",
-			DurationMs: 10000,
+			DurationMs: 25000, // Generous TTL for slow SQLite fsyncs (#129).
 		})
 		if err != nil {
 			return err
@@ -159,7 +163,7 @@ func TestIntegration_Locks(t *testing.T) {
 	glog.V(1).Infof("Test 6: Acquire nested lock on /nested/_lockable/path/_lockable/baz")
 	nestedResp, err := agents[0].srv.AcquireLock(ctx, &paxosv1.AcquireLockRequest{
 		KeyPath:    "/nested/_lockable/path/_lockable/baz",
-		DurationMs: 10000,
+		DurationMs: 25000, // Generous TTL for slow SQLite fsyncs (#129).
 	})
 	if err != nil || !nestedResp.Success {
 		t.Fatalf("Agent 0 failed to acquire nested lock: %v / %s", err, nestedResp.GetMessage())

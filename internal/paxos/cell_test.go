@@ -14,6 +14,7 @@ import (
 
 	"github.com/filmil/synod/internal/constants"
 	"github.com/filmil/synod/internal/state"
+	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
 )
 
 func TestCell_ProposeRemoval(t *testing.T) {
@@ -228,5 +229,99 @@ func TestCell_SetSelfAddress(t *testing.T) {
 	}
 	if cell.selfHTTPURL != newHTTP {
 		t.Errorf("expected updated http url %q, got %q", newHTTP, cell.selfHTTPURL)
+	}
+}
+
+type kvResponsePeer struct {
+	mockPeer
+	kvResp *paxosv1.GetKVEntryResponse
+}
+
+func (p *kvResponsePeer) GetKVEntry(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
+	return p.kvResp, nil
+}
+
+func TestCell_CatchUpAppliesEmptyValueDeletion(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	if err := store.CommitKV("/foo/_lockable", []byte(`{"agent_id":"a"}`), "data", 1); err != nil {
+		t.Fatalf("seed lock v1: %v", err)
+	}
+
+	acceptor := NewAcceptor("agent-1", nil, store)
+	cell := NewCell("agent-1", store, nil, acceptor, nil, "localhost:50051", "http://localhost:8080")
+	peer := &kvResponsePeer{
+		mockPeer: mockPeer{agentID: "peer-1"},
+		// Proto3 unmarshals an empty bytes field as nil.
+		kvResp: &paxosv1.GetKVEntryResponse{
+			Key:     "/foo/_lockable",
+			Value:   nil,
+			Type:    "data",
+			Version: 2,
+		},
+	}
+
+	cell.CatchUp(context.Background(), peer, "/foo/_lockable")
+
+	val, _, ver, del, err := store.GetKVEntry("/foo/_lockable")
+	if err != nil || !del || ver != 2 || len(val) != 0 {
+		t.Fatalf("CatchUp dropped empty-value deletion: val=%q ver=%d del=%v err=%v", string(val), ver, del, err)
+	}
+	if _, aID, _, err := store.GetAcceptorState("/foo/_lockable"); err != nil || aID == nil || aID.Number != 2 {
+		t.Fatalf("expected CatchUp to record acceptor state v2, got aID=%+v err=%v", aID, err)
+	}
+
+	// Stale CatchUp (v1 <= local v2) must not regress kv_store or acceptor_state.
+	stalePeer := &kvResponsePeer{
+		mockPeer: mockPeer{agentID: "stale-peer"},
+		kvResp: &paxosv1.GetKVEntryResponse{
+			Key:     "/foo/_lockable",
+			Value:   []byte(`{"agent_id":"stale"}`),
+			Type:    "data",
+			Version: 1,
+		},
+	}
+	cell.CatchUp(context.Background(), stalePeer, "/foo/_lockable")
+	if val, _, ver, del, err = store.GetKVEntry("/foo/_lockable"); err != nil || !del || ver != 2 || len(val) != 0 {
+		t.Fatalf("stale CatchUp regressed kv_store: val=%q ver=%d del=%v err=%v", string(val), ver, del, err)
+	}
+	if _, aID, _, err := store.GetAcceptorState("/foo/_lockable"); err != nil || aID == nil || aID.Number != 2 {
+		t.Fatalf("stale CatchUp regressed acceptor state: aID=%+v err=%v", aID, err)
+	}
+
+	// Stale membership CatchUp must not regress store.members.
+	v2Peers, _ := json.Marshal(map[string]state.PeerInfo{"a2": {ShortName: "V2"}})
+	v1Peers, _ := json.Marshal(map[string]state.PeerInfo{"a1": {ShortName: "V1"}})
+	if err := store.CommitKV(constants.PeersKey, v2Peers, "membership", 2); err != nil {
+		t.Fatalf("seed peers v2: %v", err)
+	}
+	staleMembershipPeer := &kvResponsePeer{
+		mockPeer: mockPeer{agentID: "stale-peer"},
+		kvResp:   &paxosv1.GetKVEntryResponse{Key: constants.PeersKey, Value: v1Peers, Type: "membership", Version: 1},
+	}
+	cell.CatchUp(context.Background(), staleMembershipPeer, constants.PeersKey)
+	if m, _ := store.GetMembers(); len(m) != 1 || m["a2"].ShortName != "V2" {
+		t.Fatalf("stale membership CatchUp regressed members: %+v", m)
+	}
+
+	// Version 0 with empty value represents an absent entry and must emit no commit or watch event.
+	ch, unsub := store.Subscribe("/absent")
+	defer unsub()
+	peerAbsent := &kvResponsePeer{
+		mockPeer: mockPeer{agentID: "peer-1"},
+		kvResp:   &paxosv1.GetKVEntryResponse{Key: "/absent", Value: nil, Version: 0},
+	}
+	cell.CatchUp(context.Background(), peerAbsent, "/absent")
+	if _, _, ver, del, err := store.GetKVEntry("/absent"); err != nil || ver != 0 || del {
+		t.Fatalf("expected absent key to stay untouched, got ver=%d del=%v err=%v", ver, del, err)
+	}
+	select {
+	case ev := <-ch:
+		t.Fatalf("unexpected watch event for absent CatchUp: %+v", ev)
+	default:
 	}
 }

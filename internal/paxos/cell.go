@@ -589,22 +589,30 @@ func (c *Cell) CatchUp(ctx context.Context, p PeerClient, key string) {
 		glog.Errorf("Cell(%s): Failed to get KV entry %s from %s: %v", c.agentID, key, p.AgentID(), err)
 		return
 	}
-	if resp.Value == nil {
+	if resp.Version == 0 && len(resp.Value) == 0 {
 		return
 	}
-	glog.Infof("Cell(%s): Catching up entry %s type %s", c.agentID, key, resp.Type)
+	if _, _, localVer, _, err := c.store.GetKVEntry(key); err == nil && localVer > 0 && resp.Version <= localVer {
+		return
+	}
+	val := resp.Value
+	if val == nil {
+		val = []byte{}
+	}
+	glog.Infof("Cell(%s): Catching up entry %s type %s version %d", c.agentID, key, resp.Type, resp.Version)
 
 	// Ensure we also save the accepted value in the acceptor state so we don't propose over it with an older number
-	if err := c.store.SetAcceptedValue(key, &paxosv1.ProposalID{Number: resp.Version, AgentId: p.AgentID()}, resp.Value); err != nil {
+	if err := c.store.SetAcceptedValue(key, &paxosv1.ProposalID{Number: resp.Version, AgentId: p.AgentID()}, val); err != nil {
 		glog.Errorf("Cell(%s): Failed to set accepted value during catchup: %v", c.agentID, err)
 	}
 
-	if err := c.store.CommitKV(key, resp.Value, resp.Type, resp.Version); err != nil {
+	if err := c.store.CommitKV(key, val, resp.Type, resp.Version); err != nil {
 		glog.Errorf("Cell(%s): Failed to commit caught up KV entry %s: %v", c.agentID, key, err)
 		return
 	}
-	if resp.Type == "membership" {
-		c.ApplyMembershipChange(resp.Value)
+	// CommitKV already keeps store.members in sync for constants.PeersKey (including deletions).
+	if resp.Type == "membership" && key != constants.PeersKey && len(val) > 0 {
+		c.ApplyMembershipChange(val)
 	}
 }
 

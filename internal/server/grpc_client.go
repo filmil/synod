@@ -6,9 +6,11 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"time"
 
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
 	"google.golang.org/grpc"
+	grpcbackoff "google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 )
@@ -28,6 +30,22 @@ func NewPaxosClient(agentID string, addr string) (*PaxosClient, error) {
 	return NewPaxosClientWithTLS(agentID, addr, nil)
 }
 
+// defaultConnectParams bounds gRPC reconnect backoff after transient partitions
+// while keeping grpc-go's 20s MinConnectTimeout for slow DNS/TCP/mTLS handshakes.
+// Note that Jitter: 0.2 applies after clamping to MaxDelay, so individual retry
+// delays can reach up to 2.4s.
+func defaultConnectParams() grpc.ConnectParams {
+	return grpc.ConnectParams{
+		Backoff: grpcbackoff.Config{
+			BaseDelay:  100 * time.Millisecond,
+			Multiplier: 1.5,
+			Jitter:     0.2,
+			MaxDelay:   2 * time.Second,
+		},
+		MinConnectTimeout: 20 * time.Second,
+	}
+}
+
 // NewPaxosClientWithTLS establishes a gRPC connection using TLS when tlsCfg is
 // non-nil, or insecure credentials otherwise.
 func NewPaxosClientWithTLS(agentID, addr string, tlsCfg *tls.Config) (*PaxosClient, error) {
@@ -35,7 +53,11 @@ func NewPaxosClientWithTLS(agentID, addr string, tlsCfg *tls.Config) (*PaxosClie
 	if tlsCfg != nil {
 		creds = credentials.NewTLS(tlsCfg)
 	}
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds))
+	conn, err := grpc.NewClient(
+		addr,
+		grpc.WithTransportCredentials(creds),
+		grpc.WithConnectParams(defaultConnectParams()),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to dial: %w", err)
 	}

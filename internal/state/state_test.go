@@ -30,15 +30,33 @@ func TestStoreInternalKeys(t *testing.T) {
 		t.Fatalf("failed to commit normal KV: %v", err)
 	}
 
-	// Internal key
+	// Internal key and persisted cluster membership
 	if err := s.CommitKV("/_internal/test", []byte("internal-val"), "data", 1); err != nil {
 		t.Fatalf("failed to commit internal KV: %v", err)
 	}
+	peers := map[string]PeerInfo{
+		"agent-1": {ShortName: "Alpha", GRPCAddr: "127.0.0.1:50051"},
+		"agent-2": {ShortName: "Beta", GRPCAddr: "127.0.0.1:50052"},
+	}
+	peersRaw, err := json.Marshal(peers)
+	if err != nil {
+		t.Fatalf("marshal peers: %v", err)
+	}
+	if err := s.CommitKV(constants.PeersKey, peersRaw, "membership", 1); err != nil {
+		t.Fatalf("failed to commit peers KV: %v", err)
+	}
 
-	// Acceptor state for internal key
+	// Acceptor state for internal key: accept #1 then raise promise to #5 (must keep accepted #1).
 	pID := &paxosv1.ProposalID{Number: 1, AgentId: "agent-1"}
 	if err := s.SetAcceptedValue("/_internal/test", pID, []byte("internal-val")); err != nil {
 		t.Fatalf("failed to set accepted value for internal key: %v", err)
+	}
+	if err := s.SetPromisedID("/_internal/test", &paxosv1.ProposalID{Number: 5, AgentId: "agent-5"}); err != nil {
+		t.Fatalf("failed to raise promised ID on internal key: %v", err)
+	}
+	highPromise := &paxosv1.ProposalID{Number: 7, AgentId: "agent-2"}
+	if err := s.SetPromisedID(constants.PeersKey+"@2", highPromise); err != nil {
+		t.Fatalf("failed to set promised ID for internal peers slot: %v", err)
 	}
 
 	// Verify they are present
@@ -57,6 +75,24 @@ func TestStoreInternalKeys(t *testing.T) {
 		t.Fatalf("failed to get internal acceptor state: %v, aID: %+v, aVal: %s", err, aID, string(aVal))
 	}
 
+	// Malformed /_internal/peers JSON is rejected without clobbering existing membership.
+	if err := s.CommitKV(constants.PeersKey, []byte("{bad-json"), "membership", 2); err == nil {
+		t.Fatalf("expected invalid peers JSON to be rejected")
+	}
+
+	// Update /_internal/peers to version 2 and verify live cache + sorted read APIs.
+	peers["agent-2"] = PeerInfo{ShortName: "Beta2", GRPCAddr: "127.0.0.1:50062"}
+	peersRaw2, err := json.Marshal(peers)
+	if err != nil {
+		t.Fatalf("marshal peers v2: %v", err)
+	}
+	if err := s.CommitKV(constants.PeersKey, peersRaw2, "membership", 2); err != nil {
+		t.Fatalf("failed to commit peers KV v2: %v", err)
+	}
+	if st, err := s.GetKVState(); err != nil || st[constants.PeersKey] != 2 || st["/_internal/test"] != 1 {
+		t.Fatalf("unexpected GetKVState before restart: err=%v state=%+v", err, st)
+	}
+
 	s.Close()
 
 	// Step 2: Create a NEW store in the same directory
@@ -72,22 +108,63 @@ func TestStoreInternalKeys(t *testing.T) {
 		t.Fatalf("failed to get normal KV after restart: %v, val: %s, version: %d", err, string(val), version)
 	}
 
-	// Verify internal key is GONE
+	// Verify internal key PERSISTS across restart
 	val, _, version, _, err = s2.GetKVEntry("/_internal/test")
-	if err != nil {
-		t.Fatalf("failed to get internal KV after restart: %v", err)
-	}
-	if val != nil {
-		t.Errorf("internal KV should be GONE after restart, but got: %s", string(val))
+	if err != nil || string(val) != "internal-val" || version != 1 {
+		t.Fatalf("internal KV should persist after restart: err=%v val=%q version=%d", err, string(val), version)
 	}
 
-	// Verify internal acceptor state is GONE
-	_, aID, aVal, err = s2.GetAcceptorState("/_internal/test")
-	if err != nil {
-		t.Fatalf("failed to get internal acceptor state after restart: %v", err)
+	// Verify internal acceptor state PERSISTS across restart (including ON CONFLICT preservation).
+	gotPromised, aID, aVal, err := s2.GetAcceptorState("/_internal/test")
+	if err != nil || gotPromised == nil || gotPromised.Number != 5 || gotPromised.AgentId != "agent-5" ||
+		aID == nil || aID.Number != 1 || aID.AgentId != "agent-1" || string(aVal) != "internal-val" {
+		t.Fatalf("internal acceptor state should persist after restart: err=%v promised=%+v accepted=%+v val=%q", err, gotPromised, aID, string(aVal))
 	}
-	if aID != nil || aVal != nil {
-		t.Errorf("internal acceptor state should be GONE after restart")
+	peersPromised, _, _, err := s2.GetAcceptorState(constants.PeersKey + "@2")
+	if err != nil || peersPromised == nil || peersPromised.Number != 7 || peersPromised.AgentId != "agent-2" {
+		t.Fatalf("internal peers promise should persist after restart: err=%v promised=%+v", err, peersPromised)
+	}
+
+	// Verify membership cache is hydrated from persisted /_internal/peers v2
+	gotMembers, err := s2.GetMembers()
+	if err != nil || len(gotMembers) != 2 || gotMembers["agent-1"].ShortName != "Alpha" || gotMembers["agent-2"].GRPCAddr != "127.0.0.1:50062" {
+		t.Fatalf("persisted membership should be hydrated after restart: err=%v members=%+v", err, gotMembers)
+	}
+
+	// Verify GetKVState, GetAllKVs, and GetKVsByPrefix return sorted entries including /_internal.
+	allKVs, err := s2.GetAllKVs()
+	if err != nil || len(allKVs) != 3 || allKVs[0].Key != constants.PeersKey || allKVs[1].Key != "/_internal/test" || allKVs[2].Key != "/normal" {
+		t.Fatalf("unexpected GetAllKVs after restart: err=%v entries=%+v", err, allKVs)
+	}
+	internalKVs, err := s2.GetKVsByPrefix("/_internal")
+	if err != nil || len(internalKVs) != 2 || internalKVs[0].Key != constants.PeersKey || internalKVs[1].Key != "/_internal/test" {
+		t.Fatalf("unexpected GetKVsByPrefix(/_internal) after restart: err=%v entries=%+v", err, internalKVs)
+	}
+
+	// JSON "null" normalizes to non-nil empty membership map.
+	if err := s2.CommitKV(constants.PeersKey, []byte("null"), "membership", 3); err != nil {
+		t.Fatalf("commit null peers: %v", err)
+	}
+	if err := s2.AddMember("temp", PeerInfo{ShortName: "Temp"}); err != nil {
+		t.Fatalf("AddMember after null peers should not panic: %v", err)
+	}
+
+	// Deleting /_internal/peers clears membership live and after restart.
+	if err := s2.CommitKV(constants.PeersKey, []byte{}, "membership", 4); err != nil {
+		t.Fatalf("delete peers: %v", err)
+	}
+	if m, _ := s2.GetMembers(); len(m) != 0 {
+		t.Fatalf("expected empty members after delete, got %+v", m)
+	}
+	s2.Close()
+
+	s3, err := NewStore(tmpDir)
+	if err != nil {
+		t.Fatalf("reopen store after peers delete: %v", err)
+	}
+	defer s3.Close()
+	if m, _ := s3.GetMembers(); len(m) != 0 {
+		t.Fatalf("expected empty members after restart following delete, got %+v", m)
 	}
 }
 
@@ -249,5 +326,110 @@ func TestStoreSubscribeReceivesCommits(t *testing.T) {
 	ev := <-ch
 	if ev.Key != "/tns/prod/alex/orders/0" || string(ev.Value) != "10.0.0.1:9000" || ev.Version != 1 {
 		t.Fatalf("unexpected watch event: %+v", ev)
+	}
+}
+
+func TestCommitKV_RejectsStaleVersionRegression(t *testing.T) {
+	s, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer s.Close()
+
+	ch, unsub := s.Subscribe("/mono/")
+	defer unsub()
+
+	if err := s.CommitKV("/mono/k", []byte("v2"), "data", 2); err != nil {
+		t.Fatalf("CommitKV v2: %v", err)
+	}
+	<-ch
+
+	if err := s.CommitKV("/mono/k", []byte("stale-v1"), "data", 1); err != nil {
+		t.Fatalf("CommitKV stale v1: %v", err)
+	}
+	if err := s.CommitKV("/mono/k", []byte("dup-v2"), "data", 2); err != nil {
+		t.Fatalf("CommitKV dup v2: %v", err)
+	}
+
+	val, _, ver, del, err := s.GetKVEntry("/mono/k")
+	if err != nil || string(val) != "v2" || ver != 2 || del {
+		t.Fatalf("CommitKV regressed or overwrote at <= version: val=%q ver=%d del=%v err=%v", string(val), ver, del, err)
+	}
+	select {
+	case ev := <-ch:
+		t.Fatalf("unexpected watch notification for stale/duplicate commit: %+v", ev)
+	default:
+	}
+
+	// Stale membership commit must not regress s.members.
+	p2 := map[string]PeerInfo{"a2": {ShortName: "V2"}}
+	p2Raw, _ := json.Marshal(p2)
+	p1 := map[string]PeerInfo{"a1": {ShortName: "V1"}}
+	p1Raw, _ := json.Marshal(p1)
+	if err := s.CommitKV(constants.PeersKey, p2Raw, "membership", 2); err != nil {
+		t.Fatalf("CommitKV peers v2: %v", err)
+	}
+	if err := s.CommitKV(constants.PeersKey, p1Raw, "membership", 1); err != nil {
+		t.Fatalf("CommitKV stale peers v1: %v", err)
+	}
+	if m, _ := s.GetMembers(); len(m) != 1 || m["a2"].ShortName != "V2" {
+		t.Fatalf("stale membership commit regressed s.members: %+v", m)
+	}
+
+	// version == 0 over existing version == 0 must not fire watchers (RowsAffected == 0).
+	if err := s.CommitKV("/mono/z", []byte("z0"), "data", 0); err != nil {
+		t.Fatalf("CommitKV z0: %v", err)
+	}
+	<-ch
+	if err := s.CommitKV("/mono/z", []byte("z0-dup"), "data", 0); err != nil {
+		t.Fatalf("CommitKV z0-dup: %v", err)
+	}
+	select {
+	case ev := <-ch:
+		t.Fatalf("unexpected watch notification for duplicate v0 commit: %+v", ev)
+	default:
+	}
+}
+
+func TestCommitKV_PropagatesEmptyValueDeletion(t *testing.T) {
+	s, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer s.Close()
+
+	ch, unsub := s.Subscribe("/del/")
+	defer unsub()
+
+	if err := s.CommitKV("/del/_lockable", []byte(`{"agent_id":"a"}`), "data", 1); err != nil {
+		t.Fatalf("CommitKV v1: %v", err)
+	}
+	<-ch
+
+	if err := s.CommitKV("/del/_lockable", []byte{}, "data", 2); err != nil {
+		t.Fatalf("CommitKV delete v2: %v", err)
+	}
+	ev := <-ch
+	if !ev.Deleted || ev.Version != 2 || len(ev.Value) != 0 {
+		t.Fatalf("expected delete watch event v2, got %+v", ev)
+	}
+
+	val, _, ver, del, err := s.GetKVEntry("/del/_lockable")
+	if err != nil || !del || ver != 2 || len(val) != 0 {
+		t.Fatalf("expected deleted entry v2, got val=%q ver=%d del=%v err=%v", string(val), ver, del, err)
+	}
+	if err := s.CommitKV("/del/_lockable", []byte("resurrect-v1"), "data", 1); err != nil {
+		t.Fatalf("CommitKV stale v1 after delete: %v", err)
+	}
+	val, _, ver, del, err = s.GetKVEntry("/del/_lockable")
+	if err != nil || !del || ver != 2 || len(val) != 0 {
+		t.Fatalf("stale v1 resurrected deleted key: val=%q ver=%d del=%v err=%v", string(val), ver, del, err)
+	}
+	// Passing nil value directly also marks deleted.
+	if err := s.CommitKV("/del/nil-val", nil, "data", 1); err != nil {
+		t.Fatalf("CommitKV nil delete: %v", err)
+	}
+	if _, _, ver, del, err := s.GetKVEntry("/del/nil-val"); err != nil || !del || ver != 1 {
+		t.Fatalf("expected nil CommitKV to record deleted=true v1, got ver=%d del=%v err=%v", ver, del, err)
 	}
 }

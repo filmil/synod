@@ -9,6 +9,11 @@ go_test(
         "lock_test.go",
         "ping_test.go",
     ],
+    # Multi-node SQLite integration tests run exclusively to avoid competing
+    # with parallel unit tests for disk fsync bandwidth (see issue #129).
+    tags = [
+        "exclusive",
+    ],
     deps = [
         "//internal/backoff",
         "//internal/constants",
