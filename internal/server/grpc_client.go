@@ -6,9 +6,11 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"time"
 
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
 	"google.golang.org/grpc"
+	grpcbackoff "google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 )
@@ -35,7 +37,20 @@ func NewPaxosClientWithTLS(agentID, addr string, tlsCfg *tls.Config) (*PaxosClie
 	if tlsCfg != nil {
 		creds = credentials.NewTLS(tlsCfg)
 	}
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds))
+	connectParams := grpc.ConnectParams{
+		Backoff: grpcbackoff.Config{
+			BaseDelay:  100 * time.Millisecond,
+			Multiplier: 1.5,
+			Jitter:     0.2,
+			MaxDelay:   2 * time.Second,
+		},
+		MinConnectTimeout: 2 * time.Second,
+	}
+	conn, err := grpc.NewClient(
+		addr,
+		grpc.WithTransportCredentials(creds),
+		grpc.WithConnectParams(connectParams),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to dial: %w", err)
 	}
