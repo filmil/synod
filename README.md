@@ -122,9 +122,9 @@ wait $PID1 $PID2 $PID3
 - **Graceful Error Handling:** Top-level application errors safely abort the
   process with a clean exit code rather than crashing with panic traces.
 - **Jepsen Adversarial Testing:** Hermetic Bazel test suite injecting symmetric,
-  asymmetric, flapping, and packet-blackhole L4 TCP partitions alongside exact
-  Wing & Gong register linearizability and distributed lock mutual-exclusion
-  verification.
+  asymmetric, flapping, and packet-blackhole L4 TCP partitions with fixed link
+  delays alongside exact Wing & Gong register linearizability and distributed
+  lock mutual-exclusion verification.
 
 ## Running the Agent
 
@@ -159,8 +159,8 @@ Synod includes a hermetic Jepsen-style adversarial fault-injection suite under
 `//test/jepsen:jepsen_test` combining:
 
 - Directional `N x N` L4 TCP nemesis proxies (`ModeCutRST`, `ModeBlackhole`,
-  symmetric majority/minority splits, asymmetric bridge partitions, and latency
-  jitter) over both plaintext gRPC and TLS 1.3 mutual TLS.
+  symmetric majority/minority splits, asymmetric bridge partitions, and fixed
+  per-chunk latency delays) over both plaintext gRPC and TLS 1.3 mutual TLS.
 - An exact Wing & Gong single-register linearizability checker supporting
   definite (`OpOk`, `OpFail`) and indeterminate (`OpInfo`) operation outcomes,
   distributed lock lease overlap verification, and Knossos/Jepsen EDN history
