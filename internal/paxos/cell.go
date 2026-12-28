@@ -618,14 +618,13 @@ func (c *Cell) CatchUp(ctx context.Context, p PeerClient, key string) {
 	}
 	glog.Infof("Cell(%s): Catching up entry %s type %s version %d", c.agentID, key, resp.Type, resp.Version)
 
-	// Ensure we also save the accepted value on the versioned Paxos slot key
-	// so we don't regress promises or propose over it with an older number.
-	slotKey := key
+	// Record the caught-up value on its versioned slot key when Version > 0.
+	// Store.SetAcceptedValue ignores it if a higher promise or acceptance exists.
 	if resp.Version > 0 {
-		slotKey = fmt.Sprintf("%s@%d", key, resp.Version)
-	}
-	if err := c.store.SetAcceptedValue(slotKey, &paxosv1.ProposalID{Number: resp.Version, AgentId: p.AgentID()}, val); err != nil {
-		glog.Errorf("Cell(%s): Failed to set accepted value during catchup: %v", c.agentID, err)
+		slotKey := fmt.Sprintf("%s@%d", key, resp.Version)
+		if err := c.store.SetAcceptedValue(slotKey, &paxosv1.ProposalID{Number: resp.Version, AgentId: p.AgentID()}, val); err != nil {
+			glog.Errorf("Cell(%s): Failed to set accepted value during catchup: %v", c.agentID, err)
+		}
 	}
 
 	if err := c.store.CommitKV(key, val, resp.Type, resp.Version); err != nil {

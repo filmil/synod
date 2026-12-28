@@ -366,13 +366,6 @@ func compareProposalID(a, b *paxosv1.ProposalID) int {
 	}
 }
 
-func maxProposalID(a, b *paxosv1.ProposalID) *paxosv1.ProposalID {
-	if compareProposalID(a, b) >= 0 {
-		return a
-	}
-	return b
-}
-
 func (s *Store) getAcceptorStateLocked(key string) (promisedID *paxosv1.ProposalID, acceptedID *paxosv1.ProposalID, acceptedValue []byte, err error) {
 	var pIDNum, aIDNum sql.NullInt64
 	var pIDAgent, aIDAgent sql.NullString
@@ -445,8 +438,9 @@ func (s *Store) SetPromisedID(key string, id *paxosv1.ProposalID) error {
 	return nil
 }
 
-// SetAcceptedValue records the acceptance of a proposal for a given key while
-// preserving any higher promised_id (Paxos P2b) and any higher accepted proposal.
+// SetAcceptedValue records the acceptance of a proposal for a given key.
+// To uphold Paxos P2b and prevent equivocation, calls with id < promised_id or
+// id <= accepted_id are ignored without mutating persisted state.
 func (s *Store) SetAcceptedValue(key string, id *paxosv1.ProposalID, value []byte) error {
 	if err := ValidateKey(key); err != nil {
 		return err
@@ -459,16 +453,15 @@ func (s *Store) SetAcceptedValue(key string, id *paxosv1.ProposalID, value []byt
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	curPromised, curAccepted, curVal, err := s.getAcceptorStateLocked(key)
+	curPromised, curAccepted, _, err := s.getAcceptorStateLocked(key)
 	if err != nil {
 		return fmt.Errorf("failed to read acceptor state: %w", err)
 	}
-	nextPromised := maxProposalID(curPromised, id)
-	nextAccepted := id
-	nextVal := value
-	if curAccepted != nil && compareProposalID(id, curAccepted) < 0 {
-		nextAccepted = curAccepted
-		nextVal = curVal
+	if compareProposalID(id, curPromised) < 0 {
+		return nil
+	}
+	if curAccepted != nil && compareProposalID(id, curAccepted) <= 0 {
+		return nil
 	}
 
 	_, err = s.db.Exec(`
@@ -480,7 +473,7 @@ func (s *Store) SetAcceptedValue(key string, id *paxosv1.ProposalID, value []byt
 			accepted_id_num = excluded.accepted_id_num,
 			accepted_id_agent = excluded.accepted_id_agent,
 			accepted_value = excluded.accepted_value`,
-		key, int64(nextPromised.Number), nextPromised.AgentId, int64(nextAccepted.Number), nextAccepted.AgentId, nextVal)
+		key, int64(id.Number), id.AgentId, int64(id.Number), id.AgentId, value)
 	if err != nil {
 		return fmt.Errorf("failed to set accepted value: %w", err)
 	}

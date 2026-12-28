@@ -235,11 +235,32 @@ func TestProposer_SetPeersPreservesNextNum(t *testing.T) {
 		t.Fatalf("expected nextNum=42, got %d", p.nextNum)
 	}
 
-	p.SetPeers([]PeerClient{&mockPeer{agentID: "peer-1"}})
+	callerSlice := []PeerClient{&mockPeer{agentID: "peer-1"}}
+	p.SetPeers(callerSlice)
+	// Mutating the caller's slice must not alias Proposer's internal peer slice.
+	callerSlice[0] = nil
 	if p.nextNum != 42 {
 		t.Fatalf("SetPeers reset nextNum to %d, want 42", p.nextNum)
 	}
-	if len(p.peers) != 1 {
-		t.Fatalf("expected 1 peer after SetPeers, got %d", len(p.peers))
+	if len(p.peers) != 1 || p.peers[0] == nil {
+		t.Fatalf("SetPeers aliased caller slice: %+v", p.peers)
+	}
+
+	// Verify concurrent SetPeers + Propose works cleanly (also safe under -race).
+	peer := &mockPeer{agentID: "peer-1"}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 10; i++ {
+			p.SetPeers([]PeerClient{peer})
+		}
+	}()
+	if _, err := p.Propose(context.Background(), "/setpeers/k", []byte("v"), QuorumMajority); err != nil {
+		<-done
+		t.Fatalf("Propose during SetPeers failed: %v", err)
+	}
+	<-done
+	if p.nextNum <= 42 {
+		t.Fatalf("expected nextNum to advance past 42, got %d", p.nextNum)
 	}
 }

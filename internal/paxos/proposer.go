@@ -5,6 +5,7 @@ package paxos
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync"
 
 	"github.com/filmil/synod/internal/identity"
@@ -133,6 +134,10 @@ func (p *Proposer) fastForwardNextNum(highestPromised uint64, phase string) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if highestPromised >= uint64(math.MaxInt64) {
+		glog.Warningf("Proposer(%s): Observed proposal number %d at/above int64 max; clamping nextNum", p.agentID, highestPromised)
+		return
+	}
 	if highestPromised >= p.nextNum {
 		p.nextNum = highestPromised + 1
 		glog.Infof("Proposer(%s): Fast-forwarded next proposal number to %d based on observed %s", p.agentID, p.nextNum, phase)
