@@ -3,10 +3,12 @@
 package userapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strings"
 	"sync"
@@ -1095,4 +1097,143 @@ func TestUserAPI_AcquireLock_PreservesPreExistingOuterLockOnInnerContention(t *t
 	if gotLock.AgentID != agentID || gotLock.ExpiresAt < longExpiry {
 		t.Fatalf("expected pre-existing outer lock owner/expiry preserved, got %+v (want expiry >= %d)", gotLock, longExpiry)
 	}
+}
+
+func TestUserAPI_LockEdgeCases_FallbackCancelledDurationExpiredAndStaleLocal(t *testing.T) {
+	t.Run("three-level-nested-and-fallback-with-blackhole", func(t *testing.T) {
+		api, store, cleanup := setupTest(t)
+		defer cleanup()
+
+		agentID, _ := store.GetAgentID()
+		longExpiry := time.Now().Add(60 * time.Second).UnixNano()
+		outerRaw, _ := json.Marshal(LockData{AgentID: agentID, ExpiresAt: longExpiry})
+		innerRaw := []byte(fmt.Sprintf(`{"agent_id":"other-agent","expires_at":%d}`, time.Now().Add(30*time.Second).UnixNano()))
+		_ = store.CommitKV("/l1/_lockable", outerRaw, "data", 1)
+		_ = store.CommitKV("/l1/_lockable/l2/_lockable/l3/_lockable", innerRaw, "data", 1)
+
+		peer1 := &mockPeer{
+			agentID: "peer-1",
+			kvEntries: map[string]*paxosv1.GetKVEntryResponse{
+				"/l1/_lockable":                             {Key: "/l1/_lockable", Value: outerRaw, Type: "data", Version: 1},
+				"/l1/_lockable/l2/_lockable/l3/_lockable":   {Key: "/l1/_lockable/l2/_lockable/l3/_lockable", Value: innerRaw, Type: "data", Version: 1},
+			},
+			prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+				if req.Key == "/l1/_lockable@1" {
+					return &paxosv1.PromiseResponse{AgentId: "peer-1", Promised: true, HighestAcceptedId: &paxosv1.ProposalID{Number: 1, AgentId: "self"}, HighestAcceptedValue: outerRaw}, nil
+				}
+				if req.Key == "/l1/_lockable/l2/_lockable/l3/_lockable@1" {
+					return &paxosv1.PromiseResponse{AgentId: "peer-1", Promised: true, HighestAcceptedId: &paxosv1.ProposalID{Number: 1, AgentId: "other"}, HighestAcceptedValue: innerRaw}, nil
+				}
+				return &paxosv1.PromiseResponse{AgentId: "peer-1", Promised: true}, nil
+			},
+		}
+		peer2 := &blockingReadPeer{mockPeer: mockPeer{agentID: "peer-2", err: errors.New("offline")}}
+		_ = store.AddMember("peer-1", state.PeerInfo{ShortName: "P1", GRPCAddr: "localhost:1"})
+		_ = store.AddMember("peer-2", state.PeerInfo{ShortName: "P2", GRPCAddr: "localhost:2"})
+		api.cell.SetPeers([]paxos.PeerClient{peer1, peer2})
+
+		// Pre-seed acceptor_state on self for seeded locks.
+		_ = store.SetAcceptedValue("/l1/_lockable@1", &paxosv1.ProposalID{Number: 1, AgentId: "self"}, outerRaw)
+		_ = store.SetAcceptedValue("/l1/_lockable/l2/_lockable/l3/_lockable@1", &paxosv1.ProposalID{Number: 1, AgentId: "other"}, innerRaw)
+
+		resp, err := api.AcquireLock(context.Background(), &paxosv1.AcquireLockRequest{
+			KeyPath:    "/l1/_lockable/l2/_lockable/l3/_lockable/leaf",
+			DurationMs: 10000,
+		})
+		if err != nil || resp.GetSuccess() {
+			t.Fatalf("expected 3-level acquire to fail on contended l3, got resp=%+v err=%v", resp, err)
+		}
+		// l1 was pre-existing (must stay held); l2 was newly acquired (must roll back via QuorumMajority fallback).
+		if l1Val, _, _, _, _ := store.GetKVEntry("/l1/_lockable"); !bytes.Equal(l1Val, outerRaw) {
+			t.Fatalf("expected pre-existing l1 to remain untouched, got %q", l1Val)
+		}
+		if l2Val, _, _, _, _ := store.GetKVEntry("/l1/_lockable/l2/_lockable"); len(l2Val) != 0 {
+			t.Fatalf("expected newly acquired l2 to be rolled back via fallback, got %q", l2Val)
+		}
+	})
+
+	t.Run("rollback-does-not-clobber-concurrent-same-agent-lease-and-handles-cancelled-ctx", func(t *testing.T) {
+		api, store, cleanup := setupTest(t)
+		defer cleanup()
+
+		agentID, _ := store.GetAgentID()
+		staleExpected, _ := json.Marshal(LockData{AgentID: agentID, ExpiresAt: time.Now().Add(5 * time.Second).UnixNano()})
+		newerLease, _ := json.Marshal(LockData{AgentID: agentID, ExpiresAt: time.Now().Add(60 * time.Second).UnixNano()})
+		_ = store.CommitKV("/same/_lockable", newerLease, "data", 1)
+
+		cancelledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		api.rollbackAcquiredLocks(cancelledCtx, []acquiredLockEntry{{path: "/same/_lockable", expectedVal: staleExpected}})
+		if got, _, _, _, _ := store.GetKVEntry("/same/_lockable"); !bytes.Equal(got, newerLease) {
+			t.Fatalf("rollback clobbered concurrent lease on same agent: got %q, want %q", got, newerLease)
+		}
+
+		// Matching expectedVal IS cleared even when caller ctx is already cancelled.
+		api.rollbackAcquiredLocks(cancelledCtx, []acquiredLockEntry{{path: "/same/_lockable", expectedVal: newerLease}})
+		if got, _, _, _, _ := store.GetKVEntry("/same/_lockable"); len(got) != 0 {
+			t.Fatalf("expected cancelled-ctx rollback to clear matching lease, got %q", got)
+		}
+	})
+
+	t.Run("duration-validation-and-expired-release", func(t *testing.T) {
+		api, store, cleanup := setupTest(t)
+		defer cleanup()
+
+		for _, bad := range []int64{0, -10, math.MaxInt64} {
+			if resp, err := api.AcquireLock(context.Background(), &paxosv1.AcquireLockRequest{KeyPath: "/d/_lockable/x", DurationMs: bad}); err != nil || resp.GetSuccess() {
+				t.Fatalf("expected AcquireLock(DurationMs=%d) to fail cleanly, got resp=%+v err=%v", bad, resp, err)
+			}
+			if resp, err := api.RenewLock(context.Background(), &paxosv1.RenewLockRequest{KeyPath: "/d/_lockable/x", DurationMs: bad}); err != nil || resp.GetSuccess() {
+				t.Fatalf("expected RenewLock(DurationMs=%d) to fail cleanly, got resp=%+v err=%v", bad, resp, err)
+			}
+		}
+
+		agentID, _ := store.GetAgentID()
+		expiredRaw, _ := json.Marshal(LockData{AgentID: agentID, ExpiresAt: time.Now().Add(-10 * time.Second).UnixNano()})
+		_ = store.CommitKV("/exp/_lockable", expiredRaw, "data", 1)
+		relResp, err := api.ReleaseLock(context.Background(), &paxosv1.ReleaseLockRequest{KeyPath: "/exp/_lockable"})
+		if err != nil || !relResp.GetSuccess() {
+			t.Fatalf("expected ReleaseLock on expired tombstone to succeed, got resp=%+v err=%v", relResp, err)
+		}
+		if got, _, _, _, _ := store.GetKVEntry("/exp/_lockable"); len(got) != 0 {
+			t.Fatalf("expected expired tombstone to be cleared, got %q", got)
+		}
+	})
+
+	t.Run("stale-local-store-uses-quorum-read", func(t *testing.T) {
+		api, store, cleanup := setupTest(t)
+		defer cleanup()
+
+		agentID, _ := store.GetAgentID()
+		otherRaw := []byte(fmt.Sprintf(`{"agent_id":"other-agent","expires_at":%d}`, time.Now().Add(30*time.Second).UnixNano()))
+		peer1 := &mockPeer{
+			agentID: "peer-1",
+			syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+				return &paxosv1.SyncResponse{AgentId: "peer-1", Keys: map[string]uint64{"/stale/_lockable": 1}}, nil
+			},
+			kvEntries: map[string]*paxosv1.GetKVEntryResponse{
+				"/stale/_lockable": {Key: "/stale/_lockable", Value: otherRaw, Type: "data", Version: 1},
+			},
+		}
+		_ = store.AddMember("peer-1", state.PeerInfo{ShortName: "P1", GRPCAddr: "localhost:1"})
+		api.cell.SetPeers([]paxos.PeerClient{peer1})
+
+		// Local SQLite is empty, yet peer-1 holds active lock by other-agent.
+		if resp, err := api.AcquireLock(context.Background(), &paxosv1.AcquireLockRequest{KeyPath: "/stale/_lockable/x", DurationMs: 10000}); err != nil || resp.GetSuccess() {
+			t.Fatalf("expected AcquireLock to observe remote lock on stale local store, got resp=%+v err=%v", resp, err)
+		}
+		if err := api.CheckLocks(context.Background(), "/stale/_lockable/x"); err == nil {
+			t.Fatalf("expected CheckLocks to reject remote lock held by other-agent")
+		}
+		if resp, err := api.RenewLock(context.Background(), &paxosv1.RenewLockRequest{KeyPath: "/stale/_lockable/x", DurationMs: 10000}); err != nil || resp.GetSuccess() {
+			t.Fatalf("expected RenewLock to reject remote lock held by other-agent, got resp=%+v err=%v", resp, err)
+		}
+		// Ensure ReleaseLock syncs and does not erase other-agent's lock.
+		if resp, err := api.ReleaseLock(context.Background(), &paxosv1.ReleaseLockRequest{KeyPath: "/stale/_lockable/x"}); err != nil || !resp.GetSuccess() {
+			t.Fatalf("unexpected ReleaseLock result: resp=%+v err=%v", resp, err)
+		}
+		if got, _, _, _, _ := store.GetKVEntry("/stale/_lockable"); !bytes.Equal(got, otherRaw) {
+			t.Fatalf("expected other-agent lock untouched after ReleaseLock, got %q (self=%s)", got, agentID)
+		}
+	})
 }
