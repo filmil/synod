@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-load("@rules_go//go:def.bzl", "go_binary", "go_library")
+load("@rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
 
 go_library(
     name = "agent_lib",
@@ -27,4 +27,18 @@ go_binary(
     name = "agent",
     embed = [":agent_lib"],
     visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "agent_test",
+    srcs = ["main_test.go"],
+    embed = [":agent_lib"],
+    deps = [
+        "//internal/paxos",
+        "//internal/server",
+        "//internal/state",
+        "//proto/paxos/v1:paxosv1_go_proto",
+        "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//credentials",
+    ],
 )
