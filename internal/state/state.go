@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 
@@ -52,10 +51,8 @@ type Store struct {
 	db *sql.DB
 	mu sync.RWMutex
 
-	// In-memory storage for keys starting with /_internal and cluster membership
-	internalKVs           map[string]KVEntry
-	internalAcceptorState map[string]acceptorState
-	members               map[string]PeerInfo
+	// In-memory cache of cluster membership hydrated from /_internal/peers in SQLite.
+	members map[string]PeerInfo
 
 	// Identity of the agent
 	ident *identity.Identity
@@ -69,12 +66,6 @@ type Store struct {
 type kvWatcher struct {
 	prefix string
 	ch     chan KVEntry
-}
-
-type acceptorState struct {
-	promisedID    *paxosv1.ProposalID
-	acceptedID    *paxosv1.ProposalID
-	acceptedValue []byte
 }
 
 // NewStore initializes a new Store, creating the necessary database files and schema.
@@ -103,11 +94,9 @@ func NewStore(stateDir string) (*Store, error) {
 	db.SetMaxOpenConns(1)
 
 	s := &Store{
-		db:                    db,
-		internalKVs:           make(map[string]KVEntry),
-		internalAcceptorState: make(map[string]acceptorState),
-		members:               make(map[string]PeerInfo),
-		watchers:              make(map[uint64]*kvWatcher),
+		db:       db,
+		members:  make(map[string]PeerInfo),
+		watchers: make(map[uint64]*kvWatcher),
 	}
 	if err := s.init(); err != nil {
 		db.Close()
@@ -182,6 +171,21 @@ func (s *Store) init() error {
 	// Insert the current version if it doesn't exist (e.g. fresh DB)
 	if _, err := s.db.Exec("INSERT OR IGNORE INTO schema_version (version) VALUES (?)", schemaVersion); err != nil {
 		return fmt.Errorf("failed to set schema version: %w", err)
+	}
+
+	// Hydrate in-memory membership cache from persisted /_internal/peers.
+	var peersRaw []byte
+	var peersDeleted bool
+	err = s.db.QueryRow("SELECT value, deleted FROM kv_store WHERE key = ?", constants.PeersKey).Scan(&peersRaw, &peersDeleted)
+	if err == nil && !peersDeleted && len(peersRaw) > 0 {
+		var peers map[string]PeerInfo
+		if jsonErr := json.Unmarshal(peersRaw, &peers); jsonErr != nil {
+			glog.Errorf("Store: failed to unmarshal persisted %s: %v", constants.PeersKey, jsonErr)
+		} else {
+			s.members = peers
+		}
+	} else if err != nil && err != sql.ErrNoRows {
+		return fmt.Errorf("failed to load persisted %s: %w", constants.PeersKey, err)
 	}
 
 	return nil
@@ -342,14 +346,6 @@ func (s *Store) GetAcceptorState(key string) (promisedID *paxosv1.ProposalID, ac
 	if err := ValidateKey(key); err != nil {
 		return nil, nil, nil, err
 	}
-	if strings.HasPrefix(key, "/_internal") {
-		s.mu.RLock()
-		defer s.mu.RUnlock()
-		if state, ok := s.internalAcceptorState[key]; ok {
-			return state.promisedID, state.acceptedID, state.acceptedValue, nil
-		}
-		return nil, nil, nil, nil
-	}
 
 	var pIDNum, aIDNum sql.NullInt64
 	var pIDAgent, aIDAgent sql.NullString
@@ -381,14 +377,6 @@ func (s *Store) SetPromisedID(key string, id *paxosv1.ProposalID) error {
 	if err := ValidateKey(key); err != nil {
 		return err
 	}
-	if strings.HasPrefix(key, "/_internal") {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		st := s.internalAcceptorState[key]
-		st.promisedID = id
-		s.internalAcceptorState[key] = st
-		return nil
-	}
 
 	_, err := s.db.Exec(`
 		INSERT INTO acceptor_state (key, promised_id_num, promised_id_agent)
@@ -407,16 +395,6 @@ func (s *Store) SetPromisedID(key string, id *paxosv1.ProposalID) error {
 func (s *Store) SetAcceptedValue(key string, id *paxosv1.ProposalID, value []byte) error {
 	if err := ValidateKey(key); err != nil {
 		return err
-	}
-	if strings.HasPrefix(key, "/_internal") {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		st := s.internalAcceptorState[key]
-		st.promisedID = id
-		st.acceptedID = id
-		st.acceptedValue = value
-		s.internalAcceptorState[key] = st
-		return nil
 	}
 
 	_, err := s.db.Exec(`
@@ -544,20 +522,6 @@ func (s *Store) CommitKV(key string, value []byte, valType string, version uint6
 		Version: version,
 		Deleted: deleted,
 	}
-	if strings.HasPrefix(key, "/_internal") {
-		s.mu.Lock()
-		s.internalKVs[key] = entry
-		if key == constants.PeersKey && len(value) > 0 {
-			var peers map[string]PeerInfo
-			if err := json.Unmarshal(value, &peers); err == nil {
-				s.members = peers
-			}
-		}
-		s.mu.Unlock()
-		s.notifyWatchers(entry)
-		return nil
-	}
-
 	_, err := s.db.Exec(`
 		INSERT INTO kv_store (key, value, type, version, deleted) VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(key) DO UPDATE SET
@@ -568,6 +532,20 @@ func (s *Store) CommitKV(key string, value []byte, valType string, version uint6
 		key, value, valType, version, deleted)
 	if err != nil {
 		return fmt.Errorf("failed to commit KV: %w", err)
+	}
+	if key == constants.PeersKey {
+		s.mu.Lock()
+		if deleted {
+			s.members = make(map[string]PeerInfo)
+		} else {
+			var peers map[string]PeerInfo
+			if jsonErr := json.Unmarshal(value, &peers); jsonErr != nil {
+				glog.Errorf("Store: failed to unmarshal %s on CommitKV: %v", constants.PeersKey, jsonErr)
+			} else {
+				s.members = peers
+			}
+		}
+		s.mu.Unlock()
 	}
 	s.notifyWatchers(entry)
 	return nil
@@ -595,28 +573,13 @@ func (s *Store) GetKVState() (map[string]uint64, error) {
 		}
 	}
 
-	// Merge with in-memory internal KVs
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for k, e := range s.internalKVs {
-		keys[k] = e.Version
-	}
-
-	return keys, nil
+	return keys, rows.Err()
 }
 
 // GetKVEntry retrieves the value, type, version, and deletion status of a specific key.
 func (s *Store) GetKVEntry(key string) (value []byte, valType string, version uint64, deleted bool, err error) {
 	if err := ValidateKey(key); err != nil {
 		return nil, "", 0, false, err
-	}
-	if strings.HasPrefix(key, "/_internal") {
-		s.mu.RLock()
-		defer s.mu.RUnlock()
-		if e, ok := s.internalKVs[key]; ok {
-			return e.Value, e.Type, e.Version, e.Deleted, nil
-		}
-		return nil, "", 0, false, nil
 	}
 
 	var pn sql.NullInt64
@@ -673,19 +636,6 @@ func (s *Store) GetAllKVs() ([]KVEntry, error) {
 		return nil, err
 	}
 
-	// Add in-memory internal KVs
-	s.mu.RLock()
-	for _, e := range s.internalKVs {
-		if !e.Deleted {
-			entries = append(entries, e)
-		}
-	}
-	s.mu.RUnlock()
-
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].Key < entries[j].Key
-	})
-
 	return entries, nil
 }
 
@@ -714,32 +664,6 @@ func (s *Store) GetKVsByPrefix(prefix string) ([]KVEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	// Add in-memory internal KVs that match the prefix
-	if strings.HasPrefix("/_internal", prefix) || strings.HasPrefix(prefix, "/_internal") {
-		s.mu.RLock()
-		for k, e := range s.internalKVs {
-			if strings.HasPrefix(k, prefix) && !e.Deleted {
-				// Avoid duplicates if also in DB (though internal shouldn't be)
-				found := false
-				for _, existing := range entries {
-					if existing.Key == k {
-						found = true
-						break
-					}
-				}
-				if !found {
-					entries = append(entries, e)
-				}
-			}
-		}
-		s.mu.RUnlock()
-	}
-
-	// Sort the merged entries by key
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].Key < entries[j].Key
-	})
 
 	return entries, nil
 }
