@@ -546,13 +546,24 @@ func (s *Store) CommitKV(key string, value []byte, valType string, version uint6
 	}
 
 	s.mu.Lock()
+	var curVer sql.NullInt64
+	qErr := s.db.QueryRow("SELECT version FROM kv_store WHERE key = ?", key).Scan(&curVer)
+	if qErr != nil && qErr != sql.ErrNoRows {
+		s.mu.Unlock()
+		return fmt.Errorf("failed to query current KV version for %s: %w", key, qErr)
+	}
+	if qErr == nil && curVer.Valid && uint64(curVer.Int64) > 0 && version <= uint64(curVer.Int64) {
+		s.mu.Unlock()
+		return nil
+	}
 	_, err := s.db.Exec(`
 		INSERT INTO kv_store (key, value, type, version, deleted) VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(key) DO UPDATE SET
 			value = excluded.value,
 			type = excluded.type,
 			version = excluded.version,
-			deleted = excluded.deleted`,
+			deleted = excluded.deleted
+		WHERE excluded.version > COALESCE(kv_store.version, 0)`,
 		key, value, valType, version, deleted)
 	if err != nil {
 		s.mu.Unlock()
