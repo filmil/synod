@@ -920,8 +920,6 @@ func TestJepsen_CrashRestartPreservesMembershipAndPromises(t *testing.T) {
 // Read(READ_QUORUM_MAJORITY) on the remaining 2/3 majority still succeed promptly
 // rather than blocking until the client context deadline expires.
 func TestJepsen_MinorityBlackholeDoesNotStallMajorityQuorum(t *testing.T) {
-	requireOpenBugs(t, "https://github.com/filmil/synod/issues/125")
-
 	c := NewJepsenCluster(t, ClusterOptions{
 		NumNodes:     3,
 		EnableMTLS:   false,
@@ -943,6 +941,11 @@ func TestJepsen_MinorityBlackholeDoesNotStallMajorityQuorum(t *testing.T) {
 		t.Fatalf("WRITE_QUORUM_MAJORITY stalled/failed when 1-of-3 minority node was blackholed: err=%v msg=%s",
 			wErr, wResp.GetMessage())
 	}
+
+	// Sync healthy peer 1 so this test isolates #125 blackhole liveness while #120 stays open.
+	sCtx, sCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	c.Nodes[1].Cell.SyncWithPeers(sCtx)
+	sCancel()
 
 	rCtx, rCancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
 	defer rCancel()

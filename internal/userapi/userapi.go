@@ -47,45 +47,66 @@ func (a *UserAPI) Read(ctx context.Context, key string, quorum paxosv1.ReadQuoru
 	peers := a.cell.GetActivePeers()
 	totalNodes := len(peers) + 1 // including self
 
+	var required int
+	switch quorum {
+	case paxosv1.ReadQuorum_READ_QUORUM_MAJORITY:
+		required = totalNodes/2 + 1
+	case paxosv1.ReadQuorum_READ_QUORUM_ALL:
+		required = totalNodes
+	default:
+		return nil, fmt.Errorf("unknown read quorum: %v", quorum)
+	}
+
 	matchCount := 1 // self matches
-	for _, p := range peers {
-		resp, err := p.GetKVEntry(ctx, &paxosv1.GetKVEntryRequest{Key: key})
-		if err != nil {
-			glog.Warningf("UserAPI: failed to read key %s from peer %s: %v", key, p.AgentID(), err)
-			continue
+	if matchCount < required {
+		rpcCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		defer cancel()
+
+		type readResult struct {
+			resp *paxosv1.GetKVEntryResponse
+			err  error
 		}
-		if bytes.Equal(resp.Value, val) && resp.Version == version {
-			matchCount++
+		ch := make(chan readResult, len(peers))
+		for _, p := range peers {
+			go func(pc paxos.PeerClient) {
+				r, e := pc.GetKVEntry(rpcCtx, &paxosv1.GetKVEntryRequest{Key: key})
+				if e != nil && rpcCtx.Err() == nil {
+					glog.Warningf("UserAPI: failed to read key %s from peer %s: %v", key, pc.AgentID(), e)
+				}
+				ch <- readResult{resp: r, err: e}
+			}(p)
+		}
+
+		for remaining := len(peers); remaining > 0; remaining-- {
+			select {
+			case res := <-ch:
+				if res.err == nil && res.resp != nil && bytes.Equal(res.resp.Value, val) && res.resp.Version == version {
+					matchCount++
+				}
+			case <-rpcCtx.Done():
+				remaining = 1
+				continue
+			}
+			if matchCount >= required || matchCount+remaining-1 < required {
+				break
+			}
 		}
 	}
 
-	glog.V(2).Infof("UserAPI: Read %s: matches %d / %d", key, matchCount, totalNodes)
+	glog.V(2).Infof("UserAPI: Read %s: matches %d / %d (need %d)", key, matchCount, totalNodes, required)
 
+	if matchCount >= required {
+		return &paxosv1.ReadResponse{
+			Key:     key,
+			Value:   val,
+			Type:    valType,
+			Version: version,
+		}, nil
+	}
 	if quorum == paxosv1.ReadQuorum_READ_QUORUM_MAJORITY {
-		if matchCount > totalNodes/2 {
-			return &paxosv1.ReadResponse{
-				Key:     key,
-				Value:   val,
-				Type:    valType,
-				Version: version,
-			}, nil
-		}
 		return nil, fmt.Errorf("failed to achieve majority quorum for read: %d/%d", matchCount, totalNodes)
 	}
-
-	if quorum == paxosv1.ReadQuorum_READ_QUORUM_ALL {
-		if matchCount == totalNodes {
-			return &paxosv1.ReadResponse{
-				Key:     key,
-				Value:   val,
-				Type:    valType,
-				Version: version,
-			}, nil
-		}
-		return nil, fmt.Errorf("failed to achieve all peers quorum for read: %d/%d", matchCount, totalNodes)
-	}
-
-	return nil, fmt.Errorf("unknown read quorum: %v", quorum)
+	return nil, fmt.Errorf("failed to achieve all peers quorum for read: %d/%d", matchCount, totalNodes)
 }
 
 // CompareAndWrite implements CAS using paxos proposal and backoff.
