@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rules_go//go:def.bzl", "go_test")
+
+go_test(
+    name = "jepsen_test",
+    size = "large",
+    srcs = [
+        "checker.go",
+        "cluster.go",
+        "jepsen_test.go",
+        "nemesis.go",
+    ],
+    data = [
+        "//cmd/agent",
+    ],
+    tags = [
+        "exclusive",
+    ],
+    deps = [
+        "//internal/constants",
+        "//internal/identity",
+        "//internal/paxos",
+        "//internal/server",
+        "//internal/state",
+        "//internal/userapi",
+        "//proto/paxos/v1:paxosv1_go_proto",
+        "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//credentials",
+        "@org_golang_google_grpc//credentials/insecure",
+    ],
+)
