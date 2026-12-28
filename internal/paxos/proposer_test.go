@@ -428,3 +428,51 @@ func TestProposer_EarlyUnreachableQuorumExits(t *testing.T) {
 		t.Fatalf("expected 0 accepts on pre-loop rejection, got %d", len(acc))
 	}
 }
+
+func TestProposer_ResolveSlot_UndecidedAndPreemptionRetry(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	acceptor := NewAcceptor("proposer-agent", nil, store)
+
+	// 1. Undecided slot (highestID == nil across quorum) returns (false, nil, nil).
+	pUndecided := NewProposer("proposer-agent", nil, []PeerClient{&mockPeer{agentID: "p1"}}, acceptor)
+	decided, val, err := pUndecided.resolveSlot(context.Background(), "/res/empty", QuorumMajority)
+	if err != nil || decided || val != nil {
+		t.Fatalf("expected undecided slot (false, nil, nil), got decided=%v val=%q err=%v", decided, val, err)
+	}
+
+	// 2. Phase 1 rejection triggers jittered fast-forward retry and resolves accepted value.
+	prepCalls := 0
+	retriedPeer := &hookPeer{
+		mockPeer: mockPeer{agentID: "p1"},
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			prepCalls++
+			if prepCalls == 1 {
+				return &paxosv1.PromiseResponse{
+					AgentId:           "p1",
+					Promised:          false,
+					HighestPromisedId: &paxosv1.ProposalID{Number: 4, AgentId: "other"},
+				}, nil
+			}
+			return &paxosv1.PromiseResponse{
+				AgentId:              "p1",
+				Promised:             true,
+				HighestAcceptedId:    &paxosv1.ProposalID{Number: 4, AgentId: "other"},
+				HighestAcceptedValue: wrapSlotValue("op-win", []byte("repaired")),
+			}, nil
+		},
+	}
+	offline := &mockPeer{agentID: "p2", err: context.Canceled}
+	pRetry := NewProposer("proposer-agent", nil, []PeerClient{retriedPeer, offline}, acceptor)
+	decided, val, err = pRetry.resolveSlot(context.Background(), "/res/retry", QuorumMajority)
+	if err != nil || !decided || prepCalls < 2 {
+		t.Fatalf("expected resolveSlot preemption retry to succeed, got decided=%v prepCalls=%d err=%v", decided, prepCalls, err)
+	}
+	if _, payload := unwrapSlotValue(val); string(payload) != "repaired" {
+		t.Fatalf("expected repaired payload \"repaired\", got %q", payload)
+	}
+}

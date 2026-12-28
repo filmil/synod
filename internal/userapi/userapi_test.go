@@ -862,3 +862,69 @@ func TestUserAPI_CompareAndWrite_LosingPendingSlot(t *testing.T) {
 		}
 	})
 }
+
+func TestUserAPI_Read_RepairsMajorityAcceptedValueBeforeSync(t *testing.T) {
+	api, store, cleanup := setupTest(t)
+	defer cleanup()
+
+	key := "/repair/read"
+	// Peer 1 accepted v1 in acceptor_state, but its kv_store is still at v0 (pre-sync).
+	peer1 := &mockPeer{
+		agentID: "peer-1",
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			if req.Key == key+"@1" {
+				return &paxosv1.PromiseResponse{
+					AgentId:              "peer-1",
+					Promised:             true,
+					HighestAcceptedId:    &paxosv1.ProposalID{Number: 2, AgentId: "leader-0"},
+					HighestAcceptedValue: []byte("\x00synod-slot-v1:op-1\x00committed-v1"),
+				}, nil
+			}
+			return &paxosv1.PromiseResponse{AgentId: "peer-1", Promised: true}, nil
+		},
+	}
+	peer2 := &mockPeer{agentID: "peer-2", err: errors.New("partitioned leader")}
+	_ = store.AddMember(peer1.agentID, state.PeerInfo{ShortName: "P1", GRPCAddr: "localhost:1"})
+	_ = store.AddMember(peer2.agentID, state.PeerInfo{ShortName: "P2", GRPCAddr: "localhost:2"})
+	api.cell.SetPeers([]paxos.PeerClient{peer1, peer2})
+
+	resp, err := api.Read(context.Background(), key, paxosv1.ReadQuorum_READ_QUORUM_MAJORITY)
+	if err != nil || string(resp.GetValue()) != "committed-v1" || resp.GetVersion() != 1 {
+		t.Fatalf("expected Read to repair uncommitted accepted v1, got resp=%+v err=%v", resp, err)
+	}
+}
+
+func TestUserAPI_CompareAndWrite_RepairsMajorityAcceptedPrecondition(t *testing.T) {
+	api, store, cleanup := setupTest(t)
+	defer cleanup()
+
+	key := "/repair/cas"
+	// Peer 1 holds uncommitted v1="v1" in acceptor_state while kv_store is still empty.
+	peer1 := &mockPeer{
+		agentID: "peer-1",
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			if req.Key == key+"@1" {
+				return &paxosv1.PromiseResponse{
+					AgentId:              "peer-1",
+					Promised:             true,
+					HighestAcceptedId:    &paxosv1.ProposalID{Number: 2, AgentId: "leader-0"},
+					HighestAcceptedValue: []byte("\x00synod-slot-v1:op-1\x00v1"),
+				}, nil
+			}
+			return &paxosv1.PromiseResponse{AgentId: "peer-1", Promised: true}, nil
+		},
+	}
+	peer2 := &mockPeer{agentID: "peer-2", err: errors.New("partitioned leader")}
+	_ = store.AddMember(peer1.agentID, state.PeerInfo{ShortName: "P1", GRPCAddr: "localhost:1"})
+	_ = store.AddMember(peer2.agentID, state.PeerInfo{ShortName: "P2", GRPCAddr: "localhost:2"})
+	api.cell.SetPeers([]paxos.PeerClient{peer1, peer2})
+
+	resp, err := api.CompareAndWrite(context.Background(), key, []byte("v1"), []byte("v2"), paxos.QuorumMajority)
+	if err != nil || !resp.GetSuccess() || resp.GetVersion() != 2 {
+		t.Fatalf("expected CompareAndWrite to repair v1 and succeed at v2, got resp=%+v err=%v", resp, err)
+	}
+	got, _, ver, _, err := store.GetKVEntry(key)
+	if err != nil || string(got) != "v2" || ver != 2 {
+		t.Fatalf("expected stored \"v2\" at v2, got val=%q ver=%d err=%v", string(got), ver, err)
+	}
+}
