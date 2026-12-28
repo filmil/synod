@@ -129,6 +129,39 @@ func dialJoinPeer(id, addr string, clientTLS *tls.Config) (*server.PaxosClient, 
 	return server.NewPaxosClientWithTLS(id, addr, clientTLS)
 }
 
+func connectJoinPeer(peerAddr, staticPeers, selfAddr string, ident *identity.Identity, clientTLS *tls.Config) (string, *server.PaxosClient, map[string]state.PeerInfo, error) {
+	if peerAddr != "" {
+		glog.Infof("Attempting to fetch peer info from: %s", peerAddr)
+		joinClient, err := dialJoinPeer("temp-peer", peerAddr, clientTLS)
+		if err != nil {
+			return peerAddr, nil, nil, err
+		}
+		return peerAddr, joinClient, fetchExistingPeers(joinClient, ident), nil
+	}
+	for _, addr := range parseStaticPeers(staticPeers, selfAddr) {
+		client, dialErr := dialJoinPeer("static-peer", addr, clientTLS)
+		if dialErr != nil {
+			continue
+		}
+		peers := fetchExistingPeers(client, ident)
+		if len(peers) > 0 {
+			glog.Infof("Discovered existing static Anchor quorum via %s (%d peers)", addr, len(peers))
+			return addr, client, peers, nil
+		}
+		client.Close()
+	}
+	return "", nil, nil, nil
+}
+
+func buildSelfInfo(shortName, grpcAddr, httpURL string, ident *identity.Identity) state.PeerInfo {
+	return state.PeerInfo{
+		ShortName:   shortName,
+		GRPCAddr:    grpcAddr,
+		HTTPURL:     httpURL,
+		Certificate: ident.Certificate.Raw,
+	}
+}
+
 func fetchExistingPeers(joinClient *server.PaxosClient, ident *identity.Identity) map[string]state.PeerInfo {
 	var existingPeers map[string]state.PeerInfo
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -289,34 +322,9 @@ func main() {
 		return uAPI.CheckLocks(ctx, key)
 	})
 
-	var existingPeers map[string]state.PeerInfo
-	var joinClient *server.PaxosClient
-	var activePeerAddr string
-	if *peerAddr != "" {
-		activePeerAddr = *peerAddr
-		glog.Infof("Attempting to fetch peer info from: %s", activePeerAddr)
-		joinClient, err = dialJoinPeer("temp-peer", activePeerAddr, clientTLS)
-		if err == nil {
-			existingPeers = fetchExistingPeers(joinClient, ident)
-		} else {
-			glog.Errorf("Failed to connect to join peer %s: %v", activePeerAddr, err)
-		}
-	} else if candidates := parseStaticPeers(*staticPeers, finalGrpcAddr); len(candidates) > 0 {
-		for _, addr := range candidates {
-			client, dialErr := dialJoinPeer("static-peer", addr, clientTLS)
-			if dialErr != nil {
-				continue
-			}
-			peers := fetchExistingPeers(client, ident)
-			if len(peers) > 0 {
-				activePeerAddr = addr
-				joinClient = client
-				existingPeers = peers
-				glog.Infof("Discovered existing static Anchor quorum via %s (%d peers)", addr, len(peers))
-				break
-			}
-			client.Close()
-		}
+	activePeerAddr, joinClient, existingPeers, err := connectJoinPeer(*peerAddr, *staticPeers, finalGrpcAddr, ident, clientTLS)
+	if err != nil {
+		glog.Errorf("Failed to connect to join peer %s: %v", activePeerAddr, err)
 	}
 
 	shortName = resolveShortName(agentID, shortName, existingPeers)
@@ -326,12 +334,7 @@ func main() {
 
 	glog.Infof("Starting Synod agent with ID: %s, Name: %s", agentID, shortName)
 
-	selfInfo := state.PeerInfo{
-		ShortName:   shortName,
-		GRPCAddr:    finalGrpcAddr,
-		HTTPURL:     httpURL,
-		Certificate: ident.Certificate.Raw,
-	}
+	selfInfo := buildSelfInfo(shortName, finalGrpcAddr, httpURL, ident)
 	if err := store.AddMember(agentID, selfInfo); err != nil {
 		glog.Errorf("Failed to add self to membership: %v", err)
 		os.Exit(1)
