@@ -374,7 +374,7 @@ func TestCell_ProposeSlotAndResolveSlot_PermanentValidationErrors(t *testing.T) 
 		if _, _, err := cell.ProposeSlot(ctx, tc.key, tc.ver, tc.opID, []byte("v"), QuorumMajority); !backoff.IsPermanent(err) {
 			t.Fatalf("ProposeSlot(%s): expected permanent error, got %v", tc.name, err)
 		}
-		if _, err := cell.ResolveSlot(ctx, tc.key, tc.ver, tc.opID, QuorumMajority); !backoff.IsPermanent(err) {
+		if _, err := cell.ResolveSlot(ctx, tc.key, tc.ver, tc.opID, []byte("v"), QuorumMajority); !backoff.IsPermanent(err) {
 			t.Fatalf("ResolveSlot(%s): expected permanent error, got %v", tc.name, err)
 		}
 	}
@@ -413,7 +413,7 @@ func TestCell_ResolveSlot_LosingLocalAcceptPlusCatchUp(t *testing.T) {
 	cell.CatchUp(context.Background(), peerC, "/k")
 	cell.SetPeers([]PeerClient{peerB, peerC})
 
-	won, err := cell.ResolveSlot(context.Background(), "/k", 1, "op-lose", QuorumMajority)
+	won, err := cell.ResolveSlot(context.Background(), "/k", 1, "op-lose", []byte("vA"), QuorumMajority)
 	if err != nil {
 		t.Fatalf("ResolveSlot error: %v", err)
 	}
@@ -460,7 +460,7 @@ func TestCell_ResolveSlot_RemoteWinPlusCatchUpZeroBallot(t *testing.T) {
 	}
 	cell.SetPeers([]PeerClient{peerB, peerC})
 
-	won, err := cell.ResolveSlot(context.Background(), "/k", 5, "op-win", QuorumMajority)
+	won, err := cell.ResolveSlot(context.Background(), "/k", 5, "op-win", spoofedPayload, QuorumMajority)
 	if err != nil {
 		t.Fatalf("ResolveSlot error: %v", err)
 	}

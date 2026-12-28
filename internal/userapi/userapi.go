@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/filmil/synod/internal/backoff"
+	"github.com/filmil/synod/internal/constants"
 	"github.com/filmil/synod/internal/paxos"
 	"github.com/filmil/synod/internal/state"
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
@@ -135,6 +136,12 @@ func (a *UserAPI) CompareAndWrite(ctx context.Context, key string, oldValue, new
 			Message: err.Error(),
 		}, nil
 	}
+	if key == constants.PeersKey {
+		return &paxosv1.CompareAndWriteResponse{
+			Success: false,
+			Message: fmt.Sprintf("membership key %s must use ProposeMembership", key),
+		}, nil
+	}
 
 	bo := backoff.New()
 	opID := uuid.New().String()
@@ -147,7 +154,7 @@ func (a *UserAPI) CompareAndWrite(ctx context.Context, key string, oldValue, new
 	a.cell.SyncWithPeers(ctx)
 	err := bo.Retry(ctx, "CompareAndWrite", func() error {
 		if pendingSlot != 0 {
-			won, rErr := a.cell.ResolveSlot(ctx, key, pendingSlot, opID, qt)
+			won, rErr := a.cell.ResolveSlot(ctx, key, pendingSlot, opID, newValue, qt)
 			if rErr != nil {
 				return rErr
 			}
@@ -157,6 +164,24 @@ func (a *UserAPI) CompareAndWrite(ctx context.Context, key string, oldValue, new
 				success = true
 				version = wonVer
 				return nil
+			}
+			// Slot was decided by another operation; fall through to re-verify
+			// current value (with quorum sync on mismatch) before deciding.
+			afterVal, _, _, _, gErr := a.cell.GetStore().GetKVEntry(key)
+			if gErr != nil {
+				return fmt.Errorf("failed to re-read key %s: %w", key, gErr)
+			}
+			if !bytes.Equal(afterVal, oldValue) {
+				if sErr := a.cell.SyncQuorum(ctx, qt); sErr != nil {
+					return sErr
+				}
+				afterVal, _, _, _, gErr = a.cell.GetStore().GetKVEntry(key)
+				if gErr != nil {
+					return fmt.Errorf("failed to re-read key %s: %w", key, gErr)
+				}
+				if !bytes.Equal(afterVal, oldValue) {
+					return backoff.Permanent(fmt.Errorf("CompareAndWrite failed: old value mismatch"))
+				}
 			}
 		}
 
@@ -172,7 +197,9 @@ func (a *UserAPI) CompareAndWrite(ctx context.Context, key string, oldValue, new
 		}
 
 		if !bytes.Equal(currentVal, oldValue) {
-			a.cell.SyncWithPeers(ctx)
+			if sErr := a.cell.SyncQuorum(ctx, qt); sErr != nil {
+				return sErr
+			}
 			currentVal, _, v, _, err = a.cell.GetStore().GetKVEntry(key)
 			if err != nil {
 				return fmt.Errorf("failed to re-read key %s: %w", key, err)
@@ -200,10 +227,22 @@ func (a *UserAPI) CompareAndWrite(ctx context.Context, key string, oldValue, new
 		}
 
 		afterVal, _, _, _, rErr := a.cell.GetStore().GetKVEntry(key)
-		if rErr == nil && !bytes.Equal(afterVal, oldValue) {
-			return backoff.Permanent(fmt.Errorf("CompareAndWrite failed: old value mismatch"))
+		if rErr != nil {
+			return fmt.Errorf("failed to re-read key %s: %w", key, rErr)
 		}
-		return fmt.Errorf("slot %d won by concurrent identical-state transition; retrying", v+1)
+		if !bytes.Equal(afterVal, oldValue) {
+			if sErr := a.cell.SyncQuorum(ctx, qt); sErr != nil {
+				return sErr
+			}
+			afterVal, _, _, _, rErr = a.cell.GetStore().GetKVEntry(key)
+			if rErr != nil {
+				return fmt.Errorf("failed to re-read key %s: %w", key, rErr)
+			}
+			if !bytes.Equal(afterVal, oldValue) {
+				return backoff.Permanent(fmt.Errorf("CompareAndWrite failed: old value mismatch"))
+			}
+		}
+		return fmt.Errorf("slot %d won by concurrent identical-state or ABA transition; retrying", v+1)
 	})
 
 	if err != nil {

@@ -334,6 +334,9 @@ func (c *Cell) ProposeSlot(ctx context.Context, key string, targetVersion uint64
 	if err := state.ValidateKey(key); err != nil {
 		return false, false, backoff.Permanent(err)
 	}
+	if key == constants.PeersKey {
+		return false, false, backoff.Permanent(fmt.Errorf("membership key %s must use ProposeMembership", key))
+	}
 	if targetVersion == 0 {
 		return false, false, backoff.Permanent(fmt.Errorf("targetVersion must be >= 1"))
 	}
@@ -370,26 +373,32 @@ func (c *Cell) ProposeSlot(ctx context.Context, key string, targetVersion uint64
 	return chosenOpID == opID, false, nil
 }
 
-// ResolveSlot runs a quorum Phase 1 (and Phase 2 if a value was already
-// accepted) on key@targetVersion to determine whether opID won consensus,
-// committing any decided payload to kv_store.
+// ResolveSlot finalizes an already-authorized uncertain slot key@targetVersion
+// by running a full Phase 1 and Phase 2 Paxos round via proposeTracked, adopting
+// any previously accepted ballot or driving wrapSlotValue(opID, value) to a qt
+// quorum so no minority orphan can later diverge. It commits the decided
+// unwrapped payload to kv_store.
 //
 // Parameters:
-//   - ctx: context bounding quorum RPC calls.
-//   - key: validated absolute Unix-style key path.
-//   - targetVersion: Paxos slot version to resolve; must be >= 1.
+//   - ctx: context bounding consensus RPC calls.
+//   - key: validated absolute Unix-style non-membership key path.
+//   - targetVersion: Paxos slot version to finalize; must be >= 1.
 //   - opID: non-empty operation identifier containing no NUL bytes.
-//   - qt: quorum requirement for resolution.
+//   - value: original payload bytes to propose if no quorum acceptor has
+//     accepted a value for this slot yet.
+//   - qt: quorum requirement for Phase 1 and Phase 2.
 //
 // Returns:
-//   - won: true only if a qt quorum confirmed opID is the decided value for
-//     key@targetVersion; false if the slot is undecided or decided by another
-//     operation.
+//   - won: true when the decided value carries opID; false unambiguously means
+//     another operation won consensus on key@targetVersion (when err == nil).
 //   - err: validation error (wrapped with backoff.Permanent) or transient
-//     consensus/storage failure.
-func (c *Cell) ResolveSlot(ctx context.Context, key string, targetVersion uint64, opID string, qt QuorumType) (won bool, err error) {
+//     consensus/storage failure (caller must keep retrying targetVersion).
+func (c *Cell) ResolveSlot(ctx context.Context, key string, targetVersion uint64, opID string, value []byte, qt QuorumType) (won bool, err error) {
 	if err := state.ValidateKey(key); err != nil {
 		return false, backoff.Permanent(err)
+	}
+	if key == constants.PeersKey {
+		return false, backoff.Permanent(fmt.Errorf("membership key %s must use ProposeMembership", key))
 	}
 	if targetVersion == 0 {
 		return false, backoff.Permanent(fmt.Errorf("targetVersion must be >= 1"))
@@ -398,12 +407,9 @@ func (c *Cell) ResolveSlot(ctx context.Context, key string, targetVersion uint64
 		return false, backoff.Permanent(fmt.Errorf("invalid proposal opID"))
 	}
 
-	decided, chosenRaw, err := c.proposer.resolveSlot(ctx, fmt.Sprintf("%s@%d", key, targetVersion), qt)
+	chosenRaw, _, err := c.proposer.proposeTracked(ctx, fmt.Sprintf("%s@%d", key, targetVersion), wrapSlotValue(opID, value), nil, qt)
 	if err != nil {
 		return false, err
-	}
-	if !decided {
-		return false, nil
 	}
 
 	chosenOpID, chosenPayload := unwrapSlotValue(chosenRaw)
@@ -419,6 +425,9 @@ func (c *Cell) Propose(ctx context.Context, key string, value []byte, qt QuorumT
 	if err := state.ValidateKey(key); err != nil {
 		return err
 	}
+	if key == constants.PeersKey {
+		return backoff.Permanent(fmt.Errorf("membership key %s must use ProposeMembership", key))
+	}
 	opID := uuid.New().String()
 	var pendingSlot uint64
 
@@ -427,7 +436,7 @@ func (c *Cell) Propose(ctx context.Context, key string, value []byte, qt QuorumT
 
 	return bo.Retry(ctx, "Propose", func() error {
 		if pendingSlot != 0 {
-			won, err := c.ResolveSlot(ctx, key, pendingSlot, opID, qt)
+			won, err := c.ResolveSlot(ctx, key, pendingSlot, opID, value, qt)
 			if err != nil {
 				return err
 			}
@@ -677,6 +686,21 @@ func (c *Cell) PingPeers(ctx context.Context) {
 // SyncWithPeers exchanges version information with peers and downloads updated data if
 // a peer has a more recent version of any key.
 func (c *Cell) SyncWithPeers(ctx context.Context) {
+	_ = c.SyncQuorum(ctx, QuorumMajority)
+}
+
+// SyncQuorum exchanges key version maps with peers concurrently and catches up
+// any keys where a responding peer holds a newer version, requiring at least a
+// qt quorum of nodes (including self) to sync without errors.
+//
+// Parameters:
+//   - ctx: context bounding peer Sync and CatchUp RPCs.
+//   - qt: required quorum level (QuorumMajority or QuorumAll).
+//
+// Returns nil once at least qt nodes (including self) responded and all newer
+// entries discovered from those peers were caught up cleanly; otherwise returns
+// an error describing why quorum could not be reached.
+func (c *Cell) SyncQuorum(ctx context.Context, qt QuorumType) error {
 	c.refreshPeers(ctx)
 
 	c.mu.Lock()
@@ -689,11 +713,12 @@ func (c *Cell) SyncWithPeers(ctx context.Context) {
 	localState, err := c.store.GetKVState()
 	if err != nil {
 		glog.Errorf("Cell(%s): Failed to get local KV state: %v", c.agentID, err)
-		return
+		return fmt.Errorf("failed to get local KV state: %w", err)
 	}
 
+	required := requiredWithPeers(peers, qt)
 	if len(peers) == 0 {
-		return
+		return nil
 	}
 
 	type syncResult struct {
@@ -725,41 +750,59 @@ func (c *Cell) SyncWithPeers(ctx context.Context) {
 		}(p)
 	}
 
+	syncedNodes := 1 // self
 	for range peers {
 		var res syncResult
 		select {
 		case res = <-syncCh:
 		case <-ctx.Done():
-			return
+			return fmt.Errorf("failed to sync with quorum: got %d, need %d: %w", syncedNodes, required, ctx.Err())
 		}
 		if res.resp == nil {
 			continue
 		}
+		peerOK := true
 		for key, peerPropNum := range res.resp.Keys {
 			if ctx.Err() != nil {
-				return
+				return fmt.Errorf("failed to sync with quorum: got %d, need %d: %w", syncedNodes, required, ctx.Err())
 			}
 			localPropNum, exists := localState[key]
 			if !exists || peerPropNum > localPropNum {
 				glog.Infof("Cell(%s): Peer %s has newer state for key %s (%d > %d), catching up...",
 					c.agentID, res.peer.AgentID(), key, peerPropNum, localPropNum)
 				catchCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-				c.CatchUp(catchCtx, res.peer, key)
+				cErr := c.catchUp(catchCtx, res.peer, key)
 				cancel()
+				if cErr != nil {
+					peerOK = false
+					continue
+				}
 				// Update local state map after catch up
 				_, _, newPropNum, _, err := c.store.GetKVEntry(key)
 				if err != nil {
 					glog.Errorf("Cell(%s): Failed to get updated KV entry for %s after catchup: %v", c.agentID, key, err)
+					peerOK = false
 				} else {
 					localState[key] = newPropNum
 				}
 			}
 		}
+		if peerOK {
+			syncedNodes++
+		}
 	}
+	if syncedNodes < required {
+		return fmt.Errorf("failed to sync with quorum: got %d, need %d", syncedNodes, required)
+	}
+	return nil
 }
 
 // CatchUp fetches the latest value of a specific key from a peer and applies it locally.
 func (c *Cell) CatchUp(ctx context.Context, p PeerClient, key string) {
+	_ = c.catchUp(ctx, p, key)
+}
+
+func (c *Cell) catchUp(ctx context.Context, p PeerClient, key string) error {
 	req := &paxosv1.GetKVEntryRequest{Key: key}
 
 	c.ident.Authenticate(req)
@@ -767,13 +810,13 @@ func (c *Cell) CatchUp(ctx context.Context, p PeerClient, key string) {
 	resp, err := p.GetKVEntry(ctx, req)
 	if err != nil {
 		glog.Errorf("Cell(%s): Failed to get KV entry %s from %s: %v", c.agentID, key, p.AgentID(), err)
-		return
+		return err
 	}
 	if resp.Version == 0 && len(resp.Value) == 0 {
-		return
+		return nil
 	}
 	if _, _, localVer, _, err := c.store.GetKVEntry(key); err == nil && localVer > 0 && resp.Version <= localVer {
-		return
+		return nil
 	}
 	val := resp.Value
 	if val == nil {
@@ -804,12 +847,13 @@ func (c *Cell) CatchUp(ctx context.Context, p PeerClient, key string) {
 
 	if err := c.store.CommitKV(key, val, resp.Type, resp.Version); err != nil {
 		glog.Errorf("Cell(%s): Failed to commit caught up KV entry %s: %v", c.agentID, key, err)
-		return
+		return err
 	}
 	// CommitKV already keeps store.members in sync for constants.PeersKey (including deletions).
 	if resp.Type == "membership" && key != constants.PeersKey && len(val) > 0 {
 		c.ApplyMembershipChange(val)
 	}
+	return nil
 }
 
 // GetSyncState retrieves a map of all keys and their highest known consensus version numbers.
