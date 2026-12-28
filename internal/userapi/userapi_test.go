@@ -4,7 +4,9 @@ package userapi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -1033,5 +1035,64 @@ func TestUserAPI_Read_ConcurrentHigherVersionAndReadQuorumAllLagging(t *testing.
 	api.cell.SetPeers([]paxos.PeerClient{peer1, peer2Down})
 	if _, err := api.Read(context.Background(), key, paxosv1.ReadQuorum_READ_QUORUM_ALL); err == nil {
 		t.Fatalf("expected READ_QUORUM_ALL to fail with partitioned peer2")
+	}
+}
+
+func TestUserAPI_AcquireLock_RollsBackOuterLockOnInnerContention(t *testing.T) {
+	api, store, cleanup := setupTest(t)
+	defer cleanup()
+
+	inner := fmt.Sprintf(`{"agent_id":"other-agent","expires_at":%d}`, time.Now().Add(30*time.Second).UnixNano())
+	if err := store.CommitKV("/rb/_lockable/inner/_lockable", []byte(inner), "data", 1); err != nil {
+		t.Fatalf("seed inner lock: %v", err)
+	}
+
+	resp, err := api.AcquireLock(context.Background(), &paxosv1.AcquireLockRequest{
+		KeyPath:    "/rb/_lockable/inner/_lockable/leaf",
+		DurationMs: 10000,
+	})
+	if err != nil || resp.GetSuccess() {
+		t.Fatalf("expected nested AcquireLock to fail on contended inner lock, got resp=%+v err=%v", resp, err)
+	}
+	if outer, _, _, _, err := store.GetKVEntry("/rb/_lockable"); err != nil || len(outer) != 0 {
+		t.Fatalf("expected outer lock to be rolled back, got val=%q err=%v", string(outer), err)
+	}
+}
+
+func TestUserAPI_AcquireLock_PreservesPreExistingOuterLockOnInnerContention(t *testing.T) {
+	api, store, cleanup := setupTest(t)
+	defer cleanup()
+
+	agentID, err := store.GetAgentID()
+	if err != nil {
+		t.Fatalf("GetAgentID: %v", err)
+	}
+	longExpiry := time.Now().Add(60 * time.Second).UnixNano()
+	outerRaw, _ := json.Marshal(LockData{AgentID: agentID, ExpiresAt: longExpiry})
+	if err := store.CommitKV("/keep/_lockable", outerRaw, "data", 1); err != nil {
+		t.Fatalf("seed outer lock: %v", err)
+	}
+	inner := fmt.Sprintf(`{"agent_id":"other-agent","expires_at":%d}`, time.Now().Add(30*time.Second).UnixNano())
+	if err := store.CommitKV("/keep/_lockable/inner/_lockable", []byte(inner), "data", 1); err != nil {
+		t.Fatalf("seed inner lock: %v", err)
+	}
+
+	resp, err := api.AcquireLock(context.Background(), &paxosv1.AcquireLockRequest{
+		KeyPath:    "/keep/_lockable/inner/_lockable/leaf",
+		DurationMs: 10000,
+	})
+	if err != nil || resp.GetSuccess() {
+		t.Fatalf("expected nested AcquireLock to fail on contended inner lock, got resp=%+v err=%v", resp, err)
+	}
+	gotOuter, _, _, _, err := store.GetKVEntry("/keep/_lockable")
+	if err != nil || len(gotOuter) == 0 {
+		t.Fatalf("expected pre-existing outer lock to remain held, got val=%q err=%v", string(gotOuter), err)
+	}
+	var gotLock LockData
+	if err := json.Unmarshal(gotOuter, &gotLock); err != nil {
+		t.Fatalf("unmarshal outer lock: %v", err)
+	}
+	if gotLock.AgentID != agentID || gotLock.ExpiresAt < longExpiry {
+		t.Fatalf("expected pre-existing outer lock owner/expiry preserved, got %+v (want expiry >= %d)", gotLock, longExpiry)
 	}
 }
