@@ -269,3 +269,57 @@ func TestRunGRPCServerWithTLS13MTLS(t *testing.T) {
 		t.Fatalf("unexpected value %q, want ok", string(resp.GetValue()))
 	}
 }
+
+func TestNewPaxosClient_BoundedReconnectBackoff(t *testing.T) {
+	agentID, store, acceptor, cell, cleanup := setupTestGRPCServer(t)
+	defer cleanup()
+
+	// Reserve an ephemeral port and close it so initial dials fail and advance backoff.
+	tmpLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve port: %v", err)
+	}
+	addr := tmpLis.Addr().String()
+	_ = tmpLis.Close()
+
+	pc, err := NewPaxosClient("peer", addr)
+	if err != nil {
+		t.Fatalf("NewPaxosClient: %v", err)
+	}
+	defer pc.Close()
+
+	for i := 0; i < 5; i++ {
+		rCtx, rCancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		_, _ = pc.Ping(rCtx, &paxosv1.PingRequest{AgentId: "probe", Nonce: "fail"})
+		rCancel()
+	}
+
+	lis, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("rebind %s: %v", addr, err)
+	}
+	ident, _ := store.GetIdentity("")
+	srv := NewPaxosServer(agentID, ident, store, acceptor, cell)
+	ctx, cancel := context.WithCancel(context.Background())
+	srvErr := make(chan error, 1)
+	go func() {
+		srvErr <- RunGRPCServer(ctx, lis, srv)
+	}()
+	defer func() {
+		cancel()
+		<-srvErr
+	}()
+
+	// With MaxDelay capped at 2s (instead of grpc-go's 120s default), recovery completes well within 4s.
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		rCtx, rCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		resp, err := pc.Ping(rCtx, &paxosv1.PingRequest{AgentId: "probe", Nonce: "recover"})
+		rCancel()
+		if err == nil && resp.GetAgentId() == agentID {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("PaxosClient failed to reconnect within 4s after transient outage")
+}
