@@ -125,6 +125,10 @@ func parseStaticPeers(raw, selfAddr string) []string {
 	return out
 }
 
+func dialJoinPeer(id, addr string, clientTLS *tls.Config) (*server.PaxosClient, error) {
+	return server.NewPaxosClientWithTLS(id, addr, clientTLS)
+}
+
 func fetchExistingPeers(joinClient *server.PaxosClient, ident *identity.Identity) map[string]state.PeerInfo {
 	var existingPeers map[string]state.PeerInfo
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -291,7 +295,7 @@ func main() {
 	if *peerAddr != "" {
 		activePeerAddr = *peerAddr
 		glog.Infof("Attempting to fetch peer info from: %s", activePeerAddr)
-		joinClient, err = server.NewPaxosClient("temp-peer", activePeerAddr)
+		joinClient, err = dialJoinPeer("temp-peer", activePeerAddr, clientTLS)
 		if err == nil {
 			existingPeers = fetchExistingPeers(joinClient, ident)
 		} else {
@@ -299,7 +303,7 @@ func main() {
 		}
 	} else if candidates := parseStaticPeers(*staticPeers, finalGrpcAddr); len(candidates) > 0 {
 		for _, addr := range candidates {
-			client, dialErr := server.NewPaxosClient("static-peer", addr)
+			client, dialErr := dialJoinPeer("static-peer", addr, clientTLS)
 			if dialErr != nil {
 				continue
 			}
@@ -324,6 +328,8 @@ func main() {
 
 	selfInfo := state.PeerInfo{
 		ShortName:   shortName,
+		GRPCAddr:    finalGrpcAddr,
+		HTTPURL:     httpURL,
 		Certificate: ident.Certificate.Raw,
 	}
 	if err := store.AddMember(agentID, selfInfo); err != nil {
