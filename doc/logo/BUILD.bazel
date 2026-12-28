@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: Apache-2.0
+
+load("@bazel_lib//lib:write_source_files.bzl", "write_source_files")
+load("@rules_latex_host//latex:defs.bzl", "latex_document")
+load(":render.bzl", "pdf_to_png")
+
+# Authoritative LaTeX vector PDF logo (light theme: monochrome black Ex Libris stamp).
+latex_document(
+    name = "synod-logo-light",
+    main = "synod-logo-light.tex",
+    visibility = ["//visibility:public"],
+    deps = ["logo-body.tex"],
+)
+
+# Authoritative LaTeX vector PDF logo (dark theme: monochrome white Ex Libris stamp).
+latex_document(
+    name = "synod-logo-dark",
+    main = "synod-logo-dark.tex",
+    visibility = ["//visibility:public"],
+    deps = ["logo-body.tex"],
+)
+
+# Hermetic transparent PNG renders at 512x512 and 1024x1024 from the compiled LaTeX PDFs.
+pdf_to_png(
+    name = "synod-logo-light-512",
+    src = ":synod-logo-light",
+    out = "synod-logo-light-512.png",
+    size_px = 512,
+    transparent = True,
+    visibility = ["//visibility:public"],
+)
+
+pdf_to_png(
+    name = "synod-logo-dark-512",
+    src = ":synod-logo-dark",
+    out = "synod-logo-dark-512.png",
+    size_px = 512,
+    transparent = True,
+    visibility = ["//visibility:public"],
+)
+
+pdf_to_png(
+    name = "synod-logo-light-1024",
+    src = ":synod-logo-light",
+    out = "synod-logo-light-1024.png",
+    size_px = 1024,
+    transparent = True,
+    visibility = ["//visibility:public"],
+)
+
+pdf_to_png(
+    name = "synod-logo-dark-1024",
+    src = ":synod-logo-dark",
+    out = "synod-logo-dark-1024.png",
+    size_px = 1024,
+    transparent = True,
+    visibility = ["//visibility:public"],
+)
+
+# Run `bazel run //doc/logo:write_logo` to regenerate the checked-in README PNGs.
+# The generated diff tests fail during `bazel test //...` if the checked-in PNGs drift.
+write_source_files(
+    name = "write_logo",
+    files = {
+        "synod-logo-light.png": ":synod-logo-light-512",
+        "synod-logo-dark.png": ":synod-logo-dark-512",
+    },
+    suggested_update_target = "//doc/logo:write_logo",
+)
