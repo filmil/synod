@@ -774,3 +774,96 @@ func TestCell_SyncQuorumAndSyncKeyQuorum(t *testing.T) {
 		t.Fatalf("expected SyncKeyQuorum to return nil once majority synced despite ctx deadline on minority, got %v", err)
 	}
 }
+
+func TestCell_ReadRepairAndVerifyAcceptedSlotQuorum(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	cell := NewCell("agent-a", store, nil, NewAcceptor("agent-a", nil, store), nil, "localhost:1", "http://localhost:2")
+	ctx := context.Background()
+
+	// Invalid key fails permanently.
+	if _, err := cell.ReadRepair(ctx, "invalid", QuorumMajority); !backoff.IsPermanent(err) {
+		t.Fatalf("expected permanent error for invalid key in ReadRepair, got %v", err)
+	}
+	if _, err := cell.VerifyAcceptedSlotQuorum(ctx, "invalid", 1, []byte("x"), QuorumMajority); !backoff.IsPermanent(err) {
+		t.Fatalf("expected permanent error for invalid key in VerifyAcceptedSlotQuorum, got %v", err)
+	}
+
+	// Multi-slot ReadRepair commits /rr@1 and /rr@2 and stops at undecided /rr@3.
+	multiPeer := &hookPeer{
+		mockPeer: mockPeer{agentID: "p1"},
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			switch req.Key {
+			case "/rr@1":
+				return &paxosv1.PromiseResponse{AgentId: "p1", Promised: true, HighestAcceptedId: &paxosv1.ProposalID{Number: 1, AgentId: "p1"}, HighestAcceptedValue: wrapSlotValue("op-1", []byte("one"))}, nil
+			case "/rr@2":
+				return &paxosv1.PromiseResponse{AgentId: "p1", Promised: true, HighestAcceptedId: &paxosv1.ProposalID{Number: 2, AgentId: "p1"}, HighestAcceptedValue: wrapSlotValue("op-2", []byte("two"))}, nil
+			default:
+				return &paxosv1.PromiseResponse{AgentId: "p1", Promised: true}, nil
+			}
+		},
+	}
+	cell.SetPeers([]PeerClient{multiPeer})
+	ver, err := cell.ReadRepair(ctx, "/rr", QuorumMajority)
+	if err != nil || ver != 2 {
+		t.Fatalf("expected multi-slot ReadRepair to reach v2, got ver=%d err=%v", ver, err)
+	}
+	if got, _, gVer, _, _ := store.GetKVEntry("/rr"); string(got) != "two" || gVer != 2 {
+		t.Fatalf("expected repaired \"two\" at v2, got %q v%d", got, gVer)
+	}
+
+	// Exceeding maxReadRepairSlots (32) returns an error and the last committed version (32).
+	endlessPeer := &hookPeer{
+		mockPeer: mockPeer{agentID: "p1"},
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			return &paxosv1.PromiseResponse{AgentId: "p1", Promised: true, HighestAcceptedId: &paxosv1.ProposalID{Number: 1, AgentId: "p1"}, HighestAcceptedValue: wrapSlotValue("op-x", []byte("x"))}, nil
+		},
+	}
+	cell.SetPeers([]PeerClient{endlessPeer})
+	if ver, err := cell.ReadRepair(ctx, "/cap", QuorumMajority); err == nil || ver != 32 {
+		t.Fatalf("expected ReadRepair cap error at v32, got ver=%d err=%v", ver, err)
+	}
+
+	// constants.PeersKey repair commits with type "membership".
+	rawPeers := []byte(`{"agent-a":{"short_name":"a","grpc_addr":"127.0.0.1:1","http_url":"http://127.0.0.1:2"}}`)
+	memPeer := &hookPeer{
+		mockPeer: mockPeer{agentID: "p1"},
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			if req.Key == constants.PeersKey+"@1" {
+				return &paxosv1.PromiseResponse{AgentId: "p1", Promised: true, HighestAcceptedId: &paxosv1.ProposalID{Number: 1, AgentId: "p1"}, HighestAcceptedValue: rawPeers}, nil
+			}
+			return &paxosv1.PromiseResponse{AgentId: "p1", Promised: true}, nil
+		},
+	}
+	cell.SetPeers([]PeerClient{memPeer})
+	if ver, err := cell.ReadRepair(ctx, constants.PeersKey, QuorumMajority); err != nil || ver != 1 {
+		t.Fatalf("expected PeersKey ReadRepair to reach v1, got ver=%d err=%v", ver, err)
+	}
+	if _, typ, _, _, _ := store.GetKVEntry(constants.PeersKey); typ != "membership" {
+		t.Fatalf("expected PeersKey type \"membership\", got %q", typ)
+	}
+
+	// VerifyAcceptedSlotQuorum false/error paths.
+	cell.SetPeers([]PeerClient{multiPeer})
+	if ok, err := cell.VerifyAcceptedSlotQuorum(ctx, "/rr", 0, []byte("two"), QuorumMajority); err != nil || ok {
+		t.Fatalf("expected (false, nil) for version 0, got (%v, %v)", ok, err)
+	}
+	if ok, err := cell.VerifyAcceptedSlotQuorum(ctx, "/rr", 3, []byte("two"), QuorumMajority); err != nil || ok {
+		t.Fatalf("expected (false, nil) for undecided slot 3, got (%v, %v)", ok, err)
+	}
+	if ok, err := cell.VerifyAcceptedSlotQuorum(ctx, "/rr", 2, []byte("wrong"), QuorumMajority); err != nil || ok {
+		t.Fatalf("expected (false, nil) for payload mismatch, got (%v, %v)", ok, err)
+	}
+	if ok, err := cell.VerifyAcceptedSlotQuorum(ctx, "/rr", 2, []byte("two"), QuorumMajority); err != nil || !ok {
+		t.Fatalf("expected (true, nil) for matching slot 2, got (%v, %v)", ok, err)
+	}
+	offline := &mockPeer{agentID: "p-off", err: errors.New("offline")}
+	cell.SetPeers([]PeerClient{offline})
+	if ok, err := cell.VerifyAcceptedSlotQuorum(ctx, "/rr", 2, []byte("two"), QuorumAll); err == nil || ok {
+		t.Fatalf("expected (false, err) when quorum unreachable, got (%v, %v)", ok, err)
+	}
+}

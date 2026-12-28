@@ -430,6 +430,86 @@ func (c *Cell) ResolveSlot(ctx context.Context, key string, targetVersion uint64
 	return chosenOpID == opID, nil
 }
 
+// ReadRepair probes consensus slots starting at the local committed version+1
+// for key using a qt quorum, completing and committing any already-accepted
+// values (up to 32 consecutive slots) without proposing new values.
+//
+// Parameters:
+//   - ctx: context bounding quorum Prepare/Accept RPCs.
+//   - key: validated absolute Unix-style key path to repair.
+//   - qt: quorum requirement for discovering and finishing accepted slots.
+//
+// Returns the local committed version after repair, or the last committed
+// version observed together with an error if validation, quorum, storage, or
+// the 32-slot repair cap is hit before finding an undecided slot.
+func (c *Cell) ReadRepair(ctx context.Context, key string, qt QuorumType) (uint64, error) {
+	if err := state.ValidateKey(key); err != nil {
+		return 0, backoff.Permanent(err)
+	}
+	const maxReadRepairSlots = 32
+	var lastVersion uint64
+	for step := 0; step < maxReadRepairSlots; step++ {
+		_, _, version, _, err := c.store.GetKVEntry(key)
+		if err != nil {
+			return lastVersion, fmt.Errorf("failed to read KV entry for %s: %w", key, err)
+		}
+		lastVersion = version
+		if version == math.MaxUint64 {
+			return version, nil
+		}
+		decided, chosenRaw, err := c.proposer.resolveSlot(ctx, fmt.Sprintf("%s@%d", key, version+1), qt)
+		if err != nil {
+			return lastVersion, err
+		}
+		if !decided {
+			return lastVersion, nil
+		}
+		_, chosenPayload := unwrapSlotValue(chosenRaw)
+		valType := "data"
+		if key == constants.PeersKey {
+			valType = "membership"
+		}
+		if err := c.store.CommitKV(key, chosenPayload, valType, version+1); err != nil {
+			return lastVersion, fmt.Errorf("failed to commit repaired kv %s@%d: %w", key, version+1, err)
+		}
+		lastVersion = version + 1
+	}
+	return lastVersion, fmt.Errorf("read repair exceeded %d slots for %s", maxReadRepairSlots, key)
+}
+
+// VerifyAcceptedSlotQuorum checks whether a qt quorum agrees that expectedVal
+// is the accepted value for key@version (driving any accepted value to qt via
+// Phase 2 read-repair).
+//
+// Parameters:
+//   - ctx: context bounding quorum Prepare/Accept RPCs.
+//   - key: validated absolute Unix-style key path.
+//   - version: consensus slot version to verify; version 0 returns (false, nil).
+//   - expectedVal: expected unwrapped payload bytes at key@version.
+//   - qt: quorum requirement for verification.
+//
+// Returns (true, nil) when a qt quorum confirmed the decided unwrapped payload
+// at key@version equals expectedVal, (false, nil) when the slot is version 0,
+// undecided, or decided with a different value, or (false, err) when key
+// validation, context, or consensus quorum failed.
+func (c *Cell) VerifyAcceptedSlotQuorum(ctx context.Context, key string, version uint64, expectedVal []byte, qt QuorumType) (bool, error) {
+	if err := state.ValidateKey(key); err != nil {
+		return false, backoff.Permanent(err)
+	}
+	if version == 0 {
+		return false, nil
+	}
+	decided, chosenRaw, err := c.proposer.resolveSlot(ctx, fmt.Sprintf("%s@%d", key, version), qt)
+	if err != nil {
+		return false, err
+	}
+	if !decided {
+		return false, nil
+	}
+	_, chosenPayload := unwrapSlotValue(chosenRaw)
+	return bytes.Equal(chosenPayload, expectedVal), nil
+}
+
 // Propose attempts to reach consensus on updating a key with a new value using the
 // specified quorum constraint. It automatically retries on concurrent modification errors.
 func (c *Cell) Propose(ctx context.Context, key string, value []byte, qt QuorumType) error {
