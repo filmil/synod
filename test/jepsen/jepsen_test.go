@@ -34,19 +34,27 @@ func requireOpenBugs(t *testing.T, issueURL string) {
 
 func resolveAgentBinary(t *testing.T) string {
 	t.Helper()
-	candidates := []string{
-		"../../cmd/agent/agent_/agent",
-		"cmd/agent/agent_/agent",
+	var candidates []string
+	srcdir := os.Getenv("TEST_SRCDIR")
+	if rloc := os.Getenv("SYNOD_AGENT_BIN"); rloc != "" {
+		if srcdir != "" {
+			candidates = append(candidates, filepath.Join(srcdir, rloc))
+		}
+		candidates = append(candidates, rloc)
 	}
-	if srcdir := os.Getenv("TEST_SRCDIR"); srcdir != "" {
+	if srcdir != "" {
 		ws := os.Getenv("TEST_WORKSPACE")
 		if ws == "" {
 			ws = "_main"
 		}
-		candidates = append([]string{
+		candidates = append(candidates,
 			filepath.Join(srcdir, ws, "cmd", "agent", "agent_", "agent"),
-		}, candidates...)
+		)
 	}
+	candidates = append(candidates,
+		"../../cmd/agent/agent_/agent",
+		"cmd/agent/agent_/agent",
+	)
 	for _, p := range candidates {
 		if st, err := os.Stat(p); err == nil && !st.IsDir() {
 			abs, err := filepath.Abs(p)
@@ -58,6 +66,23 @@ func resolveAgentBinary(t *testing.T) string {
 	}
 	t.Fatalf("could not locate //cmd/agent binary in runfiles (checked %v)", candidates)
 	return ""
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 // TestJepsen_CheckerSelfTest verifies that the exact Wing & Gong register
@@ -93,13 +118,44 @@ func TestJepsen_CheckerSelfTest(t *testing.T) {
 		t.Fatalf("expected checker to reject stale read after completed write")
 	}
 
-	// Overlapping exclusive lock leases by distinct holders:
+	// Overlapping exclusive lock leases by distinct holders on the same key:
 	overlappingLeases := []LockLeaseInterval{
 		{Holder: "agent-a", KeyPath: "/jobs/_lockable", AcquiredDoneNs: 100, ReleasedStartNs: 300},
 		{Holder: "agent-b", KeyPath: "/jobs/_lockable", AcquiredDoneNs: 200, ReleasedStartNs: 400},
 	}
 	if ok, _ := CheckExclusiveLocks(overlappingLeases); ok {
 		t.Fatalf("expected lock checker to reject overlapping leases held by distinct agents")
+	}
+
+	// Overlapping leases on DISTINCT lock keys are valid:
+	distinctKeyLeases := []LockLeaseInterval{
+		{Holder: "agent-a", KeyPath: "/jobs/a/_lockable", AcquiredDoneNs: 100, ReleasedStartNs: 300},
+		{Holder: "agent-b", KeyPath: "/jobs/b/_lockable", AcquiredDoneNs: 200, ReleasedStartNs: 400},
+	}
+	if ok, witness := CheckExclusiveLocks(distinctKeyLeases); !ok {
+		t.Fatalf("expected lock checker to allow overlapping leases on distinct keys, got: %s", witness)
+	}
+
+	// OpWrite, OpFail, and unlinearized OpInfo (skipped when incompatible with later reads):
+	writeFailInfo := []HistoryOp{
+		{ID: 1, Client: 0, Type: OpWrite, Value: "w1", Outcome: OpOk, InvokeNs: 10, CompleteNs: 20},
+		{ID: 2, Client: 1, Type: OpCAS, Expected: "w1", Value: "bad", Outcome: OpFail, InvokeNs: 25, CompleteNs: 35},
+		{ID: 3, Client: 2, Type: OpCAS, Expected: "w1", Value: "ghost", Outcome: OpInfo, InvokeNs: 30, CompleteNs: 90},
+		{ID: 4, Client: 3, Type: OpRead, Value: "w1", Outcome: OpOk, InvokeNs: 40, CompleteNs: 50},
+	}
+	if ok, witness := CheckLinearizableRegister("", writeFailInfo); !ok {
+		t.Fatalf("expected write/fail/unapplied-info history to linearize, got:\n%s", witness)
+	}
+
+	// EDN history export writes expected event lines to TEST_UNDECLARED_OUTPUTS_DIR:
+	ednDir := t.TempDir()
+	t.Setenv("TEST_UNDECLARED_OUTPUTS_DIR", ednDir)
+	if err := ExportJepsenEDN("selftest.edn", writeFailInfo); err != nil {
+		t.Fatalf("ExportJepsenEDN: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(ednDir, "selftest.edn"))
+	if err != nil || !strings.Contains(string(data), ":type :invoke") || !strings.Contains(string(data), ":type :info") {
+		t.Fatalf("unexpected EDN output (err=%v): %s", err, string(data))
 	}
 }
 
@@ -177,7 +233,9 @@ func TestJepsen_MajorityQuorumUnderMinorityPartition(t *testing.T) {
 
 		// Sync majority peers so quorum read across {2,3,4} observes the committed step.
 		for idx := 2; idx < 5; idx++ {
-			c.Nodes[idx].Cell.SyncWithPeers(context.Background())
+			sCtx, sCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			c.Nodes[idx].Cell.SyncWithPeers(sCtx)
+			sCancel()
 		}
 		rIdx := 2 + ((step + 1) % 3)
 		rInv := nowNs()
@@ -204,7 +262,9 @@ func TestJepsen_MajorityQuorumUnderMinorityPartition(t *testing.T) {
 	for time.Now().Before(deadline) {
 		allConverged := true
 		for i, n := range c.Nodes {
-			n.Cell.SyncWithPeers(context.Background())
+			sCtx, sCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			n.Cell.SyncWithPeers(sCtx)
+			sCancel()
 			v, _, _, _, err := n.Store.GetKVEntry("/jepsen/reg")
 			if err != nil || string(v) != cur {
 				allConverged = false
@@ -230,15 +290,14 @@ func TestJepsen_MajorityQuorumUnderMinorityPartition(t *testing.T) {
 }
 
 // TestJepsen_MTLSFlappingPartitionsAndJitter runs a 3-node TLS 1.3 mTLS cell
-// through rotating single-node TCP RST partitions and L4 latency jitter,
-// verifying linearizability and post-heal convergence.
+// through rotating single-node TCP RST partitions and fixed per-chunk link
+// delays, verifying linearizability and post-heal convergence.
 func TestJepsen_MTLSFlappingPartitionsAndJitter(t *testing.T) {
 	c := NewJepsenCluster(t, ClusterOptions{
 		NumNodes:     3,
 		EnableMTLS:   true,
 		SyncInterval: 100 * time.Millisecond,
 	})
-	c.Mesh.SetGlobalDelay(8 * time.Millisecond)
 
 	t0 := time.Now()
 	nowNs := func() int64 { return time.Since(t0).Nanoseconds() }
@@ -395,6 +454,7 @@ func TestJepsen_ConcurrentCASLinearizability(t *testing.T) {
 		var wg sync.WaitGroup
 		startGate := make(chan struct{})
 		candidates := []string{"init-A", "init-B", "init-A"}
+		sawSuccessOrInfo := false
 		for clientID := 0; clientID < 3; clientID++ {
 			wg.Add(1)
 			go func(cid int, val string) {
@@ -418,6 +478,9 @@ func TestJepsen_ConcurrentCASLinearizability(t *testing.T) {
 				}
 				id := int(nextID.Add(1))
 				mu.Lock()
+				if outcome == OpOk || outcome == OpInfo {
+					sawSuccessOrInfo = true
+				}
 				op := HistoryOp{
 					ID: id, Client: cid, Type: OpCAS, Expected: "", Value: val,
 					Outcome: outcome, InvokeNs: inv, CompleteNs: done,
@@ -430,31 +493,40 @@ func TestJepsen_ConcurrentCASLinearizability(t *testing.T) {
 		}
 		close(startGate)
 		wg.Wait()
+		if !sawSuccessOrInfo {
+			t.Fatalf("round %d (%s): all concurrent CAS attempts returned definite failure", r, key)
+		}
 
 		// Follow with a read to observe the actual surviving value!
 		for _, n := range c.Nodes {
-			n.Cell.SyncWithPeers(context.Background())
+			sCtx, sCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			n.Cell.SyncWithPeers(sCtx)
+			sCancel()
 		}
 		rInv := nowNs()
-		rResp, rErr := c.UserClient[0].Read(context.Background(), &paxosv1.ReadRequest{
+		rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		rResp, rErr := c.UserClient[0].Read(rCtx, &paxosv1.ReadRequest{
 			Key:    key,
 			Quorum: paxosv1.ReadQuorum_READ_QUORUM_MAJORITY,
 		})
+		rCancel()
 		rDone := nowNs()
-		if rErr == nil {
-			op := HistoryOp{
-				ID: int(nextID.Add(1)), Client: 9, Type: OpRead, Value: string(rResp.GetValue()),
-				Outcome: OpOk, InvokeNs: rInv, CompleteNs: rDone, Note: "post-round-read",
-			}
-			roundHist = append(roundHist, op)
-			history = append(history, op)
+		if rErr != nil {
+			t.Fatalf("round %d (%s): post-round Read failed: %v", r, key, rErr)
 		}
+		op := HistoryOp{
+			ID: int(nextID.Add(1)), Client: 9, Type: OpRead, Value: string(rResp.GetValue()),
+			Outcome: OpOk, InvokeNs: rInv, CompleteNs: rDone, Note: "post-round-read",
+		}
+		roundHist = append(roundHist, op)
+		history = append(history, op)
 
 		if ok, witness := CheckLinearizableRegister("", roundHist); !ok {
-			_ = ExportJepsenEDN("concurrent_cas_failure.edn", history)
+			_ = ExportJepsenEDN(fmt.Sprintf("concurrent_cas_round_%d_failure.edn", r), roundHist)
 			t.Fatalf("round %d (%s) violated CAS linearizability:\n%s", r, key, witness)
 		}
 	}
+	_ = history
 }
 
 // TestJepsen_LinearizableQuorumReadAfterLeaderPartition verifies that once a
@@ -500,24 +572,28 @@ func TestJepsen_LinearizableQuorumReadAfterLeaderPartition(t *testing.T) {
 	})
 
 	// Immediately isolate proposer node 0 completely; surviving majority is {1, 2},
-	// where node 1 accepted `/jepsen/quorum-read@1 = "committed-v1"` in Phase 2b!
+	// where node 1 accepted `/jepsen/quorum-read@1 = "committed-v1"` in Phase 2b
+	// and node 2 has no local acceptor record yet. Read from node 2 FIRST so a
+	// local-only acceptor check cannot pass while leaving node 2 stale!
 	c.Mesh.Isolate(0, ModeCutRST)
 
-	invR := nowNs()
-	rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	rResp, rErr := c.UserClient[1].Read(rCtx, &paxosv1.ReadRequest{
-		Key:    "/jepsen/quorum-read",
-		Quorum: paxosv1.ReadQuorum_READ_QUORUM_MAJORITY,
-	})
-	rCancel()
-	doneR := nowNs()
-	if rErr != nil {
-		t.Fatalf("majority read on surviving majority {1, 2} failed: %v", rErr)
+	for i, targetIdx := range []int{2, 1} {
+		invR := nowNs()
+		rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		rResp, rErr := c.UserClient[targetIdx].Read(rCtx, &paxosv1.ReadRequest{
+			Key:    "/jepsen/quorum-read",
+			Quorum: paxosv1.ReadQuorum_READ_QUORUM_MAJORITY,
+		})
+		rCancel()
+		doneR := nowNs()
+		if rErr != nil {
+			t.Fatalf("majority read on surviving node %d failed: %v", targetIdx, rErr)
+		}
+		history = append(history, HistoryOp{
+			ID: 2 + i, Client: 1 + i, Type: OpRead, Value: string(rResp.GetValue()),
+			Outcome: OpOk, InvokeNs: invR, CompleteNs: doneR, Note: fmt.Sprintf("node-%d v=%d", targetIdx, rResp.GetVersion()),
+		})
 	}
-	history = append(history, HistoryOp{
-		ID: 2, Client: 1, Type: OpRead, Value: string(rResp.GetValue()),
-		Outcome: OpOk, InvokeNs: invR, CompleteNs: doneR, Note: fmt.Sprintf("node-1 v=%d", rResp.GetVersion()),
-	})
 
 	_ = ExportJepsenEDN("stale_quorum_read.edn", history)
 	if ok, witness := CheckLinearizableRegister("", history); !ok {
@@ -595,11 +671,35 @@ func TestJepsen_CatchUpPreservesAcceptorPromisesAndRaceFreeProposer(t *testing.T
 		EnableMTLS:   false,
 		SyncInterval: 5 * time.Millisecond,
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	// Exercise concurrent SyncWithPeers (refreshPeers) alongside Cell.Propose for -race detection.
-	_ = c.Nodes[0].Cell.Propose(ctx, "/jepsen/race-probe", []byte("probe"), paxos.QuorumMajority)
+	// Exercise concurrent SyncWithPeers (refreshPeers) alongside repeated Cell.Propose for -race detection.
+	stopSync := make(chan struct{})
+	var syncWG sync.WaitGroup
+	syncWG.Add(1)
+	go func() {
+		defer syncWG.Done()
+		for {
+			select {
+			case <-stopSync:
+				return
+			default:
+				sCtx, sCancel := context.WithTimeout(ctx, 2*time.Second)
+				c.Nodes[0].Cell.SyncWithPeers(sCtx)
+				sCancel()
+			}
+		}
+	}()
+	for i := 0; i < 5; i++ {
+		if err := c.Nodes[0].Cell.Propose(ctx, fmt.Sprintf("/jepsen/race-probe-%d", i), []byte("probe"), paxos.QuorumMajority); err != nil {
+			close(stopSync)
+			syncWG.Wait()
+			t.Fatalf("Cell.Propose probe %d failed: %v", i, err)
+		}
+	}
+	close(stopSync)
+	syncWG.Wait()
 
 	// Promise proposal #10 on `/jepsen/p2b@1` at node 1.
 	highProp := &paxosv1.ProposalID{Number: 10, AgentId: "z-high"}
@@ -615,7 +715,9 @@ func TestJepsen_CatchUpPreservesAcceptorPromisesAndRaceFreeProposer(t *testing.T
 
 	// Simulate an out-of-band SetAcceptedValue with lower proposal #2: promised_id MUST NOT drop below #10!
 	lowProp := &paxosv1.ProposalID{Number: 2, AgentId: "a-low"}
-	_ = c.Nodes[1].Store.SetAcceptedValue("/jepsen/p2b@1", lowProp, []byte("stale"))
+	if err := c.Nodes[1].Store.SetAcceptedValue("/jepsen/p2b@1", lowProp, []byte("stale")); err != nil {
+		t.Fatalf("SetAcceptedValue: %v", err)
+	}
 
 	// Now a stale proposer attempting Accept(#5) (< promised #10!) MUST be rejected!
 	aResp, err := c.Nodes[1].Acceptor.Accept(ctx, &paxosv1.AcceptRequest{
@@ -631,6 +733,39 @@ func TestJepsen_CatchUpPreservesAcceptorPromisesAndRaceFreeProposer(t *testing.T
 	if aResp.GetAccepted() {
 		t.Fatalf("PAXOS P2B SAFETY VIOLATION: Acceptor accepted proposal #5 after promising #10 (SetAcceptedValue regressed promised_id to %v)!",
 			aResp.GetHighestPromisedId())
+	}
+
+	// Also exercise Cell.CatchUp against a peer reporting version 1 (< promised #10) on `/jepsen/p2b-cu@1`.
+	cuPrep, err := c.Nodes[1].Acceptor.Prepare(ctx, &paxosv1.PrepareRequest{
+		AgentId:    c.Nodes[0].ID,
+		Key:        "/jepsen/p2b-cu@1",
+		ProposalId: highProp,
+		Nonce:      "n3",
+	})
+	if err != nil || !cuPrep.GetPromised() {
+		t.Fatalf("Prepare(#10) for CatchUp failed: err=%v resp=%+v", err, cuPrep)
+	}
+	if err := c.Nodes[0].Store.CommitKV("/jepsen/p2b-cu", []byte("v1"), "data", 1); err != nil {
+		t.Fatalf("seed CatchUp key on node 0: %v", err)
+	}
+	for _, peer := range c.Nodes[1].Cell.GetActivePeers() {
+		if peer.AgentID() == c.Nodes[0].ID {
+			c.Nodes[1].Cell.CatchUp(ctx, peer, "/jepsen/p2b-cu")
+		}
+	}
+	cuAcc, err := c.Nodes[1].Acceptor.Accept(ctx, &paxosv1.AcceptRequest{
+		AgentId:    c.Nodes[0].ID,
+		Key:        "/jepsen/p2b-cu@1",
+		ProposalId: &paxosv1.ProposalID{Number: 5, AgentId: "m-mid"},
+		Value:      []byte("violates-p2b-catchup"),
+		Nonce:      "n4",
+	})
+	if err != nil {
+		t.Fatalf("Accept(#5) after CatchUp error: %v", err)
+	}
+	if cuAcc.GetAccepted() {
+		t.Fatalf("PAXOS P2B SAFETY VIOLATION after CatchUp: Acceptor accepted #5 after promising #10 (promised=%v)!",
+			cuAcc.GetHighestPromisedId())
 	}
 }
 
@@ -651,6 +786,7 @@ func TestJepsen_ConcurrentLockMutualExclusionAndNestedRollback(t *testing.T) {
 	nowNs := func() int64 { return time.Since(t0).Nanoseconds() }
 
 	// 1. Concurrent AcquireLock contention across all 3 nodes.
+	const leaseDurationMs = 15_000
 	var mu sync.Mutex
 	var leases []LockLeaseInterval
 	for round := 0; round < 3; round++ {
@@ -666,13 +802,12 @@ func TestJepsen_ConcurrentLockMutualExclusionAndNestedRollback(t *testing.T) {
 				defer cancel()
 				resp, err := c.UserClient[idx].AcquireLock(ctx, &paxosv1.AcquireLockRequest{
 					KeyPath:    lockKey,
-					DurationMs: 15_000,
+					DurationMs: leaseDurationMs,
 				})
 				if err == nil && resp.GetSuccess() {
 					acqDone := nowNs()
-					// Hold lease for 150ms so any concurrent double-grant overlaps unambiguously!
-					time.Sleep(150 * time.Millisecond)
-					relStart := nowNs()
+					// This test does not call ReleaseLock, so the lease remains active for its full TTL.
+					relStart := acqDone + int64(leaseDurationMs*int64(time.Millisecond))
 					mu.Lock()
 					leases = append(leases, LockLeaseInterval{
 						Holder:          c.Nodes[idx].ID,
@@ -686,6 +821,9 @@ func TestJepsen_ConcurrentLockMutualExclusionAndNestedRollback(t *testing.T) {
 		}
 		close(startGate)
 		wg.Wait()
+		if len(leases) == 0 {
+			t.Fatalf("round %d (%s): no node acquired the lock", round, lockKey)
+		}
 		if ok, witness := CheckExclusiveLocks(leases); !ok {
 			t.Fatalf("round %d violated distributed lock mutual exclusion:\n%s", round, witness)
 		}
@@ -695,7 +833,8 @@ func TestJepsen_ConcurrentLockMutualExclusionAndNestedRollback(t *testing.T) {
 	// 2. Nested `_lockable` rollback on partial failure:
 	// Seed inner `/partial/_lockable/inner/_lockable` held by Node 0 while outer `/partial/_lockable` is free.
 	c.Mesh.HealAll()
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
 	innerOnly := fmt.Sprintf(`{"agent_id":%q,"expires_at":%d}`, c.Nodes[0].ID, time.Now().Add(30*time.Second).UnixNano())
 	for _, n := range c.Nodes {
 		if err := n.Store.CommitKV("/partial/_lockable/inner/_lockable", []byte(innerOnly), "data", 1); err != nil {
@@ -733,6 +872,20 @@ func TestJepsen_CrashRestartPreservesMembershipAndPromises(t *testing.T) {
 		SyncInterval: 100 * time.Millisecond,
 	})
 
+	// Record a Paxos promise on `/_internal/peers@99` before crashing node 2.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	promiseKey := constants.PeersKey + "@99"
+	pResp, err := c.Nodes[2].Acceptor.Prepare(ctx, &paxosv1.PrepareRequest{
+		AgentId:    c.Nodes[0].ID,
+		Key:        promiseKey,
+		ProposalId: &paxosv1.ProposalID{Number: 10, AgentId: "z-high"},
+		Nonce:      "crash-prep",
+	})
+	if err != nil || !pResp.GetPromised() {
+		t.Fatalf("Prepare(#10) before crash failed: err=%v resp=%+v", err, pResp)
+	}
+
 	// Crash and restart node 2 on its existing StateDir WITHOUT manual re-seeding!
 	restarted := c.RestartNode(2)
 
@@ -743,6 +896,27 @@ func TestJepsen_CrashRestartPreservesMembershipAndPromises(t *testing.T) {
 	if len(members) != 3 {
 		t.Fatalf("restarted node lost persisted cluster membership from SQLite state_dir: got %d members (%v), want 3",
 			len(members), members)
+	}
+
+	// Verify the `/_internal` Paxos promise survived restart: Accept(#5) MUST be rejected.
+	aResp, err := restarted.Acceptor.Accept(ctx, &paxosv1.AcceptRequest{
+		AgentId:    c.Nodes[0].ID,
+		Key:        promiseKey,
+		ProposalId: &paxosv1.ProposalID{Number: 5, AgentId: "a-low"},
+		Value:      []byte("{}"),
+		Nonce:      "post-crash-acc",
+	})
+	if err != nil {
+		t.Fatalf("Accept(#5) after restart error: %v", err)
+	}
+	if aResp.GetAccepted() {
+		t.Fatalf("restarted node forgot /_internal Paxos promise: accepted #5 after promising #10")
+	}
+
+	// Verify restarted node reconnects and exchanges state with peers.
+	restarted.Cell.SyncWithPeers(ctx)
+	if got := len(restarted.Cell.GetActivePeers()); got != 2 {
+		t.Fatalf("restarted node has %d active peers after SyncWithPeers, want 2", got)
 	}
 }
 
@@ -825,7 +999,7 @@ func TestJepsen_AgentSubprocessMTLSJoinAndBootstrapEndpoints(t *testing.T) {
 		"--tls_key="+mtls.KeyFile,
 		"--tls_ca="+mtls.CAFile,
 	)
-	var out1, out2 bytes.Buffer
+	var out1, out2 syncBuffer
 	cmd1.Stdout, cmd1.Stderr = &out1, &out1
 	if err := cmd1.Start(); err != nil {
 		t.Fatalf("start agent 1: %v", err)
