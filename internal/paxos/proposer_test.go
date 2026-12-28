@@ -7,6 +7,7 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/filmil/synod/internal/state"
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
@@ -262,5 +263,44 @@ func TestProposer_SetPeersPreservesNextNum(t *testing.T) {
 	<-done
 	if p.nextNum <= 42 {
 		t.Fatalf("expected nextNum to advance past 42, got %d", p.nextNum)
+	}
+}
+
+type blackholePeer struct {
+	mockPeer
+}
+
+func (b *blackholePeer) Prepare(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (b *blackholePeer) Accept(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestProposer_BlackholedMinorityPeerDoesNotStallQuorum(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	acceptor := NewAcceptor("proposer-agent", nil, store)
+	peers := []PeerClient{
+		&mockPeer{agentID: "healthy-1"},
+		&blackholePeer{mockPeer: mockPeer{agentID: "blackhole-2"}},
+	}
+	p := NewProposer("proposer-agent", nil, peers, acceptor)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	start := time.Now()
+	if _, err := p.Propose(ctx, "/bh/key", []byte("alive"), QuorumMajority); err != nil {
+		t.Fatalf("Propose stalled/failed with blackholed minority peer: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("Propose waited too long for blackholed minority peer: %v", elapsed)
 	}
 }
