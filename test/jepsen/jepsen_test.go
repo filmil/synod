@@ -606,8 +606,6 @@ func TestJepsen_LinearizableQuorumReadAfterLeaderPartition(t *testing.T) {
 // another node to acquire the lock without waiting for TTL expiry) and that
 // out-of-order CommitKV calls never regress a key to an older version.
 func TestJepsen_LockReleaseAndDeletionReplication(t *testing.T) {
-	requireOpenBugs(t, "https://github.com/filmil/synod/issues/121")
-
 	c := NewJepsenCluster(t, ClusterOptions{
 		NumNodes:     3,
 		EnableMTLS:   false,

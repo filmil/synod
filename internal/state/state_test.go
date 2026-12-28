@@ -328,3 +328,72 @@ func TestStoreSubscribeReceivesCommits(t *testing.T) {
 		t.Fatalf("unexpected watch event: %+v", ev)
 	}
 }
+
+func TestCommitKV_RejectsStaleVersionRegression(t *testing.T) {
+	s, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer s.Close()
+
+	ch, unsub := s.Subscribe("/mono/")
+	defer unsub()
+
+	if err := s.CommitKV("/mono/k", []byte("v2"), "data", 2); err != nil {
+		t.Fatalf("CommitKV v2: %v", err)
+	}
+	<-ch
+
+	if err := s.CommitKV("/mono/k", []byte("stale-v1"), "data", 1); err != nil {
+		t.Fatalf("CommitKV stale v1: %v", err)
+	}
+	if err := s.CommitKV("/mono/k", []byte("dup-v2"), "data", 2); err != nil {
+		t.Fatalf("CommitKV dup v2: %v", err)
+	}
+
+	val, _, ver, del, err := s.GetKVEntry("/mono/k")
+	if err != nil || string(val) != "v2" || ver != 2 || del {
+		t.Fatalf("CommitKV regressed or overwrote at <= version: val=%q ver=%d del=%v err=%v", string(val), ver, del, err)
+	}
+	select {
+	case ev := <-ch:
+		t.Fatalf("unexpected watch notification for stale/duplicate commit: %+v", ev)
+	default:
+	}
+}
+
+func TestCommitKV_PropagatesEmptyValueDeletion(t *testing.T) {
+	s, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer s.Close()
+
+	ch, unsub := s.Subscribe("/del/")
+	defer unsub()
+
+	if err := s.CommitKV("/del/_lockable", []byte(`{"agent_id":"a"}`), "data", 1); err != nil {
+		t.Fatalf("CommitKV v1: %v", err)
+	}
+	<-ch
+
+	if err := s.CommitKV("/del/_lockable", []byte{}, "data", 2); err != nil {
+		t.Fatalf("CommitKV delete v2: %v", err)
+	}
+	ev := <-ch
+	if !ev.Deleted || ev.Version != 2 || len(ev.Value) != 0 {
+		t.Fatalf("expected delete watch event v2, got %+v", ev)
+	}
+
+	val, _, ver, del, err := s.GetKVEntry("/del/_lockable")
+	if err != nil || !del || ver != 2 || len(val) != 0 {
+		t.Fatalf("expected deleted entry v2, got val=%q ver=%d del=%v err=%v", string(val), ver, del, err)
+	}
+	if err := s.CommitKV("/del/_lockable", []byte("resurrect-v1"), "data", 1); err != nil {
+		t.Fatalf("CommitKV stale v1 after delete: %v", err)
+	}
+	val, _, ver, del, err = s.GetKVEntry("/del/_lockable")
+	if err != nil || !del || ver != 2 || len(val) != 0 {
+		t.Fatalf("stale v1 resurrected deleted key: val=%q ver=%d del=%v err=%v", string(val), ver, del, err)
+	}
+}

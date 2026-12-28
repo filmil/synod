@@ -14,6 +14,7 @@ import (
 
 	"github.com/filmil/synod/internal/constants"
 	"github.com/filmil/synod/internal/state"
+	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
 )
 
 func TestCell_ProposeRemoval(t *testing.T) {
@@ -228,5 +229,56 @@ func TestCell_SetSelfAddress(t *testing.T) {
 	}
 	if cell.selfHTTPURL != newHTTP {
 		t.Errorf("expected updated http url %q, got %q", newHTTP, cell.selfHTTPURL)
+	}
+}
+
+type kvResponsePeer struct {
+	mockPeer
+	kvResp *paxosv1.GetKVEntryResponse
+}
+
+func (p *kvResponsePeer) GetKVEntry(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
+	return p.kvResp, nil
+}
+
+func TestCell_CatchUpAppliesEmptyValueDeletion(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	if err := store.CommitKV("/foo/_lockable", []byte(`{"agent_id":"a"}`), "data", 1); err != nil {
+		t.Fatalf("seed lock v1: %v", err)
+	}
+
+	acceptor := NewAcceptor("agent-1", nil, store)
+	cell := NewCell("agent-1", store, nil, acceptor, nil, "localhost:50051", "http://localhost:8080")
+	peer := &kvResponsePeer{
+		mockPeer: mockPeer{agentID: "peer-1"},
+		// Proto3 unmarshals an empty bytes field as nil.
+		kvResp: &paxosv1.GetKVEntryResponse{
+			Key:     "/foo/_lockable",
+			Value:   nil,
+			Type:    "data",
+			Version: 2,
+		},
+	}
+
+	cell.CatchUp(context.Background(), peer, "/foo/_lockable")
+
+	val, _, ver, del, err := store.GetKVEntry("/foo/_lockable")
+	if err != nil || !del || ver != 2 || len(val) != 0 {
+		t.Fatalf("CatchUp dropped empty-value deletion: val=%q ver=%d del=%v err=%v", string(val), ver, del, err)
+	}
+
+	// Version 0 with empty value represents an absent entry and must be ignored.
+	peerAbsent := &kvResponsePeer{
+		mockPeer: mockPeer{agentID: "peer-1"},
+		kvResp:   &paxosv1.GetKVEntryResponse{Key: "/absent", Value: nil, Version: 0},
+	}
+	cell.CatchUp(context.Background(), peerAbsent, "/absent")
+	if _, _, ver, _, err := store.GetKVEntry("/absent"); err != nil || ver != 0 {
+		t.Fatalf("expected absent key to stay untouched, got ver=%d err=%v", ver, err)
 	}
 }
