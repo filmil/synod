@@ -22,15 +22,7 @@ import (
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
 )
 
-// requireOpenBugs skips tests that reproduce open Synod consensus bugs unless
-// SYNOD_JEPSEN_RUN_KNOWN_BUGS=1 is set, keeping CI green while tracking each
-// sub-bug issue until its dedicated fix PR lands.
-func requireOpenBugs(t *testing.T, issueURL string) {
-	t.Helper()
-	if os.Getenv("SYNOD_JEPSEN_RUN_KNOWN_BUGS") != "1" {
-		t.Skipf("Known Synod bug tracked in %s (set SYNOD_JEPSEN_RUN_KNOWN_BUGS=1 to run reproduction)", issueURL)
-	}
-}
+// resolveAgentBinary locates the compiled //cmd/agent binary in Bazel runfiles.
 
 func resolveAgentBinary(t *testing.T) string {
 	t.Helper()
@@ -766,8 +758,6 @@ func TestJepsen_CatchUpPreservesAcceptorPromisesAndRaceFreeProposer(t *testing.T
 // leases, and that failing to acquire an inner nested `_lockable` segment
 // rolls back the outer lock instead of leaking it.
 func TestJepsen_ConcurrentLockMutualExclusionAndNestedRollback(t *testing.T) {
-	requireOpenBugs(t, "https://github.com/filmil/synod/issues/123")
-
 	c := NewJepsenCluster(t, ClusterOptions{
 		NumNodes:     3,
 		EnableMTLS:   false,
