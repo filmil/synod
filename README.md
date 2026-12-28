@@ -121,6 +121,10 @@ wait $PID1 $PID2 $PID3
   requests, JSON pretty-printing, and runtime introspection (CPU/memory/stack).
 - **Graceful Error Handling:** Top-level application errors safely abort the
   process with a clean exit code rather than crashing with panic traces.
+- **Jepsen Adversarial Testing:** Hermetic Bazel test suite injecting symmetric,
+  asymmetric, flapping, and packet-blackhole L4 TCP partitions alongside exact
+  Wing & Gong register linearizability and distributed lock mutual-exclusion
+  verification.
 
 ## Running the Agent
 
@@ -148,3 +152,28 @@ Once running, you can monitor the local state of the first node by navigating
 your browser to `http://localhost:8081`, and you can follow from there to other
 nodes. You can also specify the grpc and http hostports for the other agent if
 you require it to appear at a pre-determined hostport.
+
+## Jepsen Adversarial Testing
+
+Synod includes a hermetic Jepsen-style adversarial fault-injection suite under
+`//test/jepsen:jepsen_test` combining:
+
+- Directional `N x N` L4 TCP nemesis proxies (`ModeCutRST`, `ModeBlackhole`,
+  symmetric majority/minority splits, asymmetric bridge partitions, and latency
+  jitter) over both plaintext gRPC and TLS 1.3 mutual TLS.
+- An exact Wing & Gong single-register linearizability checker supporting
+  definite (`OpOk`, `OpFail`) and indeterminate (`OpInfo`) operation outcomes,
+  distributed lock lease overlap verification, and Knossos/Jepsen EDN history
+  export to `TEST_UNDECLARED_OUTPUTS_DIR`.
+
+Run the full CI verification suite with:
+
+```bash
+bazel test //test/jepsen:jepsen_test
+```
+
+To also run reproducers for open consensus issues currently tracked on GitHub:
+
+```bash
+bazel test --test_env=SYNOD_JEPSEN_RUN_KNOWN_BUGS=1 //test/jepsen:jepsen_test
+```
