@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"math/rand"
 	"sync"
 	"time"
 
@@ -140,6 +141,100 @@ func (p *Proposer) proposeTracked(ctx context.Context, key string, proposed []by
 
 	glog.Infof("Proposer(%s): Consensus reached for key %s", p.agentID, key)
 	return value, false, nil
+}
+
+func (p *Proposer) resolveSlot(ctx context.Context, key string, qt QuorumType) (bool, []byte, error) {
+	const maxAttempts = 3
+	sleepJitter := func() error {
+		d := 10*time.Millisecond + time.Duration(rand.Intn(20))*time.Millisecond
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-t.C:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return false, nil, ctx.Err()
+		}
+		p.mu.Lock()
+		proposalID := &paxosv1.ProposalID{
+			Number:  p.nextNum,
+			AgentId: p.agentID,
+		}
+		p.nextNum++
+		peers := append([]PeerClient(nil), p.peers...)
+		p.mu.Unlock()
+
+		nonce := uuid.New().String()
+		required := requiredWithPeers(peers, qt)
+
+		promises, rejections := p.sendPrepare(ctx, peers, key, proposalID, nonce, required)
+		var highestPromised uint64
+		for _, resp := range promises {
+			if resp.HighestPromisedId != nil && resp.HighestPromisedId.Number > highestPromised {
+				highestPromised = resp.HighestPromisedId.Number
+			}
+		}
+		for _, resp := range rejections {
+			if resp.HighestPromisedId != nil && resp.HighestPromisedId.Number > highestPromised {
+				highestPromised = resp.HighestPromisedId.Number
+			}
+		}
+		p.fastForwardNextNum(highestPromised, "resolve promises")
+
+		if len(promises) < required {
+			if len(rejections) > 0 && attempt < maxAttempts-1 {
+				if err := sleepJitter(); err != nil {
+					return false, nil, err
+				}
+				continue
+			}
+			return false, nil, fmt.Errorf("failed to reach quorum in Phase 1 (Prepare) while resolving %s: got %d, need %d", key, len(promises), required)
+		}
+
+		var highestID *paxosv1.ProposalID
+		var highestVal []byte
+		for _, promise := range promises {
+			if promise.HighestAcceptedId != nil && isGreater(promise.HighestAcceptedId, highestID) {
+				highestID = promise.HighestAcceptedId
+				highestVal = promise.HighestAcceptedValue
+			}
+		}
+		if highestID == nil {
+			return false, nil, nil
+		}
+
+		accepts, acceptRejections := p.sendAccept(ctx, peers, key, proposalID, highestVal, nonce, required)
+		highestPromised = 0
+		for _, resp := range accepts {
+			if resp.HighestPromisedId != nil && resp.HighestPromisedId.Number > highestPromised {
+				highestPromised = resp.HighestPromisedId.Number
+			}
+		}
+		for _, resp := range acceptRejections {
+			if resp.HighestPromisedId != nil && resp.HighestPromisedId.Number > highestPromised {
+				highestPromised = resp.HighestPromisedId.Number
+			}
+		}
+		p.fastForwardNextNum(highestPromised, "resolve accept rejections")
+
+		if len(accepts) < required {
+			if len(acceptRejections) > 0 && attempt < maxAttempts-1 {
+				if err := sleepJitter(); err != nil {
+					return false, nil, err
+				}
+				continue
+			}
+			return false, nil, fmt.Errorf("failed to reach quorum in Phase 2 (Accept) while resolving %s: got %d, need %d", key, len(accepts), required)
+		}
+		return true, highestVal, nil
+	}
+	return false, nil, fmt.Errorf("failed to resolve slot %s after %d attempts", key, maxAttempts)
 }
 
 func (p *Proposer) fastForwardNextNum(highestPromised uint64, phase string) {

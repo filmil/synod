@@ -28,17 +28,18 @@ func New(cell *paxos.Cell) *UserAPI {
 	return &UserAPI{cell: cell}
 }
 
-// Read implements the quorum read logic.
+// Read implements linearizable quorum reads by syncing with peers, repairing
+// any uncommitted majority-accepted slots for quorum reads, and confirming
+// agreement across peers (or accepted Paxos slots for lagging replicas).
 func (a *UserAPI) Read(ctx context.Context, key string, quorum paxosv1.ReadQuorum) (*paxosv1.ReadResponse, error) {
 	// First sync to ensure we are as fresh as possible before evaluating quorum locally
 	a.cell.SyncWithPeers(ctx)
 
-	val, valType, version, _, err := a.cell.GetStore().GetKVEntry(key)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read key %s: %w", key, err)
-	}
-
 	if quorum == paxosv1.ReadQuorum_READ_QUORUM_LOCAL || quorum == paxosv1.ReadQuorum_READ_QUORUM_UNSPECIFIED {
+		val, valType, version, _, err := a.cell.GetStore().GetKVEntry(key)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read key %s: %w", key, err)
+		}
 		return &paxosv1.ReadResponse{
 			Key:     key,
 			Value:   val,
@@ -47,22 +48,42 @@ func (a *UserAPI) Read(ctx context.Context, key string, quorum paxosv1.ReadQuoru
 		}, nil
 	}
 
-	peers := a.cell.GetActivePeers()
-	totalNodes := len(peers) + 1 // including self
-
-	var required int
+	var verifyQT paxos.QuorumType
 	switch quorum {
 	case paxosv1.ReadQuorum_READ_QUORUM_MAJORITY:
-		required = totalNodes/2 + 1
+		verifyQT = paxos.QuorumMajority
 	case paxosv1.ReadQuorum_READ_QUORUM_ALL:
-		required = totalNodes
+		verifyQT = paxos.QuorumAll
 	default:
 		return nil, fmt.Errorf("unknown read quorum: %v", quorum)
 	}
 
+	// Probe with QuorumMajority so a single blackholed minority peer cannot
+	// stall discovery of already-accepted slots during READ_QUORUM_ALL.
+	if _, err := a.cell.ReadRepair(ctx, key, paxos.QuorumMajority); err != nil {
+		return nil, fmt.Errorf("failed to repair key %s for quorum read: %w", key, err)
+	}
+
+	val, valType, version, _, err := a.cell.GetStore().GetKVEntry(key)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read key %s: %w", key, err)
+	}
+
+	peers := a.cell.GetActivePeers()
+	totalNodes := len(peers) + 1 // including self
+
+	var required int
+	if quorum == paxosv1.ReadQuorum_READ_QUORUM_MAJORITY {
+		required = totalNodes/2 + 1
+	} else {
+		required = totalNodes
+	}
+
 	matchCount := 1 // self matches
+	laggingCount := 0
+	conflictCount := 0
 	if matchCount < required {
-		rpcCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		rpcCtx, cancel := context.WithTimeout(ctx, 600*time.Millisecond)
 		defer cancel()
 
 		type readResult struct {
@@ -83,16 +104,29 @@ func (a *UserAPI) Read(ctx context.Context, key string, quorum paxosv1.ReadQuoru
 		for remaining := len(peers); remaining > 0; remaining-- {
 			select {
 			case res := <-ch:
-				if res.err == nil && res.resp != nil && bytes.Equal(res.resp.Value, val) && res.resp.Version == version {
-					matchCount++
+				if res.err == nil && res.resp != nil {
+					switch {
+					case res.resp.Version == version && bytes.Equal(res.resp.Value, val):
+						matchCount++
+					case res.resp.Version < version:
+						laggingCount++
+					default:
+						conflictCount++
+					}
 				}
 			case <-rpcCtx.Done():
 				remaining = 1
 				continue
 			}
-			if matchCount >= required || matchCount+remaining-1 < required {
+			if matchCount >= required || matchCount+laggingCount+remaining-1 < required || (conflictCount > 0 && matchCount+remaining-1 < required) {
 				break
 			}
+		}
+	}
+
+	if matchCount < required && conflictCount == 0 && laggingCount > 0 && version > 0 && matchCount+laggingCount >= required {
+		if a.cell.VerifyAcceptedSlotQuorum(ctx, key, version, val, verifyQT) {
+			matchCount = required
 		}
 	}
 
@@ -150,8 +184,9 @@ func (a *UserAPI) CompareAndWrite(ctx context.Context, key string, oldValue, new
 	var version uint64
 	var pendingSlot uint64
 
-	// Sync once at the start
+	// Sync and read-repair once at the start.
 	a.cell.SyncWithPeers(ctx)
+	_, _ = a.cell.ReadRepair(ctx, key, paxos.QuorumMajority)
 	err := bo.Retry(ctx, "CompareAndWrite", func() error {
 		if pendingSlot != 0 {
 			won, rErr := a.cell.ResolveSlot(ctx, key, pendingSlot, opID, newValue, qt)
@@ -183,6 +218,9 @@ func (a *UserAPI) CompareAndWrite(ctx context.Context, key string, oldValue, new
 		if !bytes.Equal(currentVal, oldValue) {
 			if sErr := a.cell.SyncKeyQuorum(ctx, key, qt); sErr != nil {
 				return sErr
+			}
+			if _, rErr := a.cell.ReadRepair(ctx, key, qt); rErr != nil {
+				return rErr
 			}
 			currentVal, _, v, _, err = a.cell.GetStore().GetKVEntry(key)
 			if err != nil {
@@ -217,6 +255,9 @@ func (a *UserAPI) CompareAndWrite(ctx context.Context, key string, oldValue, new
 		if !bytes.Equal(afterVal, oldValue) {
 			if sErr := a.cell.SyncKeyQuorum(ctx, key, qt); sErr != nil {
 				return sErr
+			}
+			if _, rErr := a.cell.ReadRepair(ctx, key, qt); rErr != nil {
+				return rErr
 			}
 			afterVal, _, _, _, rErr = a.cell.GetStore().GetKVEntry(key)
 			if rErr != nil {
