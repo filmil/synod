@@ -562,27 +562,51 @@ func (c *Cell) SyncWithPeers(ctx context.Context) {
 		return
 	}
 
+	if len(peers) == 0 {
+		return
+	}
+
+	type syncResult struct {
+		peer PeerClient
+		resp *paxosv1.SyncResponse
+	}
 	selfGRPCAddr, selfHTTPURL := c.selfEndpoints()
+	req := &paxosv1.SyncRequest{
+		AgentId:  c.agentID,
+		HostPort: selfGRPCAddr,
+		HttpUrl:  selfHTTPURL,
+	}
+	c.ident.Authenticate(req)
+
+	// Fan out Sync concurrently with a bounded per-peer timeout so one
+	// blackholed peer cannot stall sync with healthy peers.
+	syncCh := make(chan syncResult, len(peers))
 	for _, p := range peers {
-		req := &paxosv1.SyncRequest{
-			AgentId:  c.agentID,
-			HostPort: selfGRPCAddr,
-			HttpUrl:  selfHTTPURL,
-		}
+		go func(pc PeerClient) {
+			peerCtx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
+			resp, err := pc.Sync(peerCtx, req)
+			cancel()
+			if err != nil || resp == nil {
+				syncCh <- syncResult{peer: pc}
+				return
+			}
+			syncCh <- syncResult{peer: pc, resp: resp}
+		}(p)
+	}
 
-		c.ident.Authenticate(req)
-
-		resp, err := p.Sync(ctx, req)
-		if err != nil {
+	for range peers {
+		res := <-syncCh
+		if res.resp == nil {
 			continue
 		}
-
-		for key, peerPropNum := range resp.Keys {
+		for key, peerPropNum := range res.resp.Keys {
 			localPropNum, exists := localState[key]
 			if !exists || peerPropNum > localPropNum {
 				glog.Infof("Cell(%s): Peer %s has newer state for key %s (%d > %d), catching up...",
-					c.agentID, p.AgentID(), key, peerPropNum, localPropNum)
-				c.CatchUp(ctx, p, key)
+					c.agentID, res.peer.AgentID(), key, peerPropNum, localPropNum)
+				catchCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+				c.CatchUp(catchCtx, res.peer, key)
+				cancel()
 				// Update local state map after catch up
 				_, _, newPropNum, _, err := c.store.GetKVEntry(key)
 				if err != nil {

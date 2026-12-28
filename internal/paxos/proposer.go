@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"time"
 
 	"github.com/filmil/synod/internal/identity"
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
@@ -71,7 +72,7 @@ func (p *Proposer) Propose(ctx context.Context, key string, value []byte, qt Quo
 	required := requiredWithPeers(peers, qt)
 
 	// Phase 1: Prepare
-	promises, rejections := p.sendPrepare(ctx, peers, key, proposalID, nonce)
+	promises, rejections := p.sendPrepare(ctx, peers, key, proposalID, nonce, required)
 
 	// Fast-forward our proposal number to be strictly greater than any promised number we saw
 	var highestPromised uint64
@@ -104,7 +105,7 @@ func (p *Proposer) Propose(ctx context.Context, key string, value []byte, qt Quo
 	}
 
 	// Phase 2: Accept
-	accepts, acceptRejections := p.sendAccept(ctx, peers, key, proposalID, value, nonce)
+	accepts, acceptRejections := p.sendAccept(ctx, peers, key, proposalID, value, nonce, required)
 
 	highestPromised = 0
 	for _, resp := range accepts {
@@ -163,11 +164,23 @@ func (p *Proposer) quorum() int {
 	return p.required(QuorumMajority)
 }
 
-func (p *Proposer) sendPrepare(ctx context.Context, peers []PeerClient, key string, id *paxosv1.ProposalID, nonce string) ([]*paxosv1.PromiseResponse, []*paxosv1.PromiseResponse) {
-	var mu sync.Mutex
+const maxPaxosRoundTimeout = 1500 * time.Millisecond
+
+func perRoundRPCTimeout(ctx context.Context) time.Duration {
+	if deadline, ok := ctx.Deadline(); ok {
+		if rem := time.Until(deadline); rem < maxPaxosRoundTimeout {
+			if rem <= 0 {
+				return 0
+			}
+			return rem
+		}
+	}
+	return maxPaxosRoundTimeout
+}
+
+func (p *Proposer) sendPrepare(ctx context.Context, peers []PeerClient, key string, id *paxosv1.ProposalID, nonce string, required int) ([]*paxosv1.PromiseResponse, []*paxosv1.PromiseResponse) {
 	var promises []*paxosv1.PromiseResponse
 	var rejections []*paxosv1.PromiseResponse
-	var wg sync.WaitGroup
 
 	req := &paxosv1.PrepareRequest{
 		AgentId:    p.agentID,
@@ -187,36 +200,52 @@ func (p *Proposer) sendPrepare(ctx context.Context, peers []PeerClient, key stri
 			rejections = append(rejections, resp)
 		}
 	}
+	if len(promises) >= required || len(peers) == 0 {
+		return promises, rejections
+	}
 
+	rpcCtx, cancel := context.WithTimeout(ctx, perRoundRPCTimeout(ctx))
+	defer cancel()
+
+	type prepareResult struct {
+		resp *paxosv1.PromiseResponse
+		err  error
+	}
+	ch := make(chan prepareResult, len(peers))
 	for _, peer := range peers {
-		wg.Add(1)
 		go func(pc PeerClient) {
-			defer wg.Add(-1)
-			resp, err := pc.Prepare(ctx, req)
-			if err != nil {
-				glog.V(2).Infof("Prepare failed for peer %s: %v", pc.AgentID(), err)
-				return
+			r, e := pc.Prepare(rpcCtx, req)
+			if e != nil {
+				glog.V(2).Infof("Prepare failed for peer %s: %v", pc.AgentID(), e)
 			}
-			if resp != nil {
-				mu.Lock()
-				if resp.Promised {
-					promises = append(promises, resp)
-				} else {
-					rejections = append(rejections, resp)
-				}
-				mu.Unlock()
-			}
+			ch <- prepareResult{resp: r, err: e}
 		}(peer)
 	}
-	wg.Wait()
+
+	for remaining := len(peers); remaining > 0; remaining-- {
+		select {
+		case res := <-ch:
+			if res.err != nil || res.resp == nil {
+				continue
+			}
+			if res.resp.Promised {
+				promises = append(promises, res.resp)
+				if len(promises) >= required {
+					return promises, rejections
+				}
+			} else {
+				rejections = append(rejections, res.resp)
+			}
+		case <-rpcCtx.Done():
+			return promises, rejections
+		}
+	}
 	return promises, rejections
 }
 
-func (p *Proposer) sendAccept(ctx context.Context, peers []PeerClient, key string, id *paxosv1.ProposalID, value []byte, nonce string) ([]*paxosv1.AcceptedResponse, []*paxosv1.AcceptedResponse) {
-	var mu sync.Mutex
+func (p *Proposer) sendAccept(ctx context.Context, peers []PeerClient, key string, id *paxosv1.ProposalID, value []byte, nonce string, required int) ([]*paxosv1.AcceptedResponse, []*paxosv1.AcceptedResponse) {
 	var accepts []*paxosv1.AcceptedResponse
 	var rejections []*paxosv1.AcceptedResponse
-	var wg sync.WaitGroup
 
 	req := &paxosv1.AcceptRequest{
 		AgentId:    p.agentID,
@@ -237,27 +266,45 @@ func (p *Proposer) sendAccept(ctx context.Context, peers []PeerClient, key strin
 			rejections = append(rejections, resp)
 		}
 	}
+	if len(accepts) >= required || len(peers) == 0 {
+		return accepts, rejections
+	}
 
+	rpcCtx, cancel := context.WithTimeout(ctx, perRoundRPCTimeout(ctx))
+	defer cancel()
+
+	type acceptResult struct {
+		resp *paxosv1.AcceptedResponse
+		err  error
+	}
+	ch := make(chan acceptResult, len(peers))
 	for _, peer := range peers {
-		wg.Add(1)
 		go func(pc PeerClient) {
-			defer wg.Add(-1)
-			resp, err := pc.Accept(ctx, req)
-			if err != nil {
-				glog.V(2).Infof("Accept failed for peer %s: %v", pc.AgentID(), err)
-				return
+			r, e := pc.Accept(rpcCtx, req)
+			if e != nil {
+				glog.V(2).Infof("Accept failed for peer %s: %v", pc.AgentID(), e)
 			}
-			if resp != nil {
-				mu.Lock()
-				if resp.Accepted {
-					accepts = append(accepts, resp)
-				} else {
-					rejections = append(rejections, resp)
-				}
-				mu.Unlock()
-			}
+			ch <- acceptResult{resp: r, err: e}
 		}(peer)
 	}
-	wg.Wait()
+
+	for remaining := len(peers); remaining > 0; remaining-- {
+		select {
+		case res := <-ch:
+			if res.err != nil || res.resp == nil {
+				continue
+			}
+			if res.resp.Accepted {
+				accepts = append(accepts, res.resp)
+				if len(accepts) >= required {
+					return accepts, rejections
+				}
+			} else {
+				rejections = append(rejections, res.resp)
+			}
+		case <-rpcCtx.Done():
+			return accepts, rejections
+		}
+	}
 	return accepts, rejections
 }
