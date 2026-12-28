@@ -30,15 +30,30 @@ func TestStoreInternalKeys(t *testing.T) {
 		t.Fatalf("failed to commit normal KV: %v", err)
 	}
 
-	// Internal key
+	// Internal key and persisted cluster membership
 	if err := s.CommitKV("/_internal/test", []byte("internal-val"), "data", 1); err != nil {
 		t.Fatalf("failed to commit internal KV: %v", err)
+	}
+	peers := map[string]PeerInfo{
+		"agent-1": {ShortName: "Alpha", GRPCAddr: "127.0.0.1:50051"},
+		"agent-2": {ShortName: "Beta", GRPCAddr: "127.0.0.1:50052"},
+	}
+	peersRaw, err := json.Marshal(peers)
+	if err != nil {
+		t.Fatalf("marshal peers: %v", err)
+	}
+	if err := s.CommitKV(constants.PeersKey, peersRaw, "membership", 1); err != nil {
+		t.Fatalf("failed to commit peers KV: %v", err)
 	}
 
 	// Acceptor state for internal key
 	pID := &paxosv1.ProposalID{Number: 1, AgentId: "agent-1"}
 	if err := s.SetAcceptedValue("/_internal/test", pID, []byte("internal-val")); err != nil {
 		t.Fatalf("failed to set accepted value for internal key: %v", err)
+	}
+	highPromise := &paxosv1.ProposalID{Number: 7, AgentId: "agent-2"}
+	if err := s.SetPromisedID(constants.PeersKey+"@2", highPromise); err != nil {
+		t.Fatalf("failed to set promised ID for internal peers slot: %v", err)
 	}
 
 	// Verify they are present
@@ -72,22 +87,26 @@ func TestStoreInternalKeys(t *testing.T) {
 		t.Fatalf("failed to get normal KV after restart: %v, val: %s, version: %d", err, string(val), version)
 	}
 
-	// Verify internal key is GONE
+	// Verify internal key PERSISTS across restart
 	val, _, version, _, err = s2.GetKVEntry("/_internal/test")
-	if err != nil {
-		t.Fatalf("failed to get internal KV after restart: %v", err)
-	}
-	if val != nil {
-		t.Errorf("internal KV should be GONE after restart, but got: %s", string(val))
+	if err != nil || string(val) != "internal-val" || version != 1 {
+		t.Fatalf("internal KV should persist after restart: err=%v val=%q version=%d", err, string(val), version)
 	}
 
-	// Verify internal acceptor state is GONE
-	_, aID, aVal, err = s2.GetAcceptorState("/_internal/test")
-	if err != nil {
-		t.Fatalf("failed to get internal acceptor state after restart: %v", err)
+	// Verify internal acceptor state PERSISTS across restart
+	gotPromised, aID, aVal, err := s2.GetAcceptorState("/_internal/test")
+	if err != nil || gotPromised == nil || gotPromised.Number != 1 || aID == nil || aID.Number != 1 || string(aVal) != "internal-val" {
+		t.Fatalf("internal acceptor state should persist after restart: err=%v promised=%+v accepted=%+v val=%q", err, gotPromised, aID, string(aVal))
 	}
-	if aID != nil || aVal != nil {
-		t.Errorf("internal acceptor state should be GONE after restart")
+	peersPromised, _, _, err := s2.GetAcceptorState(constants.PeersKey + "@2")
+	if err != nil || peersPromised == nil || peersPromised.Number != 7 || peersPromised.AgentId != "agent-2" {
+		t.Fatalf("internal peers promise should persist after restart: err=%v promised=%+v", err, peersPromised)
+	}
+
+	// Verify membership cache is hydrated from persisted /_internal/peers
+	gotMembers, err := s2.GetMembers()
+	if err != nil || len(gotMembers) != 2 || gotMembers["agent-1"].ShortName != "Alpha" || gotMembers["agent-2"].GRPCAddr != "127.0.0.1:50052" {
+		t.Fatalf("persisted membership should be hydrated after restart: err=%v members=%+v", err, gotMembers)
 	}
 }
 

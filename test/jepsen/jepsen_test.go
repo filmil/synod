@@ -864,8 +864,6 @@ func TestJepsen_ConcurrentLockMutualExclusionAndNestedRollback(t *testing.T) {
 // `/_internal/peers` cluster membership and `/_internal` Paxos promises rather
 // than waking up with an empty in-memory membership map.
 func TestJepsen_CrashRestartPreservesMembershipAndPromises(t *testing.T) {
-	requireOpenBugs(t, "https://github.com/filmil/synod/issues/124")
-
 	c := NewJepsenCluster(t, ClusterOptions{
 		NumNodes:     3,
 		EnableMTLS:   false,
