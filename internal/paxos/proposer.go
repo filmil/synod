@@ -44,6 +44,14 @@ const (
 	QuorumAll
 )
 
+// SetPeers atomically replaces the proposer's peer slice without resetting its
+// monotonically increasing proposal counter.
+func (p *Proposer) SetPeers(peers []PeerClient) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.peers = append([]PeerClient(nil), peers...)
+}
+
 // Propose executes the full Paxos protocol (Phase 1 and Phase 2) to establish consensus on a value for a key.
 func (p *Proposer) Propose(ctx context.Context, key string, value []byte, qt QuorumType) ([]byte, error) {
 	p.mu.Lock()
@@ -52,16 +60,17 @@ func (p *Proposer) Propose(ctx context.Context, key string, value []byte, qt Quo
 		AgentId: p.agentID,
 	}
 	p.nextNum++
+	peers := append([]PeerClient(nil), p.peers...)
 	p.mu.Unlock()
 
 	nonce := uuid.New().String()
 	glog.Infof("Proposer(%s): Starting proposal for key %s, proposal %v, nonce %s, quorum %v",
 		p.agentID, key, proposalID, nonce, qt)
 
-	required := p.required(qt)
+	required := requiredWithPeers(peers, qt)
 
 	// Phase 1: Prepare
-	promises, rejections := p.sendPrepare(ctx, key, proposalID, nonce)
+	promises, rejections := p.sendPrepare(ctx, peers, key, proposalID, nonce)
 
 	// Fast-forward our proposal number to be strictly greater than any promised number we saw
 	var highestPromised uint64
@@ -94,7 +103,7 @@ func (p *Proposer) Propose(ctx context.Context, key string, value []byte, qt Quo
 	}
 
 	// Phase 2: Accept
-	accepts, acceptRejections := p.sendAccept(ctx, key, proposalID, value, nonce)
+	accepts, acceptRejections := p.sendAccept(ctx, peers, key, proposalID, value, nonce)
 
 	highestPromised = 0
 	for _, resp := range accepts {
@@ -130,19 +139,26 @@ func (p *Proposer) fastForwardNextNum(highestPromised uint64, phase string) {
 	}
 }
 
-func (p *Proposer) required(qt QuorumType) int {
-	total := len(p.peers) + 1
+func requiredWithPeers(peers []PeerClient, qt QuorumType) int {
+	total := len(peers) + 1
 	if qt == QuorumAll {
 		return total
 	}
 	return total/2 + 1
 }
 
+func (p *Proposer) required(qt QuorumType) int {
+	p.mu.Lock()
+	peers := p.peers
+	p.mu.Unlock()
+	return requiredWithPeers(peers, qt)
+}
+
 func (p *Proposer) quorum() int {
 	return p.required(QuorumMajority)
 }
 
-func (p *Proposer) sendPrepare(ctx context.Context, key string, id *paxosv1.ProposalID, nonce string) ([]*paxosv1.PromiseResponse, []*paxosv1.PromiseResponse) {
+func (p *Proposer) sendPrepare(ctx context.Context, peers []PeerClient, key string, id *paxosv1.ProposalID, nonce string) ([]*paxosv1.PromiseResponse, []*paxosv1.PromiseResponse) {
 	var mu sync.Mutex
 	var promises []*paxosv1.PromiseResponse
 	var rejections []*paxosv1.PromiseResponse
@@ -167,7 +183,7 @@ func (p *Proposer) sendPrepare(ctx context.Context, key string, id *paxosv1.Prop
 		}
 	}
 
-	for _, peer := range p.peers {
+	for _, peer := range peers {
 		wg.Add(1)
 		go func(pc PeerClient) {
 			defer wg.Add(-1)
@@ -191,7 +207,7 @@ func (p *Proposer) sendPrepare(ctx context.Context, key string, id *paxosv1.Prop
 	return promises, rejections
 }
 
-func (p *Proposer) sendAccept(ctx context.Context, key string, id *paxosv1.ProposalID, value []byte, nonce string) ([]*paxosv1.AcceptedResponse, []*paxosv1.AcceptedResponse) {
+func (p *Proposer) sendAccept(ctx context.Context, peers []PeerClient, key string, id *paxosv1.ProposalID, value []byte, nonce string) ([]*paxosv1.AcceptedResponse, []*paxosv1.AcceptedResponse) {
 	var mu sync.Mutex
 	var accepts []*paxosv1.AcceptedResponse
 	var rejections []*paxosv1.AcceptedResponse
@@ -217,7 +233,7 @@ func (p *Proposer) sendAccept(ctx context.Context, key string, id *paxosv1.Propo
 		}
 	}
 
-	for _, peer := range p.peers {
+	for _, peer := range peers {
 		wg.Add(1)
 		go func(pc PeerClient) {
 			defer wg.Add(-1)

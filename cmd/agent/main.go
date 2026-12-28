@@ -236,7 +236,11 @@ func joinCluster(
 	if err != nil {
 		glog.Errorf("Failed to get peers from join node: %v", err)
 	} else if kvResp.Value != nil {
-		if err := store.SetAcceptedValue(constants.PeersKey, &paxosv1.ProposalID{Number: kvResp.Version, AgentId: joinedAgentID}, kvResp.Value); err != nil {
+		slotKey := constants.PeersKey
+		if kvResp.Version > 0 {
+			slotKey = fmt.Sprintf("%s@%d", constants.PeersKey, kvResp.Version)
+		}
+		if err := store.SetAcceptedValue(slotKey, &paxosv1.ProposalID{Number: kvResp.Version, AgentId: joinedAgentID}, kvResp.Value); err != nil {
 			glog.Errorf("Failed to set accepted value for peers: %v", err)
 		}
 		if err := store.CommitKV(constants.PeersKey, kvResp.Value, "membership", kvResp.Version); err != nil {

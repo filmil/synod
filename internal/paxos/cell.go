@@ -172,12 +172,13 @@ func (c *Cell) pingNode(ctx context.Context, id string, info state.PeerInfo) err
 
 	pingCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
 	defer cancel()
+	selfGRPCAddr, selfHTTPURL := c.selfEndpoints()
 	nonce := uuid.New().String()
 	req := &paxosv1.PingRequest{
 		AgentId:  c.agentID,
 		Nonce:    nonce,
-		HostPort: c.selfGRPCAddr,
-		HttpUrl:  c.selfHTTPURL,
+		HostPort: selfGRPCAddr,
+		HttpUrl:  selfHTTPURL,
 	}
 
 	c.ident.Authenticate(req)
@@ -250,7 +251,21 @@ func (c *Cell) checkAndRejoin(ctx context.Context) {
 
 // SetLockChecker configures an optional hook for checking locks during proposals.
 func (c *Cell) SetLockChecker(checker func(ctx context.Context, key string) error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.lockChecker = checker
+}
+
+func (c *Cell) getLockChecker() func(ctx context.Context, key string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lockChecker
+}
+
+func (c *Cell) selfEndpoints() (string, string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.selfGRPCAddr, c.selfHTTPURL
 }
 
 // SetSelfAddress updates the node's own address information.
@@ -269,7 +284,7 @@ func (c *Cell) SetPeers(peers []PeerClient) {
 	for _, p := range peers {
 		c.peers[p.AgentID()] = p
 	}
-	c.proposer = NewProposer(c.agentID, c.ident, peers, c.acceptor)
+	c.proposer.SetPeers(peers)
 }
 
 // Propose attempts to reach consensus on updating a key with a new value using the
@@ -283,8 +298,8 @@ func (c *Cell) Propose(ctx context.Context, key string, value []byte, qt QuorumT
 
 	return bo.Retry(ctx, "Propose", func() error {
 		// Verify locks before proceeding
-		if c.lockChecker != nil {
-			if err := c.lockChecker(ctx, key); err != nil {
+		if checker := c.getLockChecker(); checker != nil {
+			if err := checker(ctx, key); err != nil {
 				return backoff.Permanent(fmt.Errorf("write refused by lock policy: %w", err))
 			}
 		}
@@ -476,7 +491,7 @@ func (c *Cell) refreshPeers(ctx context.Context) {
 	}
 
 	c.peers = newPeers
-	c.proposer = NewProposer(c.agentID, c.ident, peerList, c.acceptor)
+	c.proposer.SetPeers(peerList)
 }
 
 // StartSyncLoop periodically triggers synchronization of state with all active peers.
@@ -501,6 +516,7 @@ func (c *Cell) PingPeers(ctx context.Context) {
 	}
 	c.mu.Unlock()
 
+	selfGRPCAddr, selfHTTPURL := c.selfEndpoints()
 	for _, p := range peers {
 		nonce := uuid.New().String()
 		pingCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
@@ -508,8 +524,8 @@ func (c *Cell) PingPeers(ctx context.Context) {
 		req := &paxosv1.PingRequest{
 			AgentId:  c.agentID,
 			Nonce:    nonce,
-			HostPort: c.selfGRPCAddr,
-			HttpUrl:  c.selfHTTPURL,
+			HostPort: selfGRPCAddr,
+			HttpUrl:  selfHTTPURL,
 		}
 
 		c.ident.Authenticate(req)
@@ -546,11 +562,12 @@ func (c *Cell) SyncWithPeers(ctx context.Context) {
 		return
 	}
 
+	selfGRPCAddr, selfHTTPURL := c.selfEndpoints()
 	for _, p := range peers {
 		req := &paxosv1.SyncRequest{
 			AgentId:  c.agentID,
-			HostPort: c.selfGRPCAddr,
-			HttpUrl:  c.selfHTTPURL,
+			HostPort: selfGRPCAddr,
+			HttpUrl:  selfHTTPURL,
 		}
 
 		c.ident.Authenticate(req)
@@ -601,8 +618,13 @@ func (c *Cell) CatchUp(ctx context.Context, p PeerClient, key string) {
 	}
 	glog.Infof("Cell(%s): Catching up entry %s type %s version %d", c.agentID, key, resp.Type, resp.Version)
 
-	// Ensure we also save the accepted value in the acceptor state so we don't propose over it with an older number
-	if err := c.store.SetAcceptedValue(key, &paxosv1.ProposalID{Number: resp.Version, AgentId: p.AgentID()}, val); err != nil {
+	// Ensure we also save the accepted value on the versioned Paxos slot key
+	// so we don't regress promises or propose over it with an older number.
+	slotKey := key
+	if resp.Version > 0 {
+		slotKey = fmt.Sprintf("%s@%d", key, resp.Version)
+	}
+	if err := c.store.SetAcceptedValue(slotKey, &paxosv1.ProposalID{Number: resp.Version, AgentId: p.AgentID()}, val); err != nil {
 		glog.Errorf("Cell(%s): Failed to set accepted value during catchup: %v", c.agentID, err)
 	}
 
