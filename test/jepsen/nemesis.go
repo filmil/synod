@@ -183,20 +183,31 @@ func (p *NemesisProxy) handle(client net.Conn) {
 			if n > 0 {
 				if !p.waitWhileBlackholed() {
 					_ = dst.Close()
+					_ = src.Close()
 					return
 				}
 				if _, werr := dst.Write(buf[:n]); werr != nil {
+					_ = dst.Close()
+					_ = src.Close()
 					return
 				}
 			}
 			if rerr != nil {
 				if rerr == io.EOF {
+					if !p.waitWhileBlackholed() {
+						_ = dst.Close()
+						_ = src.Close()
+						return
+					}
 					if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 						_ = cw.CloseWrite()
 					} else {
 						_ = dst.Close()
 					}
+					return
 				}
+				_ = dst.Close()
+				_ = src.Close()
 				return
 			}
 		}

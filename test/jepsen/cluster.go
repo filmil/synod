@@ -193,7 +193,7 @@ func (n *JepsenNode) Stop() {
 	if done != nil {
 		select {
 		case <-done:
-		case <-time.After(3 * time.Second):
+		case <-time.After(5 * time.Second):
 		}
 	}
 	if store != nil {
@@ -207,6 +207,7 @@ type JepsenCluster struct {
 	t         *testing.T
 	opts      ClusterOptions
 	mtls      *MTLSBundle
+	mu        sync.RWMutex
 	idToIndex map[string]int
 	userConns []*grpc.ClientConn
 
@@ -344,7 +345,10 @@ func (c *JepsenCluster) bootNodeOnDir(idx int, dir string, fixedAddr string) *Je
 	peerFactory := func(targetID, rawAddr string) (paxos.PeerClient, error) {
 		dialAddr := rawAddr
 		if c.Mesh != nil {
-			if toIdx, ok := c.idToIndex[targetID]; ok && toIdx != fromIdx {
+			c.mu.RLock()
+			toIdx, ok := c.idToIndex[targetID]
+			c.mu.RUnlock()
+			if ok && toIdx != fromIdx {
 				dialAddr = c.Mesh.Link(fromIdx, toIdx).Addr()
 			}
 		}
@@ -436,14 +440,32 @@ func (c *JepsenCluster) dialUserClient(idx int, addr string) {
 // when available and returning the newly booted JepsenNode.
 func (c *JepsenCluster) RestartNode(idx int) *JepsenNode {
 	c.t.Helper()
+	c.mu.RLock()
 	old := c.Nodes[idx]
+	c.mu.RUnlock()
 	dir := old.StateDir
 	prevAddr := old.RealGRPCAddr
+	oldDone := old.done
 	old.Stop()
+	if oldDone != nil {
+		select {
+		case <-oldDone:
+		default:
+			c.t.Fatalf("node %d did not stop cleanly before restart", idx)
+		}
+	}
 
 	restarted := c.bootNodeOnDir(idx, dir, prevAddr)
+	restarted.Cell.SetSelfInfo(state.PeerInfo{
+		ShortName:   restarted.ShortName,
+		GRPCAddr:    restarted.RealGRPCAddr,
+		HTTPURL:     fmt.Sprintf("http://127.0.0.1:%d", 18080+idx),
+		Certificate: restarted.Ident.Certificate.Raw,
+	})
+	c.mu.Lock()
 	c.Nodes[idx] = restarted
 	c.idToIndex[restarted.ID] = idx
+	c.mu.Unlock()
 	c.startNodeLoops(restarted)
 	c.dialUserClient(idx, restarted.RealGRPCAddr)
 	return restarted

@@ -254,7 +254,7 @@ func CheckExclusiveLocks(leases []LockLeaseInterval) (bool, string) {
 		}
 		for j := i + 1; j < len(leases); j++ {
 			b := leases[j]
-			if a.Holder == b.Holder || b.ReleasedStartNs <= b.AcquiredDoneNs {
+			if a.KeyPath != b.KeyPath || a.Holder == b.Holder || b.ReleasedStartNs <= b.AcquiredDoneNs {
 				continue
 			}
 			// Overlap of [a.AcquiredDoneNs, a.ReleasedStartNs) and [b.AcquiredDoneNs, b.ReleasedStartNs):
