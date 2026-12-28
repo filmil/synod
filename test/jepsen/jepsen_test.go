@@ -1,0 +1,892 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package jepsen
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/filmil/synod/internal/constants"
+	"github.com/filmil/synod/internal/paxos"
+	"github.com/filmil/synod/internal/server"
+	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
+)
+
+// requireOpenBugs skips tests that reproduce open Synod consensus bugs unless
+// SYNOD_JEPSEN_RUN_KNOWN_BUGS=1 is set, keeping CI green while tracking each
+// sub-bug issue until its dedicated fix PR lands.
+func requireOpenBugs(t *testing.T, issueURL string) {
+	t.Helper()
+	if os.Getenv("SYNOD_JEPSEN_RUN_KNOWN_BUGS") != "1" {
+		t.Skipf("Known Synod bug tracked in %s (set SYNOD_JEPSEN_RUN_KNOWN_BUGS=1 to run reproduction)", issueURL)
+	}
+}
+
+func resolveAgentBinary(t *testing.T) string {
+	t.Helper()
+	candidates := []string{
+		"../../cmd/agent/agent_/agent",
+		"cmd/agent/agent_/agent",
+	}
+	if srcdir := os.Getenv("TEST_SRCDIR"); srcdir != "" {
+		ws := os.Getenv("TEST_WORKSPACE")
+		if ws == "" {
+			ws = "_main"
+		}
+		candidates = append([]string{
+			filepath.Join(srcdir, ws, "cmd", "agent", "agent_", "agent"),
+		}, candidates...)
+	}
+	for _, p := range candidates {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			abs, err := filepath.Abs(p)
+			if err == nil {
+				return abs
+			}
+			return p
+		}
+	}
+	t.Fatalf("could not locate //cmd/agent binary in runfiles (checked %v)", candidates)
+	return ""
+}
+
+// TestJepsen_CheckerSelfTest verifies that the exact Wing & Gong register
+// linearizability checker and lock mutual-exclusion checker accept valid
+// concurrent histories (including indeterminate OpInfo timeouts) and reject
+// stale reads, double-CAS wins, and overlapping leases.
+func TestJepsen_CheckerSelfTest(t *testing.T) {
+	validHistory := []HistoryOp{
+		{ID: 1, Client: 0, Type: OpCAS, Expected: "", Value: "v1", Outcome: OpOk, InvokeNs: 10, CompleteNs: 50},
+		// Indeterminate concurrent write that actually took effect right after v1:
+		{ID: 2, Client: 1, Type: OpCAS, Expected: "v1", Value: "v2", Outcome: OpInfo, InvokeNs: 20, CompleteNs: 90},
+		{ID: 3, Client: 2, Type: OpRead, Value: "v2", Outcome: OpOk, InvokeNs: 60, CompleteNs: 80},
+	}
+	if ok, witness := CheckLinearizableRegister("", validHistory); !ok {
+		t.Fatalf("expected valid history to linearize, got:\n%s", witness)
+	}
+
+	// Double-CAS win: two concurrent CAS("" -> "v1") both returning OpOk is impossible!
+	doubleCAS := []HistoryOp{
+		{ID: 1, Client: 0, Type: OpCAS, Expected: "", Value: "v1", Outcome: OpOk, InvokeNs: 10, CompleteNs: 50},
+		{ID: 2, Client: 1, Type: OpCAS, Expected: "", Value: "v1", Outcome: OpOk, InvokeNs: 15, CompleteNs: 55},
+	}
+	if ok, _ := CheckLinearizableRegister("", doubleCAS); ok {
+		t.Fatalf("expected checker to reject duplicate concurrent CAS(\"\"->\"v1\") wins")
+	}
+
+	// Stale read after completed write:
+	staleRead := []HistoryOp{
+		{ID: 1, Client: 0, Type: OpCAS, Expected: "", Value: "v1", Outcome: OpOk, InvokeNs: 10, CompleteNs: 30},
+		{ID: 2, Client: 1, Type: OpRead, Value: "", Outcome: OpOk, InvokeNs: 40, CompleteNs: 60},
+	}
+	if ok, _ := CheckLinearizableRegister("", staleRead); ok {
+		t.Fatalf("expected checker to reject stale read after completed write")
+	}
+
+	// Overlapping exclusive lock leases by distinct holders:
+	overlappingLeases := []LockLeaseInterval{
+		{Holder: "agent-a", KeyPath: "/jobs/_lockable", AcquiredDoneNs: 100, ReleasedStartNs: 300},
+		{Holder: "agent-b", KeyPath: "/jobs/_lockable", AcquiredDoneNs: 200, ReleasedStartNs: 400},
+	}
+	if ok, _ := CheckExclusiveLocks(overlappingLeases); ok {
+		t.Fatalf("expected lock checker to reject overlapping leases held by distinct agents")
+	}
+}
+
+// TestJepsen_MajorityQuorumUnderMinorityPartition verifies that a 5-node Synod
+// cell partitioned into a 2-node minority {0,1} and a 3-node majority {2,3,4}
+// refuses writes on the isolated minority, sustains linearizable transitions on
+// the majority, and converges all 5 nodes once the partition heals.
+func TestJepsen_MajorityQuorumUnderMinorityPartition(t *testing.T) {
+	c := NewJepsenCluster(t, ClusterOptions{
+		NumNodes:     5,
+		EnableMTLS:   false,
+		SyncInterval: 150 * time.Millisecond,
+	})
+
+	t0 := time.Now()
+	nowNs := func() int64 { return time.Since(t0).Nanoseconds() }
+	var history []HistoryOp
+	opID := 0
+
+	// Partition {0, 1} away from {2, 3, 4} via TCP RST cuts.
+	c.Mesh.Partition([]int{0, 1}, ModeCutRST)
+
+	// Minority node 0 must fail to commit a majority write within its deadline.
+	invMin := nowNs()
+	minCtx, minCancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+	minResp, minErr := c.UserClient[0].CompareAndWrite(minCtx, &paxosv1.CompareAndWriteRequest{
+		Key:      "/jepsen/reg",
+		OldValue: nil,
+		NewValue: []byte("minority-ghost"),
+		Quorum:   paxosv1.WriteQuorum_WRITE_QUORUM_MAJORITY,
+	})
+	minCancel()
+	doneMin := nowNs()
+	if minErr == nil && minResp.GetSuccess() {
+		t.Fatalf("2-of-5 minority partition unexpectedly committed majority write!")
+	}
+	minOutcome := OpFail
+	if minErr != nil {
+		minOutcome = OpInfo
+	}
+	history = append(history, HistoryOp{
+		ID: opID, Client: 0, Type: OpCAS, Expected: "", Value: "minority-ghost",
+		Outcome: minOutcome, InvokeNs: invMin, CompleteNs: doneMin, Note: "minority-node-0",
+	})
+	opID++
+
+	// Majority partition {2, 3, 4} executes sequential CAS transitions and synced reads.
+	cur := ""
+	for step := 1; step <= 3; step++ {
+		next := fmt.Sprintf("maj-v%d", step)
+		targetIdx := 2 + (step % 3)
+		inv := nowNs()
+		wCtx, wCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		var oldBytes []byte
+		if cur != "" {
+			oldBytes = []byte(cur)
+		}
+		resp, err := c.UserClient[targetIdx].CompareAndWrite(wCtx, &paxosv1.CompareAndWriteRequest{
+			Key:      "/jepsen/reg",
+			OldValue: oldBytes,
+			NewValue: []byte(next),
+			Quorum:   paxosv1.WriteQuorum_WRITE_QUORUM_MAJORITY,
+		})
+		wCancel()
+		done := nowNs()
+		if err != nil || !resp.GetSuccess() {
+			t.Fatalf("majority write step %d on node %d failed: err=%v msg=%s", step, targetIdx, err, resp.GetMessage())
+		}
+		history = append(history, HistoryOp{
+			ID: opID, Client: 1, Type: OpCAS, Expected: cur, Value: next,
+			Outcome: OpOk, InvokeNs: inv, CompleteNs: done, Note: fmt.Sprintf("node-%d", targetIdx),
+		})
+		opID++
+		cur = next
+
+		// Sync majority peers so quorum read across {2,3,4} observes the committed step.
+		for idx := 2; idx < 5; idx++ {
+			c.Nodes[idx].Cell.SyncWithPeers(context.Background())
+		}
+		rIdx := 2 + ((step + 1) % 3)
+		rInv := nowNs()
+		rCtx, rCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		rResp, rErr := c.UserClient[rIdx].Read(rCtx, &paxosv1.ReadRequest{
+			Key:    "/jepsen/reg",
+			Quorum: paxosv1.ReadQuorum_READ_QUORUM_MAJORITY,
+		})
+		rCancel()
+		rDone := nowNs()
+		if rErr != nil {
+			t.Fatalf("majority read step %d on node %d failed: %v", step, rIdx, rErr)
+		}
+		history = append(history, HistoryOp{
+			ID: opID, Client: 2, Type: OpRead, Value: string(rResp.GetValue()),
+			Outcome: OpOk, InvokeNs: rInv, CompleteNs: rDone, Note: fmt.Sprintf("node-%d", rIdx),
+		})
+		opID++
+	}
+
+	// Heal the partition and verify all 5 nodes converge to `cur` without minority ghost data.
+	c.Mesh.HealAll()
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		allConverged := true
+		for i, n := range c.Nodes {
+			n.Cell.SyncWithPeers(context.Background())
+			v, _, _, _, err := n.Store.GetKVEntry("/jepsen/reg")
+			if err != nil || string(v) != cur {
+				allConverged = false
+				_ = i
+			}
+		}
+		if allConverged {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	for i, n := range c.Nodes {
+		v, _, _, _, err := n.Store.GetKVEntry("/jepsen/reg")
+		if err != nil || string(v) != cur {
+			t.Fatalf("node %d failed to converge after partition heal: got %q (err=%v), want %q", i, string(v), err, cur)
+		}
+	}
+
+	_ = ExportJepsenEDN("majority_partition.edn", history)
+	if ok, witness := CheckLinearizableRegister("", history); !ok {
+		t.Fatalf("linearizability violation under minority partition:\n%s", witness)
+	}
+}
+
+// TestJepsen_MTLSFlappingPartitionsAndJitter runs a 3-node TLS 1.3 mTLS cell
+// through rotating single-node TCP RST partitions and L4 latency jitter,
+// verifying linearizability and post-heal convergence.
+func TestJepsen_MTLSFlappingPartitionsAndJitter(t *testing.T) {
+	c := NewJepsenCluster(t, ClusterOptions{
+		NumNodes:     3,
+		EnableMTLS:   true,
+		SyncInterval: 100 * time.Millisecond,
+	})
+	c.Mesh.SetGlobalDelay(8 * time.Millisecond)
+
+	t0 := time.Now()
+	nowNs := func() int64 { return time.Since(t0).Nanoseconds() }
+	var history []HistoryOp
+	opID := 0
+	cur := ""
+
+	for round := 0; round < 3; round++ {
+		isolated := round % 3
+		c.Mesh.HealAll()
+		c.Mesh.SetGlobalDelay(5 * time.Millisecond)
+		c.Mesh.Isolate(isolated, ModeCutRST)
+
+		// Pick one of the two healthy nodes to drive the next transition.
+		healthyA := (isolated + 1) % 3
+		healthyB := (isolated + 2) % 3
+		sCtx, sCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		c.Nodes[healthyA].Cell.SyncWithPeers(sCtx)
+		c.Nodes[healthyB].Cell.SyncWithPeers(sCtx)
+		sCancel()
+
+		next := fmt.Sprintf("mtls-r%d", round)
+		var oldBytes []byte
+		if cur != "" {
+			oldBytes = []byte(cur)
+		}
+		inv := nowNs()
+		wCtx, wCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		resp, err := c.UserClient[healthyA].CompareAndWrite(wCtx, &paxosv1.CompareAndWriteRequest{
+			Key:      "/jepsen/mtls",
+			OldValue: oldBytes,
+			NewValue: []byte(next),
+			Quorum:   paxosv1.WriteQuorum_WRITE_QUORUM_MAJORITY,
+		})
+		wCancel()
+		done := nowNs()
+		if err != nil || !resp.GetSuccess() {
+			t.Fatalf("round %d (isolated=%d): write on healthy node %d failed: err=%v msg=%s",
+				round, isolated, healthyA, err, resp.GetMessage())
+		}
+		history = append(history, HistoryOp{
+			ID: opID, Client: 0, Type: OpCAS, Expected: cur, Value: next,
+			Outcome: OpOk, InvokeNs: inv, CompleteNs: done, Note: fmt.Sprintf("healthy-%d", healthyA),
+		})
+		opID++
+		cur = next
+
+		// Heal and wait until the previously isolated node reconnects and catches up
+		// `cur` before rotating the fault to isolate a different node in the next round.
+		c.Mesh.HealAll()
+		healed := false
+		healDeadline := time.Now().Add(20 * time.Second)
+		for time.Now().Before(healDeadline) {
+			hCtx, hCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			for _, n := range c.Nodes {
+				n.Cell.SyncWithPeers(hCtx)
+			}
+			hCancel()
+			v, _, _, _, err := c.Nodes[isolated].Store.GetKVEntry("/jepsen/mtls")
+			if err == nil && string(v) == cur {
+				healed = true
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if !healed {
+			t.Fatalf("round %d: isolated node %d did not catch up %q after partition heal", round, isolated, cur)
+		}
+	}
+
+	_ = ExportJepsenEDN("mtls_flapping.edn", history)
+	if ok, witness := CheckLinearizableRegister("", history); !ok {
+		t.Fatalf("linearizability violation under mTLS flapping nemesis:\n%s", witness)
+	}
+}
+
+// TestJepsen_AsymmetricBridgePartitionConvergence injects an asymmetric bridge
+// topology (node 0 <-> node 1 <-> node 2, while node 0 and node 2 cannot reach
+// each other directly) and verifies consensus through bridge node 1 and full
+// Watch / state convergence.
+func TestJepsen_AsymmetricBridgePartitionConvergence(t *testing.T) {
+	c := NewJepsenCluster(t, ClusterOptions{
+		NumNodes:     3,
+		EnableMTLS:   false,
+		SyncInterval: 100 * time.Millisecond,
+	})
+	// Cut 0 <-> 2 directly; node 1 bridges both!
+	c.Mesh.Link(0, 2).SetMode(ModeCutRST)
+	c.Mesh.Link(2, 0).SetMode(ModeCutRST)
+
+	wCtx, wCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer wCancel()
+	watchStream, err := c.UserClient[2].Watch(wCtx, &paxosv1.WatchRequest{
+		Prefix:       "/jepsen/bridge",
+		SinceVersion: 0,
+	})
+	if err != nil {
+		t.Fatalf("open Watch on node 2: %v", err)
+	}
+
+	// Node 0 proposes via majority {0, 1} even though 0 -> 2 is cut.
+	resp, err := c.UserClient[0].CompareAndWrite(wCtx, &paxosv1.CompareAndWriteRequest{
+		Key:      "/jepsen/bridge/k1",
+		OldValue: nil,
+		NewValue: []byte("bridged-value"),
+		Quorum:   paxosv1.WriteQuorum_WRITE_QUORUM_MAJORITY,
+	})
+	if err != nil || !resp.GetSuccess() {
+		t.Fatalf("node 0 write across bridge failed: err=%v msg=%s", err, resp.GetMessage())
+	}
+
+	// Node 1 catches up from Node 0, then Node 2 catches up transitively from Node 1!
+	c.Nodes[1].Cell.SyncWithPeers(wCtx)
+	c.Nodes[2].Cell.SyncWithPeers(wCtx)
+
+	ev, err := watchStream.Recv()
+	if err != nil {
+		t.Fatalf("Watch on node 2 did not receive transitive update: %v", err)
+	}
+	if ev.GetKey() != "/jepsen/bridge/k1" || string(ev.GetValue()) != "bridged-value" {
+		t.Fatalf("unexpected Watch event: %+v", ev)
+	}
+}
+
+// =============================================================================
+// Adversarial Bug-Reproducing Jepsen Workloads
+// =============================================================================
+
+// TestJepsen_ConcurrentCASLinearizability blasts concurrent CompareAndWrite
+// operations across all 3 nodes and verifies exact register linearizability.
+// Exposes CAS lost-update / duplicate-win bugs when concurrent proposers race.
+func TestJepsen_ConcurrentCASLinearizability(t *testing.T) {
+	requireOpenBugs(t, "https://github.com/filmil/synod/issues/119")
+
+	c := NewJepsenCluster(t, ClusterOptions{
+		NumNodes:     3,
+		EnableMTLS:   false,
+		SyncInterval: 0,
+	})
+	// Realistic 40ms inter-node latency ensures concurrent clients check the CAS
+	// precondition on distinct nodes before peer sync propagates the winner.
+	c.Mesh.SetGlobalDelay(40 * time.Millisecond)
+
+	t0 := time.Now()
+	nowNs := func() int64 { return time.Since(t0).Nanoseconds() }
+	var mu sync.Mutex
+	var history []HistoryOp
+	var nextID atomic.Int32
+
+	const rounds = 3
+	for r := 0; r < rounds; r++ {
+		key := fmt.Sprintf("/jepsen/cas-%d", r)
+		var roundHist []HistoryOp
+		var wg sync.WaitGroup
+		startGate := make(chan struct{})
+		candidates := []string{"init-A", "init-B", "init-A"}
+		for clientID := 0; clientID < 3; clientID++ {
+			wg.Add(1)
+			go func(cid int, val string) {
+				defer wg.Done()
+				<-startGate
+				inv := nowNs()
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				resp, err := c.UserClient[cid].CompareAndWrite(ctx, &paxosv1.CompareAndWriteRequest{
+					Key:      key,
+					OldValue: nil,
+					NewValue: []byte(val),
+					Quorum:   paxosv1.WriteQuorum_WRITE_QUORUM_MAJORITY,
+				})
+				cancel()
+				done := nowNs()
+				outcome := OpFail
+				if err != nil {
+					outcome = OpInfo
+				} else if resp.GetSuccess() {
+					outcome = OpOk
+				}
+				id := int(nextID.Add(1))
+				mu.Lock()
+				op := HistoryOp{
+					ID: id, Client: cid, Type: OpCAS, Expected: "", Value: val,
+					Outcome: outcome, InvokeNs: inv, CompleteNs: done,
+					Note: fmt.Sprintf("node-%d v=%d", cid, resp.GetVersion()),
+				}
+				roundHist = append(roundHist, op)
+				history = append(history, op)
+				mu.Unlock()
+			}(clientID, candidates[clientID])
+		}
+		close(startGate)
+		wg.Wait()
+
+		// Follow with a read to observe the actual surviving value!
+		for _, n := range c.Nodes {
+			n.Cell.SyncWithPeers(context.Background())
+		}
+		rInv := nowNs()
+		rResp, rErr := c.UserClient[0].Read(context.Background(), &paxosv1.ReadRequest{
+			Key:    key,
+			Quorum: paxosv1.ReadQuorum_READ_QUORUM_MAJORITY,
+		})
+		rDone := nowNs()
+		if rErr == nil {
+			op := HistoryOp{
+				ID: int(nextID.Add(1)), Client: 9, Type: OpRead, Value: string(rResp.GetValue()),
+				Outcome: OpOk, InvokeNs: rInv, CompleteNs: rDone, Note: "post-round-read",
+			}
+			roundHist = append(roundHist, op)
+			history = append(history, op)
+		}
+
+		if ok, witness := CheckLinearizableRegister("", roundHist); !ok {
+			_ = ExportJepsenEDN("concurrent_cas_failure.edn", history)
+			t.Fatalf("round %d (%s) violated CAS linearizability:\n%s", r, key, witness)
+		}
+	}
+}
+
+// TestJepsen_LinearizableQuorumReadAfterLeaderPartition verifies that once a
+// CompareAndWrite(WRITE_QUORUM_MAJORITY) returns Success: true to a client, an
+// immediately following Read(READ_QUORUM_MAJORITY) on the surviving majority
+// MUST observe the committed value even if the proposer partitions before
+// background SyncWithPeers runs.
+func TestJepsen_LinearizableQuorumReadAfterLeaderPartition(t *testing.T) {
+	requireOpenBugs(t, "https://github.com/filmil/synod/issues/120")
+
+	// Disable periodic background SyncLoop so we deterministically catch the window
+	// right after proposer node 0 commits on {0, 1} and partitions away!
+	c := NewJepsenCluster(t, ClusterOptions{
+		NumNodes:     3,
+		EnableMTLS:   false,
+		SyncInterval: 0,
+	})
+
+	t0 := time.Now()
+	nowNs := func() int64 { return time.Since(t0).Nanoseconds() }
+	var history []HistoryOp
+
+	// Block 0 <-> 2 so node 0 forms its write majority strictly with {0, 1}.
+	c.Mesh.Link(0, 2).SetMode(ModeCutRST)
+	c.Mesh.Link(2, 0).SetMode(ModeCutRST)
+
+	invW := nowNs()
+	wCtx, wCancel := context.WithTimeout(context.Background(), 20*time.Second)
+	wResp, wErr := c.UserClient[0].CompareAndWrite(wCtx, &paxosv1.CompareAndWriteRequest{
+		Key:      "/jepsen/quorum-read",
+		OldValue: nil,
+		NewValue: []byte("committed-v1"),
+		Quorum:   paxosv1.WriteQuorum_WRITE_QUORUM_MAJORITY,
+	})
+	wCancel()
+	doneW := nowNs()
+	if wErr != nil || !wResp.GetSuccess() {
+		t.Fatalf("initial majority write on node 0 failed: err=%v msg=%s", wErr, wResp.GetMessage())
+	}
+	history = append(history, HistoryOp{
+		ID: 1, Client: 0, Type: OpCAS, Expected: "", Value: "committed-v1",
+		Outcome: OpOk, InvokeNs: invW, CompleteNs: doneW, Note: "node-0-proposer",
+	})
+
+	// Immediately isolate proposer node 0 completely; surviving majority is {1, 2},
+	// where node 1 accepted `/jepsen/quorum-read@1 = "committed-v1"` in Phase 2b!
+	c.Mesh.Isolate(0, ModeCutRST)
+
+	invR := nowNs()
+	rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	rResp, rErr := c.UserClient[1].Read(rCtx, &paxosv1.ReadRequest{
+		Key:    "/jepsen/quorum-read",
+		Quorum: paxosv1.ReadQuorum_READ_QUORUM_MAJORITY,
+	})
+	rCancel()
+	doneR := nowNs()
+	if rErr != nil {
+		t.Fatalf("majority read on surviving majority {1, 2} failed: %v", rErr)
+	}
+	history = append(history, HistoryOp{
+		ID: 2, Client: 1, Type: OpRead, Value: string(rResp.GetValue()),
+		Outcome: OpOk, InvokeNs: invR, CompleteNs: doneR, Note: fmt.Sprintf("node-1 v=%d", rResp.GetVersion()),
+	})
+
+	_ = ExportJepsenEDN("stale_quorum_read.edn", history)
+	if ok, witness := CheckLinearizableRegister("", history); !ok {
+		t.Fatalf("READ_QUORUM_MAJORITY returned stale data after majority write:\n%s", witness)
+	}
+}
+
+// TestJepsen_LockReleaseAndDeletionReplication verifies that empty-value
+// deletions and ReleaseLock immediately replicate across SyncWithPeers (allowing
+// another node to acquire the lock without waiting for TTL expiry) and that
+// out-of-order CommitKV calls never regress a key to an older version.
+func TestJepsen_LockReleaseAndDeletionReplication(t *testing.T) {
+	requireOpenBugs(t, "https://github.com/filmil/synod/issues/121")
+
+	c := NewJepsenCluster(t, ClusterOptions{
+		NumNodes:     3,
+		EnableMTLS:   false,
+		SyncInterval: 0,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// 1. Node 0 acquires a 60-second lock, then immediately releases it.
+	acq, err := c.UserClient[0].AcquireLock(ctx, &paxosv1.AcquireLockRequest{
+		KeyPath:    "/jepsen/_lockable/resource",
+		DurationMs: 60_000,
+	})
+	if err != nil || !acq.GetSuccess() {
+		t.Fatalf("node 0 AcquireLock failed: err=%v msg=%s", err, acq.GetMessage())
+	}
+	for _, n := range c.Nodes {
+		n.Cell.SyncWithPeers(ctx)
+	}
+
+	rel, err := c.UserClient[0].ReleaseLock(ctx, &paxosv1.ReleaseLockRequest{
+		KeyPath: "/jepsen/_lockable/resource",
+	})
+	if err != nil || !rel.GetSuccess() {
+		t.Fatalf("node 0 ReleaseLock failed: err=%v msg=%s", err, rel.GetMessage())
+	}
+
+	// Sync node 1 and attempt to acquire immediately (TTL still has ~59s remaining!).
+	c.Nodes[1].Cell.SyncWithPeers(ctx)
+	acq2, err := c.UserClient[1].AcquireLock(ctx, &paxosv1.AcquireLockRequest{
+		KeyPath:    "/jepsen/_lockable/resource",
+		DurationMs: 10_000,
+	})
+	if err != nil || !acq2.GetSuccess() {
+		t.Fatalf("node 1 failed to acquire lock immediately after node 0 released and synced (deletion failed to replicate): err=%v msg=%s",
+			err, acq2.GetMessage())
+	}
+
+	// 2. Out-of-order CommitKV must not regress version 2 back to version 1!
+	if err := c.Nodes[0].Store.CommitKV("/jepsen/monotonic", []byte("v2"), "data", 2); err != nil {
+		t.Fatalf("CommitKV v2: %v", err)
+	}
+	_ = c.Nodes[0].Store.CommitKV("/jepsen/monotonic", []byte("stale-v1"), "data", 1)
+	gotVal, _, gotVer, _, err := c.Nodes[0].Store.GetKVEntry("/jepsen/monotonic")
+	if err != nil {
+		t.Fatalf("GetKVEntry: %v", err)
+	}
+	if gotVer != 2 || !bytes.Equal(gotVal, []byte("v2")) {
+		t.Fatalf("CommitKV regressed version/value backwards: got (%q, v=%d), want (\"v2\", v=2)", string(gotVal), gotVer)
+	}
+}
+
+// TestJepsen_CatchUpPreservesAcceptorPromisesAndRaceFreeProposer verifies that
+// SetAcceptedValue / CatchUp never lowers an Acceptor's promised proposal ID
+// (Paxos P2b invariant) and that concurrent SyncWithPeers + Propose runs cleanly.
+func TestJepsen_CatchUpPreservesAcceptorPromisesAndRaceFreeProposer(t *testing.T) {
+	requireOpenBugs(t, "https://github.com/filmil/synod/issues/122")
+
+	c := NewJepsenCluster(t, ClusterOptions{
+		NumNodes:     3,
+		EnableMTLS:   false,
+		SyncInterval: 5 * time.Millisecond,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Exercise concurrent SyncWithPeers (refreshPeers) alongside Cell.Propose for -race detection.
+	_ = c.Nodes[0].Cell.Propose(ctx, "/jepsen/race-probe", []byte("probe"), paxos.QuorumMajority)
+
+	// Promise proposal #10 on `/jepsen/p2b@1` at node 1.
+	highProp := &paxosv1.ProposalID{Number: 10, AgentId: "z-high"}
+	pResp, err := c.Nodes[1].Acceptor.Prepare(ctx, &paxosv1.PrepareRequest{
+		AgentId:    c.Nodes[0].ID,
+		Key:        "/jepsen/p2b@1",
+		ProposalId: highProp,
+		Nonce:      "n1",
+	})
+	if err != nil || !pResp.GetPromised() {
+		t.Fatalf("Prepare(#10) failed: err=%v resp=%+v", err, pResp)
+	}
+
+	// Simulate an out-of-band SetAcceptedValue with lower proposal #2: promised_id MUST NOT drop below #10!
+	lowProp := &paxosv1.ProposalID{Number: 2, AgentId: "a-low"}
+	_ = c.Nodes[1].Store.SetAcceptedValue("/jepsen/p2b@1", lowProp, []byte("stale"))
+
+	// Now a stale proposer attempting Accept(#5) (< promised #10!) MUST be rejected!
+	aResp, err := c.Nodes[1].Acceptor.Accept(ctx, &paxosv1.AcceptRequest{
+		AgentId:    c.Nodes[0].ID,
+		Key:        "/jepsen/p2b@1",
+		ProposalId: &paxosv1.ProposalID{Number: 5, AgentId: "m-mid"},
+		Value:      []byte("violates-p2b"),
+		Nonce:      "n2",
+	})
+	if err != nil {
+		t.Fatalf("Accept(#5) error: %v", err)
+	}
+	if aResp.GetAccepted() {
+		t.Fatalf("PAXOS P2B SAFETY VIOLATION: Acceptor accepted proposal #5 after promising #10 (SetAcceptedValue regressed promised_id to %v)!",
+			aResp.GetHighestPromisedId())
+	}
+}
+
+// TestJepsen_ConcurrentLockMutualExclusionAndNestedRollback verifies that
+// concurrent AcquireLock calls across distinct nodes never grant overlapping
+// leases, and that failing to acquire an inner nested `_lockable` segment
+// rolls back the outer lock instead of leaking it.
+func TestJepsen_ConcurrentLockMutualExclusionAndNestedRollback(t *testing.T) {
+	requireOpenBugs(t, "https://github.com/filmil/synod/issues/123")
+
+	c := NewJepsenCluster(t, ClusterOptions{
+		NumNodes:     3,
+		EnableMTLS:   false,
+		SyncInterval: 0,
+	})
+	c.Mesh.SetGlobalDelay(40 * time.Millisecond)
+	t0 := time.Now()
+	nowNs := func() int64 { return time.Since(t0).Nanoseconds() }
+
+	// 1. Concurrent AcquireLock contention across all 3 nodes.
+	var mu sync.Mutex
+	var leases []LockLeaseInterval
+	for round := 0; round < 3; round++ {
+		lockKey := fmt.Sprintf("/jepsen/mutex-%d/_lockable/item", round)
+		var wg sync.WaitGroup
+		startGate := make(chan struct{})
+		for i := 0; i < 3; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-startGate
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				resp, err := c.UserClient[idx].AcquireLock(ctx, &paxosv1.AcquireLockRequest{
+					KeyPath:    lockKey,
+					DurationMs: 15_000,
+				})
+				if err == nil && resp.GetSuccess() {
+					acqDone := nowNs()
+					// Hold lease for 150ms so any concurrent double-grant overlaps unambiguously!
+					time.Sleep(150 * time.Millisecond)
+					relStart := nowNs()
+					mu.Lock()
+					leases = append(leases, LockLeaseInterval{
+						Holder:          c.Nodes[idx].ID,
+						KeyPath:         lockKey,
+						AcquiredDoneNs:  acqDone,
+						ReleasedStartNs: relStart,
+					})
+					mu.Unlock()
+				}
+			}(i)
+		}
+		close(startGate)
+		wg.Wait()
+		if ok, witness := CheckExclusiveLocks(leases); !ok {
+			t.Fatalf("round %d violated distributed lock mutual exclusion:\n%s", round, witness)
+		}
+		leases = nil
+	}
+
+	// 2. Nested `_lockable` rollback on partial failure:
+	// Seed inner `/partial/_lockable/inner/_lockable` held by Node 0 while outer `/partial/_lockable` is free.
+	c.Mesh.HealAll()
+	ctx := context.Background()
+	innerOnly := fmt.Sprintf(`{"agent_id":%q,"expires_at":%d}`, c.Nodes[0].ID, time.Now().Add(30*time.Second).UnixNano())
+	for _, n := range c.Nodes {
+		if err := n.Store.CommitKV("/partial/_lockable/inner/_lockable", []byte(innerOnly), "data", 1); err != nil {
+			t.Fatalf("seed inner lock: %v", err)
+		}
+	}
+	// Node 1 tries to acquire `/partial/_lockable/inner/_lockable/leaf`: outer `/partial/_lockable`
+	// is free, inner is held by Node 0 -> AcquireLock MUST return Success: false AND leave outer unlocked!
+	pResp, err := c.UserClient[1].AcquireLock(ctx, &paxosv1.AcquireLockRequest{
+		KeyPath:    "/partial/_lockable/inner/_lockable/leaf",
+		DurationMs: 30_000,
+	})
+	if err != nil || pResp.GetSuccess() {
+		t.Fatalf("expected nested AcquireLock to fail on contended inner lock, got err=%v success=%v", err, pResp.GetSuccess())
+	}
+	for _, n := range c.Nodes {
+		n.Cell.SyncWithPeers(ctx)
+	}
+	outerVal, _, _, _, _ := c.Nodes[0].Store.GetKVEntry("/partial/_lockable")
+	if len(outerVal) != 0 {
+		t.Fatalf("failed nested AcquireLock leaked outer lock /partial/_lockable: %s", string(outerVal))
+	}
+}
+
+// TestJepsen_CrashRestartPreservesMembershipAndPromises verifies that crashing
+// and restarting a Synod node on its persistent SQLite `--state_dir` preserves
+// `/_internal/peers` cluster membership and `/_internal` Paxos promises rather
+// than waking up with an empty in-memory membership map.
+func TestJepsen_CrashRestartPreservesMembershipAndPromises(t *testing.T) {
+	requireOpenBugs(t, "https://github.com/filmil/synod/issues/124")
+
+	c := NewJepsenCluster(t, ClusterOptions{
+		NumNodes:     3,
+		EnableMTLS:   false,
+		SyncInterval: 100 * time.Millisecond,
+	})
+
+	// Crash and restart node 2 on its existing StateDir WITHOUT manual re-seeding!
+	restarted := c.RestartNode(2)
+
+	members, err := restarted.Store.GetMembers()
+	if err != nil {
+		t.Fatalf("GetMembers on restarted node: %v", err)
+	}
+	if len(members) != 3 {
+		t.Fatalf("restarted node lost persisted cluster membership from SQLite state_dir: got %d members (%v), want 3",
+			len(members), members)
+	}
+}
+
+// TestJepsen_MinorityBlackholeDoesNotStallMajorityQuorum verifies that when 1
+// minority node out of 3 experiences a silent packet blackhole (no TCP RST,
+// e.g. firewall drop or frozen VM), CompareAndWrite(WRITE_QUORUM_MAJORITY) and
+// Read(READ_QUORUM_MAJORITY) on the remaining 2/3 majority still succeed promptly
+// rather than blocking until the client context deadline expires.
+func TestJepsen_MinorityBlackholeDoesNotStallMajorityQuorum(t *testing.T) {
+	requireOpenBugs(t, "https://github.com/filmil/synod/issues/125")
+
+	c := NewJepsenCluster(t, ClusterOptions{
+		NumNodes:     3,
+		EnableMTLS:   false,
+		SyncInterval: 0,
+	})
+
+	// Silently blackhole node 2 (packets accepted into blackhole, never answered or RST).
+	c.Mesh.Isolate(2, ModeBlackhole)
+
+	wCtx, wCancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	defer wCancel()
+	wResp, wErr := c.UserClient[0].CompareAndWrite(wCtx, &paxosv1.CompareAndWriteRequest{
+		Key:      "/jepsen/blackhole",
+		OldValue: nil,
+		NewValue: []byte("majority-alive"),
+		Quorum:   paxosv1.WriteQuorum_WRITE_QUORUM_MAJORITY,
+	})
+	if wErr != nil || !wResp.GetSuccess() {
+		t.Fatalf("WRITE_QUORUM_MAJORITY stalled/failed when 1-of-3 minority node was blackholed: err=%v msg=%s",
+			wErr, wResp.GetMessage())
+	}
+
+	rCtx, rCancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	defer rCancel()
+	rResp, rErr := c.UserClient[0].Read(rCtx, &paxosv1.ReadRequest{
+		Key:    "/jepsen/blackhole",
+		Quorum: paxosv1.ReadQuorum_READ_QUORUM_MAJORITY,
+	})
+	if rErr != nil || string(rResp.GetValue()) != "majority-alive" {
+		t.Fatalf("READ_QUORUM_MAJORITY stalled/failed when 1-of-3 minority node was blackholed: err=%v val=%q",
+			rErr, string(rResp.GetValue()))
+	}
+}
+
+// TestJepsen_AgentSubprocessMTLSJoinAndBootstrapEndpoints launches real
+// `//cmd/agent` OS subprocesses configured with TLS 1.3 mTLS (`--tls_cert`,
+// `--tls_key`, `--tls_ca`) and `--peer`, verifying that node 2 joins node 1 over
+// mTLS and that node 1's bootstrap `/_internal/peers` record advertises its real
+// gRPC host:port.
+func TestJepsen_AgentSubprocessMTLSJoinAndBootstrapEndpoints(t *testing.T) {
+	requireOpenBugs(t, "https://github.com/filmil/synod/issues/126")
+
+	agentBin := resolveAgentBinary(t)
+	mtls := GenerateMTLSBundle(t)
+
+	pickPort := func() int {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("pickPort: %v", err)
+		}
+		port := l.Addr().(*net.TCPAddr).Port
+		_ = l.Close()
+		return port
+	}
+
+	gPort1, hPort1 := pickPort(), pickPort()
+	gPort2, hPort2 := pickPort(), pickPort()
+	dir1, dir2 := t.TempDir(), t.TempDir()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	cmd1 := exec.CommandContext(ctx, agentBin,
+		"--logtostderr",
+		"--state_dir="+dir1,
+		fmt.Sprintf("--grpc_addr=127.0.0.1:%d", gPort1),
+		fmt.Sprintf("--http_addr=127.0.0.1:%d", hPort1),
+		"--tls_cert="+mtls.CertFile,
+		"--tls_key="+mtls.KeyFile,
+		"--tls_ca="+mtls.CAFile,
+	)
+	var out1, out2 bytes.Buffer
+	cmd1.Stdout, cmd1.Stderr = &out1, &out1
+	if err := cmd1.Start(); err != nil {
+		t.Fatalf("start agent 1: %v", err)
+	}
+	defer func() { _ = cmd1.Process.Kill(); _ = cmd1.Wait() }()
+
+	// Wait for agent 1's gRPC port to accept TCP connections.
+	addr1 := fmt.Sprintf("127.0.0.1:%d", gPort1)
+	up := false
+	for i := 0; i < 50; i++ {
+		if conn, err := net.DialTimeout("tcp", addr1, 200*time.Millisecond); err == nil {
+			_ = conn.Close()
+			up = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !up {
+		t.Fatalf("agent 1 did not bind %s:\n%s", addr1, out1.String())
+	}
+
+	cmd2 := exec.CommandContext(ctx, agentBin,
+		"--logtostderr",
+		"--state_dir="+dir2,
+		fmt.Sprintf("--grpc_addr=127.0.0.1:%d", gPort2),
+		fmt.Sprintf("--http_addr=127.0.0.1:%d", hPort2),
+		"--peer="+addr1,
+		"--tls_cert="+mtls.CertFile,
+		"--tls_key="+mtls.KeyFile,
+		"--tls_ca="+mtls.CAFile,
+	)
+	cmd2.Stdout, cmd2.Stderr = &out2, &out2
+	if err := cmd2.Start(); err != nil {
+		t.Fatalf("start agent 2: %v", err)
+	}
+	defer func() { _ = cmd2.Process.Kill(); _ = cmd2.Wait() }()
+
+	// Dial agent 1 over TLS 1.3 mTLS and wait up to 8s for `/_internal/peers` to list BOTH nodes with non-empty grpc_addr!
+	pCli, err := server.NewPaxosClientWithTLS("probe", addr1, mtls.ClientTLS)
+	if err != nil {
+		t.Fatalf("dial probe client: %v", err)
+	}
+	defer pCli.Close()
+
+	joined := false
+	var lastVal string
+	for i := 0; i < 40; i++ {
+		rCtx, rCancel := context.WithTimeout(ctx, time.Second)
+		kv, err := pCli.GetKVEntry(rCtx, &paxosv1.GetKVEntryRequest{Key: constants.PeersKey})
+		rCancel()
+		if err == nil && len(kv.GetValue()) > 0 {
+			lastVal = string(kv.GetValue())
+			if strings.Count(lastVal, `"grpc_addr"`) >= 2 && !strings.Contains(lastVal, `"grpc_addr":""`) {
+				joined = true
+				break
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if !joined {
+		t.Fatalf("mTLS 2-node subprocess cluster failed to join with valid grpc_addr endpoints; /_internal/peers=%s\n--- agent1 ---\n%s\n--- agent2 ---\n%s",
+			lastVal, out1.String(), out2.String())
+	}
+}
