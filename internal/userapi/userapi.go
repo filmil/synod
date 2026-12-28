@@ -166,23 +166,7 @@ func (a *UserAPI) CompareAndWrite(ctx context.Context, key string, oldValue, new
 				return nil
 			}
 			// Slot was decided by another operation; fall through to re-verify
-			// current value (with quorum sync on mismatch) before deciding.
-			afterVal, _, _, _, gErr := a.cell.GetStore().GetKVEntry(key)
-			if gErr != nil {
-				return fmt.Errorf("failed to re-read key %s: %w", key, gErr)
-			}
-			if !bytes.Equal(afterVal, oldValue) {
-				if sErr := a.cell.SyncQuorum(ctx, qt); sErr != nil {
-					return sErr
-				}
-				afterVal, _, _, _, gErr = a.cell.GetStore().GetKVEntry(key)
-				if gErr != nil {
-					return fmt.Errorf("failed to re-read key %s: %w", key, gErr)
-				}
-				if !bytes.Equal(afterVal, oldValue) {
-					return backoff.Permanent(fmt.Errorf("CompareAndWrite failed: old value mismatch"))
-				}
-			}
+			// locks, current value, and quorum sync below.
 		}
 
 		// Verify locks before attempting write
@@ -197,7 +181,7 @@ func (a *UserAPI) CompareAndWrite(ctx context.Context, key string, oldValue, new
 		}
 
 		if !bytes.Equal(currentVal, oldValue) {
-			if sErr := a.cell.SyncQuorum(ctx, qt); sErr != nil {
+			if sErr := a.cell.SyncKeyQuorum(ctx, key, qt); sErr != nil {
 				return sErr
 			}
 			currentVal, _, v, _, err = a.cell.GetStore().GetKVEntry(key)
@@ -231,7 +215,7 @@ func (a *UserAPI) CompareAndWrite(ctx context.Context, key string, oldValue, new
 			return fmt.Errorf("failed to re-read key %s: %w", key, rErr)
 		}
 		if !bytes.Equal(afterVal, oldValue) {
-			if sErr := a.cell.SyncQuorum(ctx, qt); sErr != nil {
+			if sErr := a.cell.SyncKeyQuorum(ctx, key, qt); sErr != nil {
 				return sErr
 			}
 			afterVal, _, _, _, rErr = a.cell.GetStore().GetKVEntry(key)

@@ -56,11 +56,11 @@ func (p *Proposer) SetPeers(peers []PeerClient) {
 
 // Propose executes the full Paxos protocol (Phase 1 and Phase 2) to establish consensus on a value for a key.
 func (p *Proposer) Propose(ctx context.Context, key string, value []byte, qt QuorumType) ([]byte, error) {
-	chosen, _, err := p.proposeTracked(ctx, key, value, nil, qt)
+	chosen, _, err := p.proposeTracked(ctx, key, value, nil, nil, qt)
 	return chosen, err
 }
 
-func (p *Proposer) proposeTracked(ctx context.Context, key string, proposed []byte, isOwn func([]byte) bool, qt QuorumType) ([]byte, bool, error) {
+func (p *Proposer) proposeTracked(ctx context.Context, key string, proposed []byte, isOwn func([]byte) bool, beforeFreshAccept func() error, qt QuorumType) ([]byte, bool, error) {
 	p.mu.Lock()
 	proposalID := &paxosv1.ProposalID{
 		Number:  p.nextNum,
@@ -108,6 +108,11 @@ func (p *Proposer) proposeTracked(ctx context.Context, key string, proposed []by
 				highestID = promise.HighestAcceptedId
 				value = promise.HighestAcceptedValue
 			}
+		}
+	}
+	if highestID == nil && beforeFreshAccept != nil {
+		if err := beforeFreshAccept(); err != nil {
+			return nil, false, err
 		}
 	}
 	sentOwn := isOwn != nil && isOwn(value)
@@ -202,6 +207,9 @@ func (p *Proposer) sendPrepare(ctx context.Context, peers []PeerClient, key stri
 	if len(promises) >= required || len(peers) == 0 {
 		return promises, rejections
 	}
+	if len(promises)+len(peers) < required {
+		return promises, rejections
+	}
 
 	rpcCtx, cancel := context.WithTimeout(ctx, maxPaxosRoundTimeout)
 	defer cancel()
@@ -271,6 +279,9 @@ func (p *Proposer) sendAccept(ctx context.Context, peers []PeerClient, key strin
 		}
 	}
 	if len(accepts) >= required || len(peers) == 0 {
+		return accepts, rejections
+	}
+	if len(accepts)+len(peers) < required {
 		return accepts, rejections
 	}
 

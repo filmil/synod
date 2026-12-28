@@ -360,6 +360,7 @@ func (c *Cell) ProposeSlot(ctx context.Context, key string, targetVersion uint64
 			gotOp, _ := unwrapSlotValue(raw)
 			return gotOp == opID
 		},
+		nil,
 		qt,
 	)
 	if err != nil {
@@ -375,9 +376,11 @@ func (c *Cell) ProposeSlot(ctx context.Context, key string, targetVersion uint64
 
 // ResolveSlot finalizes an already-authorized uncertain slot key@targetVersion
 // by running a full Phase 1 and Phase 2 Paxos round via proposeTracked, adopting
-// any previously accepted ballot or driving wrapSlotValue(opID, value) to a qt
-// quorum so no minority orphan can later diverge. It commits the decided
-// unwrapped payload to kv_store.
+// any previously accepted ballot (completing P2c unconditionally) or driving
+// wrapSlotValue(opID, value) to a qt quorum so no minority orphan can later
+// diverge. If no quorum acceptor has accepted a value for targetVersion yet,
+// the cell's lock policy is checked before issuing a fresh Phase 2 Accept. It
+// commits the decided unwrapped payload to kv_store.
 //
 // Parameters:
 //   - ctx: context bounding consensus RPC calls.
@@ -391,8 +394,8 @@ func (c *Cell) ProposeSlot(ctx context.Context, key string, targetVersion uint64
 // Returns:
 //   - won: true when the decided value carries opID; false unambiguously means
 //     another operation won consensus on key@targetVersion (when err == nil).
-//   - err: validation error (wrapped with backoff.Permanent) or transient
-//     consensus/storage failure (caller must keep retrying targetVersion).
+//   - err: validation or lock-policy error (wrapped with backoff.Permanent) or
+//     transient consensus/storage failure (caller must keep retrying targetVersion).
 func (c *Cell) ResolveSlot(ctx context.Context, key string, targetVersion uint64, opID string, value []byte, qt QuorumType) (won bool, err error) {
 	if err := state.ValidateKey(key); err != nil {
 		return false, backoff.Permanent(err)
@@ -407,7 +410,15 @@ func (c *Cell) ResolveSlot(ctx context.Context, key string, targetVersion uint64
 		return false, backoff.Permanent(fmt.Errorf("invalid proposal opID"))
 	}
 
-	chosenRaw, _, err := c.proposer.proposeTracked(ctx, fmt.Sprintf("%s@%d", key, targetVersion), wrapSlotValue(opID, value), nil, qt)
+	beforeFreshAccept := func() error {
+		if checker := c.getLockChecker(); checker != nil {
+			if err := checker(ctx, key); err != nil {
+				return backoff.Permanent(fmt.Errorf("write refused by lock policy: %w", err))
+			}
+		}
+		return nil
+	}
+	chosenRaw, _, err := c.proposer.proposeTracked(ctx, fmt.Sprintf("%s@%d", key, targetVersion), wrapSlotValue(opID, value), nil, beforeFreshAccept, qt)
 	if err != nil {
 		return false, err
 	}
@@ -426,7 +437,7 @@ func (c *Cell) Propose(ctx context.Context, key string, value []byte, qt QuorumT
 		return err
 	}
 	if key == constants.PeersKey {
-		return backoff.Permanent(fmt.Errorf("membership key %s must use ProposeMembership", key))
+		return fmt.Errorf("membership key %s must use ProposeMembership", key)
 	}
 	opID := uuid.New().String()
 	var pendingSlot uint64
@@ -689,18 +700,45 @@ func (c *Cell) SyncWithPeers(ctx context.Context) {
 	_ = c.SyncQuorum(ctx, QuorumMajority)
 }
 
-// SyncQuorum exchanges key version maps with peers concurrently and catches up
-// any keys where a responding peer holds a newer version, requiring at least a
-// qt quorum of nodes (including self) to sync without errors.
+// SyncQuorum exchanges key version maps with all active peers concurrently
+// and catches up any keys where a responding peer holds a newer version. All
+// responsive peers are polled up to the 400ms per-peer timeout so the highest
+// available versions are observed, exiting early only when quorum becomes
+// unreachable.
 //
 // Parameters:
 //   - ctx: context bounding peer Sync and CatchUp RPCs.
 //   - qt: required quorum level (QuorumMajority or QuorumAll).
 //
-// Returns nil once at least qt nodes (including self) responded and all newer
-// entries discovered from those peers were caught up cleanly; otherwise returns
-// an error describing why quorum could not be reached.
+// Returns nil if at least qt nodes (including self) responded and all newer
+// entries discovered from those peers were caught up cleanly (even if ctx
+// expires while waiting on slower minority peers); otherwise returns an error.
 func (c *Cell) SyncQuorum(ctx context.Context, qt QuorumType) error {
+	return c.syncQuorum(ctx, "", qt)
+}
+
+// SyncKeyQuorum exchanges key version maps with all active peers concurrently
+// and catches up only key when a responding peer holds a newer version, so
+// transient failures syncing unrelated keys cannot drop a healthy peer. All
+// responsive peers are polled up to the 400ms per-peer timeout, exiting early
+// only when quorum becomes unreachable.
+//
+// Parameters:
+//   - ctx: context bounding peer Sync and CatchUp RPCs.
+//   - key: validated absolute Unix-style key path to catch up.
+//   - qt: required quorum level (QuorumMajority or QuorumAll).
+//
+// Returns nil if at least qt nodes (including self) responded and any newer
+// version of key discovered from those peers was caught up cleanly (even if ctx
+// expires while waiting on slower minority peers); otherwise returns an error.
+func (c *Cell) SyncKeyQuorum(ctx context.Context, key string, qt QuorumType) error {
+	if err := state.ValidateKey(key); err != nil {
+		return backoff.Permanent(err)
+	}
+	return c.syncQuorum(ctx, key, qt)
+}
+
+func (c *Cell) syncQuorum(ctx context.Context, targetKey string, qt QuorumType) error {
 	c.refreshPeers(ctx)
 
 	c.mu.Lock()
@@ -751,44 +789,70 @@ func (c *Cell) SyncQuorum(ctx context.Context, qt QuorumType) error {
 	}
 
 	syncedNodes := 1 // self
-	for range peers {
+	for remaining := len(peers); remaining > 0; remaining-- {
 		var res syncResult
 		select {
 		case res = <-syncCh:
 		case <-ctx.Done():
+			if syncedNodes >= required {
+				return nil
+			}
 			return fmt.Errorf("failed to sync with quorum: got %d, need %d: %w", syncedNodes, required, ctx.Err())
 		}
-		if res.resp == nil {
-			continue
-		}
-		peerOK := true
-		for key, peerPropNum := range res.resp.Keys {
-			if ctx.Err() != nil {
-				return fmt.Errorf("failed to sync with quorum: got %d, need %d: %w", syncedNodes, required, ctx.Err())
-			}
-			localPropNum, exists := localState[key]
-			if !exists || peerPropNum > localPropNum {
-				glog.Infof("Cell(%s): Peer %s has newer state for key %s (%d > %d), catching up...",
-					c.agentID, res.peer.AgentID(), key, peerPropNum, localPropNum)
-				catchCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-				cErr := c.catchUp(catchCtx, res.peer, key)
-				cancel()
-				if cErr != nil {
-					peerOK = false
-					continue
+		if res.resp != nil {
+			peerOK := true
+			catchKey := func(key string, peerPropNum uint64) bool {
+				if ctx.Err() != nil {
+					return false
 				}
-				// Update local state map after catch up
-				_, _, newPropNum, _, err := c.store.GetKVEntry(key)
-				if err != nil {
-					glog.Errorf("Cell(%s): Failed to get updated KV entry for %s after catchup: %v", c.agentID, key, err)
-					peerOK = false
-				} else {
-					localState[key] = newPropNum
+				localPropNum, exists := localState[key]
+				if !exists || peerPropNum > localPropNum {
+					glog.Infof("Cell(%s): Peer %s has newer state for key %s (%d > %d), catching up...",
+						c.agentID, res.peer.AgentID(), key, peerPropNum, localPropNum)
+					catchCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+					cErr := c.catchUp(catchCtx, res.peer, key)
+					cancel()
+					if cErr != nil {
+						peerOK = false
+						return true
+					}
+					// Update local state map after catch up
+					_, _, newPropNum, _, err := c.store.GetKVEntry(key)
+					if err != nil {
+						glog.Errorf("Cell(%s): Failed to get updated KV entry for %s after catchup: %v", c.agentID, key, err)
+						peerOK = false
+					} else {
+						localState[key] = newPropNum
+					}
+				}
+				return true
+			}
+
+			if targetKey != "" {
+				if peerPropNum, ok := res.resp.Keys[targetKey]; ok {
+					if !catchKey(targetKey, peerPropNum) {
+						if syncedNodes >= required {
+							return nil
+						}
+						return fmt.Errorf("failed to sync with quorum: got %d, need %d: %w", syncedNodes, required, ctx.Err())
+					}
+				}
+			} else {
+				for key, peerPropNum := range res.resp.Keys {
+					if !catchKey(key, peerPropNum) {
+						if syncedNodes >= required {
+							return nil
+						}
+						return fmt.Errorf("failed to sync with quorum: got %d, need %d: %w", syncedNodes, required, ctx.Err())
+					}
 				}
 			}
+			if peerOK {
+				syncedNodes++
+			}
 		}
-		if peerOK {
-			syncedNodes++
+		if syncedNodes+remaining-1 < required {
+			return fmt.Errorf("failed to sync with quorum: got %d, need %d", syncedNodes, required)
 		}
 	}
 	if syncedNodes < required {
