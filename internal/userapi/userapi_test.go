@@ -405,3 +405,42 @@ func TestUserAPI_Read_BlackholedMinorityPeer(t *testing.T) {
 		t.Fatalf("READ_QUORUM_ALL did not exit early when quorum became unreachable: %v", elapsed)
 	}
 }
+
+func TestUserAPI_CompareAndWrite_ConcurrentDuplicateValueSingleWinner(t *testing.T) {
+	api, _, cleanup := setupTest(t)
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	results := make(chan bool, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			resp, err := api.CompareAndWrite(ctx, "/cas/dup", nil, []byte("same"), paxos.QuorumMajority)
+			if err != nil {
+				t.Errorf("CompareAndWrite error: %v", err)
+				results <- false
+				return
+			}
+			results <- resp.GetSuccess()
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+
+	wins := 0
+	for ok := range results {
+		if ok {
+			wins++
+		}
+	}
+	if wins != 1 {
+		t.Fatalf("expected exactly 1 winning CAS(\"\"->\"same\"), got %d wins", wins)
+	}
+}
