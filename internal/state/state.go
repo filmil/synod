@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -524,6 +525,9 @@ func (s *Store) CommitKV(key string, value []byte, valType string, version uint6
 	if err := ValidateKey(key); err != nil {
 		return err
 	}
+	if version > math.MaxInt64 {
+		return fmt.Errorf("KV version %d exceeds int64 range", version)
+	}
 	deleted := len(value) == 0
 	var parsedPeers map[string]PeerInfo
 	if key == constants.PeersKey {
@@ -546,17 +550,7 @@ func (s *Store) CommitKV(key string, value []byte, valType string, version uint6
 	}
 
 	s.mu.Lock()
-	var curVer sql.NullInt64
-	qErr := s.db.QueryRow("SELECT version FROM kv_store WHERE key = ?", key).Scan(&curVer)
-	if qErr != nil && qErr != sql.ErrNoRows {
-		s.mu.Unlock()
-		return fmt.Errorf("failed to query current KV version for %s: %w", key, qErr)
-	}
-	if qErr == nil && curVer.Valid && uint64(curVer.Int64) > 0 && version <= uint64(curVer.Int64) {
-		s.mu.Unlock()
-		return nil
-	}
-	_, err := s.db.Exec(`
+	res, err := s.db.Exec(`
 		INSERT INTO kv_store (key, value, type, version, deleted) VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(key) DO UPDATE SET
 			value = excluded.value,
@@ -564,10 +558,19 @@ func (s *Store) CommitKV(key string, value []byte, valType string, version uint6
 			version = excluded.version,
 			deleted = excluded.deleted
 		WHERE excluded.version > COALESCE(kv_store.version, 0)`,
-		key, value, valType, version, deleted)
+		key, value, valType, int64(version), deleted)
 	if err != nil {
 		s.mu.Unlock()
 		return fmt.Errorf("failed to commit KV: %w", err)
+	}
+	rows, raErr := res.RowsAffected()
+	if raErr != nil {
+		s.mu.Unlock()
+		return fmt.Errorf("failed to check affected rows for %s: %w", key, raErr)
+	}
+	if rows == 0 {
+		s.mu.Unlock()
+		return nil
 	}
 	if key == constants.PeersKey {
 		s.members = parsedPeers

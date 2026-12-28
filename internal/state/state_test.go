@@ -360,6 +360,35 @@ func TestCommitKV_RejectsStaleVersionRegression(t *testing.T) {
 		t.Fatalf("unexpected watch notification for stale/duplicate commit: %+v", ev)
 	default:
 	}
+
+	// Stale membership commit must not regress s.members.
+	p2 := map[string]PeerInfo{"a2": {ShortName: "V2"}}
+	p2Raw, _ := json.Marshal(p2)
+	p1 := map[string]PeerInfo{"a1": {ShortName: "V1"}}
+	p1Raw, _ := json.Marshal(p1)
+	if err := s.CommitKV(constants.PeersKey, p2Raw, "membership", 2); err != nil {
+		t.Fatalf("CommitKV peers v2: %v", err)
+	}
+	if err := s.CommitKV(constants.PeersKey, p1Raw, "membership", 1); err != nil {
+		t.Fatalf("CommitKV stale peers v1: %v", err)
+	}
+	if m, _ := s.GetMembers(); len(m) != 1 || m["a2"].ShortName != "V2" {
+		t.Fatalf("stale membership commit regressed s.members: %+v", m)
+	}
+
+	// version == 0 over existing version == 0 must not fire watchers (RowsAffected == 0).
+	if err := s.CommitKV("/mono/z", []byte("z0"), "data", 0); err != nil {
+		t.Fatalf("CommitKV z0: %v", err)
+	}
+	<-ch
+	if err := s.CommitKV("/mono/z", []byte("z0-dup"), "data", 0); err != nil {
+		t.Fatalf("CommitKV z0-dup: %v", err)
+	}
+	select {
+	case ev := <-ch:
+		t.Fatalf("unexpected watch notification for duplicate v0 commit: %+v", ev)
+	default:
+	}
 }
 
 func TestCommitKV_PropagatesEmptyValueDeletion(t *testing.T) {
@@ -395,5 +424,12 @@ func TestCommitKV_PropagatesEmptyValueDeletion(t *testing.T) {
 	val, _, ver, del, err = s.GetKVEntry("/del/_lockable")
 	if err != nil || !del || ver != 2 || len(val) != 0 {
 		t.Fatalf("stale v1 resurrected deleted key: val=%q ver=%d del=%v err=%v", string(val), ver, del, err)
+	}
+	// Passing nil value directly also marks deleted.
+	if err := s.CommitKV("/del/nil-val", nil, "data", 1); err != nil {
+		t.Fatalf("CommitKV nil delete: %v", err)
+	}
+	if _, _, ver, del, err := s.GetKVEntry("/del/nil-val"); err != nil || !del || ver != 1 {
+		t.Fatalf("expected nil CommitKV to record deleted=true v1, got ver=%d del=%v err=%v", ver, del, err)
 	}
 }

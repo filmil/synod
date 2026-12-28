@@ -592,6 +592,9 @@ func (c *Cell) CatchUp(ctx context.Context, p PeerClient, key string) {
 	if resp.Version == 0 && len(resp.Value) == 0 {
 		return
 	}
+	if _, _, localVer, _, err := c.store.GetKVEntry(key); err == nil && localVer > 0 && resp.Version <= localVer {
+		return
+	}
 	val := resp.Value
 	if val == nil {
 		val = []byte{}
@@ -607,7 +610,8 @@ func (c *Cell) CatchUp(ctx context.Context, p PeerClient, key string) {
 		glog.Errorf("Cell(%s): Failed to commit caught up KV entry %s: %v", c.agentID, key, err)
 		return
 	}
-	if resp.Type == "membership" && len(val) > 0 {
+	// CommitKV already keeps store.members in sync for constants.PeersKey (including deletions).
+	if resp.Type == "membership" && key != constants.PeersKey && len(val) > 0 {
 		c.ApplyMembershipChange(val)
 	}
 }
