@@ -4,11 +4,14 @@ package userapi
 
 import (
 	"context"
+	"errors"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/filmil/synod/internal/constants"
 	"github.com/filmil/synod/internal/paxos"
 	"github.com/filmil/synod/internal/state"
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
@@ -19,11 +22,17 @@ type mockPeer struct {
 	kvEntries   map[string]*paxosv1.GetKVEntryResponse
 	prepareResp *paxosv1.PromiseResponse
 	acceptResp  *paxosv1.AcceptedResponse
+	syncFn      func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error)
+	prepareFn   func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error)
+	acceptFn    func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error)
 	err         error
 	mu          sync.Mutex
 }
 
 func (m *mockPeer) Prepare(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+	if m.prepareFn != nil {
+		return m.prepareFn(ctx, req)
+	}
 	if m.err != nil {
 		return nil, m.err
 	}
@@ -34,6 +43,9 @@ func (m *mockPeer) Prepare(ctx context.Context, req *paxosv1.PrepareRequest) (*p
 }
 
 func (m *mockPeer) Accept(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+	if m.acceptFn != nil {
+		return m.acceptFn(ctx, req)
+	}
 	if m.err != nil {
 		return nil, m.err
 	}
@@ -48,6 +60,12 @@ func (m *mockPeer) JoinCluster(ctx context.Context, req *paxosv1.JoinClusterRequ
 }
 
 func (m *mockPeer) Sync(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+	if m.syncFn != nil {
+		return m.syncFn(ctx, req)
+	}
+	if m.err != nil {
+		return nil, m.err
+	}
 	return &paxosv1.SyncResponse{AgentId: m.agentID}, nil
 }
 
@@ -404,4 +422,443 @@ func TestUserAPI_Read_BlackholedMinorityPeer(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("READ_QUORUM_ALL did not exit early when quorum became unreachable: %v", elapsed)
 	}
+}
+
+func TestUserAPI_CompareAndWrite_ConcurrentDuplicateValueSingleWinner(t *testing.T) {
+	for round := 0; round < 5; round++ {
+		api, store, cleanup := setupTest(t)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		const workers = 4
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		type casResult struct {
+			ok  bool
+			ver uint64
+		}
+		results := make(chan casResult, workers)
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				resp, err := api.CompareAndWrite(ctx, "/cas/dup", nil, []byte("same"), paxos.QuorumMajority)
+				if err != nil {
+					t.Errorf("round %d CompareAndWrite error: %v", round, err)
+					results <- casResult{}
+					return
+				}
+				results <- casResult{ok: resp.GetSuccess(), ver: resp.GetVersion()}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(results)
+
+		wins := 0
+		var winVer uint64
+		for r := range results {
+			if r.ok {
+				wins++
+				winVer = r.ver
+			}
+		}
+		cancel()
+		val, _, ver, _, err := store.GetKVEntry("/cas/dup")
+		cleanup()
+		if wins != 1 {
+			t.Fatalf("round %d: expected exactly 1 winning CAS(\"\"->\"same\"), got %d wins", round, wins)
+		}
+		if winVer != 1 {
+			t.Fatalf("round %d: expected winning CAS version 1, got %d", round, winVer)
+		}
+		if err != nil || string(val) != "same" || ver != 1 {
+			t.Fatalf("round %d: expected stored unwrapped value \"same\" at v1, got val=%q ver=%d err=%v", round, string(val), ver, err)
+		}
+	}
+}
+
+func TestUserAPI_CompareAndWrite_DistinctValuesSingleWinner(t *testing.T) {
+	api, store, cleanup := setupTest(t)
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	candidates := []string{"val-a", "val-b", "val-c", "val-d"}
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	type casResult struct {
+		ok  bool
+		val string
+		ver uint64
+	}
+	results := make(chan casResult, len(candidates))
+	for _, cand := range candidates {
+		wg.Add(1)
+		go func(v string) {
+			defer wg.Done()
+			<-start
+			resp, err := api.CompareAndWrite(ctx, "/cas/distinct", nil, []byte(v), paxos.QuorumMajority)
+			if err != nil {
+				t.Errorf("CompareAndWrite(%s) error: %v", v, err)
+				results <- casResult{}
+				return
+			}
+			results <- casResult{ok: resp.GetSuccess(), val: v, ver: resp.GetVersion()}
+		}(cand)
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+
+	var winner casResult
+	wins := 0
+	for r := range results {
+		if r.ok {
+			wins++
+			winner = r
+		}
+	}
+	if wins != 1 || winner.ver != 1 {
+		t.Fatalf("expected 1 winner at v1, got wins=%d winner=%+v", wins, winner)
+	}
+	got, _, ver, _, err := store.GetKVEntry("/cas/distinct")
+	if err != nil || string(got) != winner.val || ver != 1 {
+		t.Fatalf("stored value mismatch: got=%q ver=%d err=%v, want %q v1", string(got), ver, err, winner.val)
+	}
+}
+
+func TestUserAPI_CompareAndWrite_OldEqualsNewConcurrentRetry(t *testing.T) {
+	api, store, cleanup := setupTest(t)
+	defer cleanup()
+
+	if err := store.CommitKV("/cas/self", []byte("a"), "data", 1); err != nil {
+		t.Fatalf("seed CommitKV: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	versions := make(chan uint64, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			resp, err := api.CompareAndWrite(ctx, "/cas/self", []byte("a"), []byte("a"), paxos.QuorumMajority)
+			if err != nil || !resp.GetSuccess() {
+				t.Errorf("CompareAndWrite(\"a\"->\"a\") failed: resp=%+v err=%v", resp, err)
+				return
+			}
+			versions <- resp.GetVersion()
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(versions)
+
+	seen := map[uint64]bool{}
+	for v := range versions {
+		seen[v] = true
+	}
+	if len(seen) != 2 || !seen[2] || !seen[3] {
+		t.Fatalf("expected distinct sequential winning versions {2, 3}, got %v", seen)
+	}
+	got, _, ver, _, err := store.GetKVEntry("/cas/self")
+	if err != nil || string(got) != "a" || ver != 3 {
+		t.Fatalf("expected final value \"a\" at v3, got val=%q ver=%d err=%v", string(got), ver, err)
+	}
+}
+
+func TestUserAPI_CompareAndWrite_InvalidKeyFailsImmediately(t *testing.T) {
+	api, _, cleanup := setupTest(t)
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	resp, err := api.CompareAndWrite(ctx, "not-absolute", nil, []byte("x"), paxos.QuorumMajority)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("expected validation failure in response, got err=%v", err)
+	}
+	if resp.GetSuccess() {
+		t.Fatalf("expected invalid key CompareAndWrite to fail")
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("invalid key CompareAndWrite retried instead of failing immediately: %v", elapsed)
+	}
+}
+
+func TestUserAPI_CompareAndWrite_HealsInitialMismatchViaSyncQuorum(t *testing.T) {
+	api, store, cleanup := setupTest(t)
+	defer cleanup()
+
+	var syncMu sync.Mutex
+	syncCalls := 0
+	peer1 := &mockPeer{
+		agentID: "peer-1",
+		kvEntries: map[string]*paxosv1.GetKVEntryResponse{
+			"/cas/heal": {Key: "/cas/heal", Value: []byte("expected"), Type: "data", Version: 1},
+		},
+		syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+			syncMu.Lock()
+			syncCalls++
+			n := syncCalls
+			syncMu.Unlock()
+			if n == 1 {
+				// First startup SyncWithPeers misses v1 so retry mismatch SyncQuorum heals it.
+				return &paxosv1.SyncResponse{AgentId: "peer-1"}, nil
+			}
+			return &paxosv1.SyncResponse{AgentId: "peer-1", Keys: map[string]uint64{"/cas/heal": 1}}, nil
+		},
+	}
+	peer2 := &mockPeer{agentID: "peer-2", err: errors.New("offline")}
+	_ = store.AddMember(peer1.agentID, state.PeerInfo{ShortName: "P1", GRPCAddr: "localhost:1"})
+	_ = store.AddMember(peer2.agentID, state.PeerInfo{ShortName: "P2", GRPCAddr: "localhost:2"})
+	api.cell.SetPeers([]paxos.PeerClient{peer1, peer2})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resp, err := api.CompareAndWrite(ctx, "/cas/heal", []byte("expected"), []byte("updated"), paxos.QuorumMajority)
+	if err != nil || !resp.GetSuccess() || resp.GetVersion() != 2 {
+		t.Fatalf("expected SyncQuorum-healed CAS to succeed at v2, got resp=%+v err=%v", resp, err)
+	}
+	got, _, ver, _, err := store.GetKVEntry("/cas/heal")
+	if err != nil || string(got) != "updated" || ver != 2 {
+		t.Fatalf("expected stored \"updated\" at v2, got val=%q ver=%d err=%v", string(got), ver, err)
+	}
+}
+
+func TestUserAPI_CompareAndWrite_HistoricalABA(t *testing.T) {
+	api, store, cleanup := setupTest(t)
+	defer cleanup()
+
+	if err := store.CommitKV("/cas/aba", []byte("a"), "data", 1); err != nil {
+		t.Fatalf("seed v1: %v", err)
+	}
+
+	var mu sync.Mutex
+	syncCalls := 0
+	peer1 := &mockPeer{
+		agentID: "peer-1",
+		kvEntries: map[string]*paxosv1.GetKVEntryResponse{
+			"/cas/aba": {Key: "/cas/aba", Value: []byte("a"), Type: "data", Version: 3},
+		},
+		syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+			mu.Lock()
+			syncCalls++
+			n := syncCalls
+			mu.Unlock()
+			if n == 1 {
+				// Startup sync lags behind v3 so ProposeSlot(2) encounters historical "b".
+				return &paxosv1.SyncResponse{AgentId: "peer-1"}, nil
+			}
+			return &paxosv1.SyncResponse{AgentId: "peer-1", Keys: map[string]uint64{"/cas/aba": 3}}, nil
+		},
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			if req.Key == "/cas/aba@2" {
+				return &paxosv1.PromiseResponse{
+					AgentId:              "peer-1",
+					Promised:             true,
+					HighestAcceptedId:    &paxosv1.ProposalID{Number: 2, AgentId: "peer-1"},
+					HighestAcceptedValue: []byte("\x00synod-slot-v1:op-prev\x00b"),
+				}, nil
+			}
+			return &paxosv1.PromiseResponse{AgentId: "peer-1", Promised: true}, nil
+		},
+	}
+	peer2 := &mockPeer{agentID: "peer-2", err: errors.New("offline")}
+	_ = store.AddMember(peer1.agentID, state.PeerInfo{ShortName: "P1", GRPCAddr: "localhost:1"})
+	_ = store.AddMember(peer2.agentID, state.PeerInfo{ShortName: "P2", GRPCAddr: "localhost:2"})
+	api.cell.SetPeers([]paxos.PeerClient{peer1, peer2})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resp, err := api.CompareAndWrite(ctx, "/cas/aba", []byte("a"), []byte("c"), paxos.QuorumMajority)
+	if err != nil || !resp.GetSuccess() || resp.GetVersion() != 4 {
+		t.Fatalf("expected CAS across historical ABA to succeed at v4, got resp=%+v err=%v", resp, err)
+	}
+	got, _, ver, _, err := store.GetKVEntry("/cas/aba")
+	if err != nil || string(got) != "c" || ver != 4 {
+		t.Fatalf("expected stored \"c\" at v4, got val=%q ver=%d err=%v", string(got), ver, err)
+	}
+}
+
+func TestUserAPI_CompareAndWrite_PartitionedMinorityDoesNotFalseMismatch(t *testing.T) {
+	api, store, cleanup := setupTest(t)
+	defer cleanup()
+
+	peer1 := &mockPeer{agentID: "peer-1", err: errors.New("partitioned")}
+	peer2 := &mockPeer{agentID: "peer-2", err: errors.New("partitioned")}
+	_ = store.AddMember(peer1.agentID, state.PeerInfo{ShortName: "P1", GRPCAddr: "localhost:1"})
+	_ = store.AddMember(peer2.agentID, state.PeerInfo{ShortName: "P2", GRPCAddr: "localhost:2"})
+	api.cell.SetPeers([]paxos.PeerClient{peer1, peer2})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+	defer cancel()
+	resp, err := api.CompareAndWrite(ctx, "/cas/part", []byte("b"), []byte("c"), paxos.QuorumMajority)
+	if err != nil {
+		t.Fatalf("expected error in response, got err=%v", err)
+	}
+	if resp.GetSuccess() {
+		t.Fatalf("expected partitioned CAS to fail")
+	}
+	if strings.Contains(resp.GetMessage(), "old value mismatch") {
+		t.Fatalf("partitioned minority returned definitive mismatch without quorum: %s", resp.GetMessage())
+	}
+}
+
+func TestUserAPI_CompareAndWrite_UncertainAcceptResolvesSameSlot(t *testing.T) {
+	api, store, cleanup := setupTest(t)
+	defer cleanup()
+
+	var mu sync.Mutex
+	acceptCalls := 0
+	peer1 := &mockPeer{
+		agentID: "peer-1",
+		acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+			mu.Lock()
+			acceptCalls++
+			n := acceptCalls
+			mu.Unlock()
+			if n == 1 {
+				return nil, errors.New("transient phase2 failure")
+			}
+			return &paxosv1.AcceptedResponse{AgentId: "peer-1", Accepted: true, HighestPromisedId: req.ProposalId}, nil
+		},
+	}
+	peer2 := &mockPeer{agentID: "peer-2", err: errors.New("offline")}
+	_ = store.AddMember(peer1.agentID, state.PeerInfo{ShortName: "P1", GRPCAddr: "localhost:1"})
+	_ = store.AddMember(peer2.agentID, state.PeerInfo{ShortName: "P2", GRPCAddr: "localhost:2"})
+	api.cell.SetPeers([]paxos.PeerClient{peer1, peer2})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resp, err := api.CompareAndWrite(ctx, "/cas/uncertain", nil, []byte("once"), paxos.QuorumMajority)
+	if err != nil || !resp.GetSuccess() || resp.GetVersion() != 1 {
+		t.Fatalf("expected uncertain Accept recovery on slot 1, got resp=%+v err=%v", resp, err)
+	}
+	got, _, ver, _, err := store.GetKVEntry("/cas/uncertain")
+	if err != nil || string(got) != "once" || ver != 1 {
+		t.Fatalf("expected stored \"once\" at v1, got val=%q ver=%d err=%v", string(got), ver, err)
+	}
+}
+
+func TestUserAPI_CompareAndWrite_RejectsPeersKey(t *testing.T) {
+	api, _, cleanup := setupTest(t)
+	defer cleanup()
+
+	resp, err := api.CompareAndWrite(context.Background(), constants.PeersKey, nil, []byte("{}"), paxos.QuorumMajority)
+	if err != nil {
+		t.Fatalf("expected failure via response, got err=%v", err)
+	}
+	if resp.GetSuccess() {
+		t.Fatalf("expected CompareAndWrite on %s to be rejected", constants.PeersKey)
+	}
+}
+
+func TestUserAPI_CompareAndWrite_LosingPendingSlot(t *testing.T) {
+	// Subcase A: losing pendingSlot to a value != oldValue returns mismatch.
+	t.Run("mismatch", func(t *testing.T) {
+		api, store, cleanup := setupTest(t)
+		defer cleanup()
+
+		var mu sync.Mutex
+		acceptCalls := 0
+		peer1 := &mockPeer{
+			agentID: "peer-1",
+			prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+				mu.Lock()
+				n := acceptCalls
+				mu.Unlock()
+				if n >= 1 {
+					return &paxosv1.PromiseResponse{
+						AgentId:              "peer-1",
+						Promised:             true,
+						HighestAcceptedId:    &paxosv1.ProposalID{Number: 5, AgentId: "other"},
+						HighestAcceptedValue: []byte("\x00synod-slot-v1:op-other\x00different"),
+					}, nil
+				}
+				return &paxosv1.PromiseResponse{AgentId: "peer-1", Promised: true}, nil
+			},
+			acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+				mu.Lock()
+				acceptCalls++
+				n := acceptCalls
+				mu.Unlock()
+				if n == 1 {
+					return nil, errors.New("transient phase2 failure")
+				}
+				return &paxosv1.AcceptedResponse{AgentId: "peer-1", Accepted: true, HighestPromisedId: req.ProposalId}, nil
+			},
+			kvEntries: map[string]*paxosv1.GetKVEntryResponse{
+				"/cas/lose": {Key: "/cas/lose", Value: []byte("different"), Type: "data", Version: 1},
+			},
+			syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+				return &paxosv1.SyncResponse{AgentId: "peer-1", Keys: map[string]uint64{"/cas/lose": 1}}, nil
+			},
+		}
+		peer2 := &mockPeer{agentID: "peer-2", err: errors.New("offline")}
+		_ = store.AddMember(peer1.agentID, state.PeerInfo{ShortName: "P1", GRPCAddr: "localhost:1"})
+		_ = store.AddMember(peer2.agentID, state.PeerInfo{ShortName: "P2", GRPCAddr: "localhost:2"})
+		api.cell.SetPeers([]paxos.PeerClient{peer1, peer2})
+
+		resp, err := api.CompareAndWrite(context.Background(), "/cas/lose", nil, []byte("mine"), paxos.QuorumMajority)
+		if err != nil || resp.GetSuccess() || !strings.Contains(resp.GetMessage(), "old value mismatch") {
+			t.Fatalf("expected permanent mismatch after losing pendingSlot, got resp=%+v err=%v", resp, err)
+		}
+	})
+
+	// Subcase B: losing pendingSlot to an identical-state value retries and wins slot 2.
+	t.Run("same-value-retry", func(t *testing.T) {
+		api, store, cleanup := setupTest(t)
+		defer cleanup()
+
+		if err := store.CommitKV("/cas/lose-same", []byte("same"), "data", 1); err != nil {
+			t.Fatalf("seed v1: %v", err)
+		}
+		var mu sync.Mutex
+		acceptCalls := 0
+		peer1 := &mockPeer{
+			agentID: "peer-1",
+			prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+				mu.Lock()
+				n := acceptCalls
+				mu.Unlock()
+				if n >= 1 && req.Key == "/cas/lose-same@2" {
+					return &paxosv1.PromiseResponse{
+						AgentId:              "peer-1",
+						Promised:             true,
+						HighestAcceptedId:    &paxosv1.ProposalID{Number: 5, AgentId: "other"},
+						HighestAcceptedValue: []byte("\x00synod-slot-v1:op-other\x00same"),
+					}, nil
+				}
+				return &paxosv1.PromiseResponse{AgentId: "peer-1", Promised: true}, nil
+			},
+			acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+				mu.Lock()
+				acceptCalls++
+				n := acceptCalls
+				mu.Unlock()
+				if n == 1 {
+					return nil, errors.New("transient phase2 failure")
+				}
+				return &paxosv1.AcceptedResponse{AgentId: "peer-1", Accepted: true, HighestPromisedId: req.ProposalId}, nil
+			},
+		}
+		peer2 := &mockPeer{agentID: "peer-2", err: errors.New("offline")}
+		_ = store.AddMember(peer1.agentID, state.PeerInfo{ShortName: "P1", GRPCAddr: "localhost:1"})
+		_ = store.AddMember(peer2.agentID, state.PeerInfo{ShortName: "P2", GRPCAddr: "localhost:2"})
+		api.cell.SetPeers([]paxos.PeerClient{peer1, peer2})
+
+		resp, err := api.CompareAndWrite(context.Background(), "/cas/lose-same", []byte("same"), []byte("same"), paxos.QuorumMajority)
+		if err != nil || !resp.GetSuccess() || resp.GetVersion() != 3 {
+			t.Fatalf("expected retry to win slot 3 after losing pendingSlot 2, got resp=%+v err=%v", resp, err)
+		}
+	})
 }

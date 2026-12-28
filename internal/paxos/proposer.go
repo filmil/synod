@@ -56,6 +56,11 @@ func (p *Proposer) SetPeers(peers []PeerClient) {
 
 // Propose executes the full Paxos protocol (Phase 1 and Phase 2) to establish consensus on a value for a key.
 func (p *Proposer) Propose(ctx context.Context, key string, value []byte, qt QuorumType) ([]byte, error) {
+	chosen, _, err := p.proposeTracked(ctx, key, value, nil, nil, qt)
+	return chosen, err
+}
+
+func (p *Proposer) proposeTracked(ctx context.Context, key string, proposed []byte, isOwn func([]byte) bool, beforeFreshAccept func() error, qt QuorumType) ([]byte, bool, error) {
 	p.mu.Lock()
 	proposalID := &paxosv1.ProposalID{
 		Number:  p.nextNum,
@@ -90,10 +95,12 @@ func (p *Proposer) Propose(ctx context.Context, key string, value []byte, qt Quo
 
 	if len(promises) < required {
 		glog.Warningf("Proposer(%s): Phase 1 failed for key %s: no quorum (got %d, need %d)", p.agentID, key, len(promises), required)
-		return nil, fmt.Errorf("failed to reach quorum in Phase 1 (Prepare): got %d, need %d", len(promises), required)
+		// Phase 1 carries no value, so our proposal cannot have been accepted.
+		return nil, false, fmt.Errorf("failed to reach quorum in Phase 1 (Prepare): got %d, need %d", len(promises), required)
 	}
 
 	// Pick the value from the highest accepted proposal
+	value := proposed
 	var highestID *paxosv1.ProposalID
 	for _, promise := range promises {
 		if promise.HighestAcceptedId != nil {
@@ -103,6 +110,12 @@ func (p *Proposer) Propose(ctx context.Context, key string, value []byte, qt Quo
 			}
 		}
 	}
+	if highestID == nil && beforeFreshAccept != nil {
+		if err := beforeFreshAccept(); err != nil {
+			return nil, false, err
+		}
+	}
+	sentOwn := isOwn != nil && isOwn(value)
 
 	// Phase 2: Accept
 	accepts, acceptRejections := p.sendAccept(ctx, peers, key, proposalID, value, nonce, required)
@@ -122,11 +135,11 @@ func (p *Proposer) Propose(ctx context.Context, key string, value []byte, qt Quo
 
 	if len(accepts) < required {
 		glog.Warningf("Proposer(%s): Phase 2 failed for key %s: no quorum (got %d, need %d)", p.agentID, key, len(accepts), required)
-		return nil, fmt.Errorf("failed to reach quorum in Phase 2 (Accept): got %d, need %d", len(accepts), required)
+		return nil, sentOwn, fmt.Errorf("failed to reach quorum in Phase 2 (Accept): got %d, need %d", len(accepts), required)
 	}
 
 	glog.Infof("Proposer(%s): Consensus reached for key %s", p.agentID, key)
-	return value, nil
+	return value, false, nil
 }
 
 func (p *Proposer) fastForwardNextNum(highestPromised uint64, phase string) {
@@ -194,6 +207,9 @@ func (p *Proposer) sendPrepare(ctx context.Context, peers []PeerClient, key stri
 	if len(promises) >= required || len(peers) == 0 {
 		return promises, rejections
 	}
+	if len(promises)+len(peers) < required {
+		return promises, rejections
+	}
 
 	rpcCtx, cancel := context.WithTimeout(ctx, maxPaxosRoundTimeout)
 	defer cancel()
@@ -216,16 +232,18 @@ func (p *Proposer) sendPrepare(ctx context.Context, peers []PeerClient, key stri
 	for remaining := len(peers); remaining > 0; remaining-- {
 		select {
 		case res := <-ch:
-			if res.err != nil || res.resp == nil {
-				continue
-			}
-			if res.resp.Promised {
-				promises = append(promises, res.resp)
-				if len(promises) >= required {
-					return promises, rejections
+			if res.err == nil && res.resp != nil {
+				if res.resp.Promised {
+					promises = append(promises, res.resp)
+					if len(promises) >= required {
+						return promises, rejections
+					}
+				} else {
+					rejections = append(rejections, res.resp)
 				}
-			} else {
-				rejections = append(rejections, res.resp)
+			}
+			if len(promises)+remaining-1 < required {
+				return promises, rejections
 			}
 		case <-rpcCtx.Done():
 			return promises, rejections
@@ -263,6 +281,9 @@ func (p *Proposer) sendAccept(ctx context.Context, peers []PeerClient, key strin
 	if len(accepts) >= required || len(peers) == 0 {
 		return accepts, rejections
 	}
+	if len(accepts)+len(peers) < required {
+		return accepts, rejections
+	}
 
 	// Do not cancel remaining healthy Accept RPCs immediately on reaching quorum;
 	// let them finish asynchronously up to maxPaxosRoundTimeout so slower replicas
@@ -294,31 +315,34 @@ func (p *Proposer) sendAccept(ctx context.Context, peers []PeerClient, key strin
 	for remaining := len(peers); remaining > 0; remaining-- {
 		select {
 		case res := <-ch:
-			if res.err != nil || res.resp == nil {
-				continue
-			}
-			if res.resp.Accepted {
-				accepts = append(accepts, res.resp)
-				if len(accepts) >= required {
-					left := remaining - 1
-					if left == 0 {
-						drained = true
-					} else {
-						go func(n int) {
-							defer cancel()
-							for i := 0; i < n; i++ {
-								select {
-								case <-ch:
-								case <-rpcCtx.Done():
-									return
+			if res.err == nil && res.resp != nil {
+				if res.resp.Accepted {
+					accepts = append(accepts, res.resp)
+					if len(accepts) >= required {
+						left := remaining - 1
+						if left == 0 {
+							drained = true
+						} else {
+							go func(n int) {
+								defer cancel()
+								for i := 0; i < n; i++ {
+									select {
+									case <-ch:
+									case <-rpcCtx.Done():
+										return
+									}
 								}
-							}
-						}(left)
+							}(left)
+						}
+						return accepts, rejections
 					}
-					return accepts, rejections
+				} else {
+					rejections = append(rejections, res.resp)
 				}
-			} else {
-				rejections = append(rejections, res.resp)
+			}
+			if len(accepts)+remaining-1 < required {
+				drained = true
+				return accepts, rejections
 			}
 		case <-rpcCtx.Done():
 			drained = true

@@ -6,13 +6,16 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/filmil/synod/internal/backoff"
+	"github.com/filmil/synod/internal/constants"
 	"github.com/filmil/synod/internal/paxos"
 	"github.com/filmil/synod/internal/state"
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
 	"github.com/golang/glog"
+	"github.com/google/uuid"
 )
 
 // UserAPI provides client-facing operations for interacting with the Key-Value store.
@@ -109,16 +112,63 @@ func (a *UserAPI) Read(ctx context.Context, key string, quorum paxosv1.ReadQuoru
 	return nil, fmt.Errorf("failed to achieve all peers quorum for read: %d/%d", matchCount, totalNodes)
 }
 
-// CompareAndWrite implements CAS using paxos proposal and backoff.
+// CompareAndWrite performs a single-slot Compare-and-Swap on key using a
+// unique operation token so concurrent callers never overwrite a lost slot or
+// report duplicate wins for identical target values. Uncertain Phase 2 errors
+// are resolved against a quorum via ResolveSlot before retrying.
+//
+// Parameters:
+//   - ctx: context bounding sync, resolution, and proposal RPCs.
+//   - key: validated absolute Unix-style key path to update.
+//   - oldValue: expected current value bytes (nil and empty slice match).
+//   - newValue: replacement value bytes to propose if oldValue matches.
+//   - qt: quorum requirement for proposal and resolution rounds.
+//
+// Returns a CompareAndWriteResponse with Success=true and the committed Version
+// when this operation won consensus, or Success=false with Message explaining
+// why it failed (including invalid keys, lock refusals, or value mismatch).
+// The error return is reserved for unexpected internal errors; retry/failure
+// outcomes are reported via CompareAndWriteResponse.
 func (a *UserAPI) CompareAndWrite(ctx context.Context, key string, oldValue, newValue []byte, qt paxos.QuorumType) (*paxosv1.CompareAndWriteResponse, error) {
+	if err := state.ValidateKey(key); err != nil {
+		return &paxosv1.CompareAndWriteResponse{
+			Success: false,
+			Message: err.Error(),
+		}, nil
+	}
+	if key == constants.PeersKey {
+		return &paxosv1.CompareAndWriteResponse{
+			Success: false,
+			Message: fmt.Sprintf("membership key %s must use ProposeMembership", key),
+		}, nil
+	}
+
 	bo := backoff.New()
+	opID := uuid.New().String()
 
 	var success bool
 	var version uint64
+	var pendingSlot uint64
 
 	// Sync once at the start
 	a.cell.SyncWithPeers(ctx)
 	err := bo.Retry(ctx, "CompareAndWrite", func() error {
+		if pendingSlot != 0 {
+			won, rErr := a.cell.ResolveSlot(ctx, key, pendingSlot, opID, newValue, qt)
+			if rErr != nil {
+				return rErr
+			}
+			wonVer := pendingSlot
+			pendingSlot = 0
+			if won {
+				success = true
+				version = wonVer
+				return nil
+			}
+			// Slot was decided by another operation; fall through to re-verify
+			// locks, current value, and quorum sync below.
+		}
+
 		// Verify locks before attempting write
 		if err := a.CheckLocks(ctx, key); err != nil {
 			return backoff.Permanent(fmt.Errorf("lock check failed: %w", err))
@@ -131,18 +181,52 @@ func (a *UserAPI) CompareAndWrite(ctx context.Context, key string, oldValue, new
 		}
 
 		if !bytes.Equal(currentVal, oldValue) {
-			return backoff.Permanent(fmt.Errorf("CompareAndWrite failed: old value mismatch"))
+			if sErr := a.cell.SyncKeyQuorum(ctx, key, qt); sErr != nil {
+				return sErr
+			}
+			currentVal, _, v, _, err = a.cell.GetStore().GetKVEntry(key)
+			if err != nil {
+				return fmt.Errorf("failed to re-read key %s: %w", key, err)
+			}
+			if !bytes.Equal(currentVal, oldValue) {
+				return backoff.Permanent(fmt.Errorf("CompareAndWrite failed: old value mismatch"))
+			}
+		}
+		if v == math.MaxUint64 {
+			return backoff.Permanent(fmt.Errorf("version overflow for key %s", key))
 		}
 
-		// Issue proposal
-		err = a.cell.Propose(ctx, key, newValue, qt)
+		// Propose strictly for slot v+1 without advancing internally to v+2.
+		won, uncertain, err := a.cell.ProposeSlot(ctx, key, v+1, opID, newValue, qt)
 		if err != nil {
+			if uncertain {
+				pendingSlot = v + 1
+			}
 			return err
 		}
+		if won {
+			success = true
+			version = v + 1
+			return nil
+		}
 
-		success = true
-		version = v + 1
-		return nil
+		afterVal, _, _, _, rErr := a.cell.GetStore().GetKVEntry(key)
+		if rErr != nil {
+			return fmt.Errorf("failed to re-read key %s: %w", key, rErr)
+		}
+		if !bytes.Equal(afterVal, oldValue) {
+			if sErr := a.cell.SyncKeyQuorum(ctx, key, qt); sErr != nil {
+				return sErr
+			}
+			afterVal, _, _, _, rErr = a.cell.GetStore().GetKVEntry(key)
+			if rErr != nil {
+				return fmt.Errorf("failed to re-read key %s: %w", key, rErr)
+			}
+			if !bytes.Equal(afterVal, oldValue) {
+				return backoff.Permanent(fmt.Errorf("CompareAndWrite failed: old value mismatch"))
+			}
+		}
+		return fmt.Errorf("slot %d won by concurrent identical-state or ABA transition; retrying", v+1)
 	})
 
 	if err != nil {

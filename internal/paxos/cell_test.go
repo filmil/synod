@@ -3,6 +3,7 @@
 package paxos
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/filmil/synod/internal/backoff"
 	"github.com/filmil/synod/internal/constants"
 	"github.com/filmil/synod/internal/state"
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
@@ -271,8 +273,8 @@ func TestCell_CatchUpAppliesEmptyValueDeletion(t *testing.T) {
 	if err != nil || !del || ver != 2 || len(val) != 0 {
 		t.Fatalf("CatchUp dropped empty-value deletion: val=%q ver=%d del=%v err=%v", string(val), ver, del, err)
 	}
-	if _, aID, _, err := store.GetAcceptorState("/foo/_lockable@2"); err != nil || aID == nil || aID.Number != 2 {
-		t.Fatalf("expected CatchUp to record acceptor state on /foo/_lockable@2, got aID=%+v err=%v", aID, err)
+	if _, aID, _, err := store.GetAcceptorState("/foo/_lockable@2"); err != nil || aID == nil || aID.Number != 0 {
+		t.Fatalf("expected CatchUp to record synthetic ballot 0 acceptor state on /foo/_lockable@2, got aID=%+v err=%v", aID, err)
 	}
 
 	// Stale CatchUp (v1 <= local v2) must not regress kv_store or acceptor_state.
@@ -289,7 +291,7 @@ func TestCell_CatchUpAppliesEmptyValueDeletion(t *testing.T) {
 	if val, _, ver, del, err = store.GetKVEntry("/foo/_lockable"); err != nil || !del || ver != 2 || len(val) != 0 {
 		t.Fatalf("stale CatchUp regressed kv_store: val=%q ver=%d del=%v err=%v", string(val), ver, del, err)
 	}
-	if _, aID, _, err := store.GetAcceptorState("/foo/_lockable@2"); err != nil || aID == nil || aID.Number != 2 {
+	if _, aID, _, err := store.GetAcceptorState("/foo/_lockable@2"); err != nil || aID == nil || aID.Number != 0 {
 		t.Fatalf("stale CatchUp regressed acceptor state: aID=%+v err=%v", aID, err)
 	}
 
@@ -323,5 +325,452 @@ func TestCell_CatchUpAppliesEmptyValueDeletion(t *testing.T) {
 	case ev := <-ch:
 		t.Fatalf("unexpected watch event for absent CatchUp: %+v", ev)
 	default:
+	}
+}
+
+func TestSlotEnvelope_RoundTripAndMagicCollision(t *testing.T) {
+	payloads := [][]byte{
+		nil,
+		{},
+		[]byte("plain"),
+		[]byte(slotEnvelopeMagic + "spoofed-op\x00user-bytes"),
+		[]byte(slotEnvelopeMagic + "no-nul"),
+	}
+	for _, opID := range []string{"", "op-123"} {
+		for _, payload := range payloads {
+			gotOp, gotPayload := unwrapSlotValue(wrapSlotValue(opID, payload))
+			if gotOp != opID {
+				t.Fatalf("opID mismatch for payload %q: got %q, want %q", payload, gotOp, opID)
+			}
+			if !bytes.Equal(gotPayload, payload) {
+				t.Fatalf("payload corrupted for opID=%q: got %q, want %q", opID, gotPayload, payload)
+			}
+		}
+	}
+}
+
+func TestCell_ProposeSlotAndResolveSlot_PermanentValidationErrors(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	cell := NewCell("agent-a", store, nil, NewAcceptor("agent-a", nil, store), nil, "localhost:1", "http://localhost:2")
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		key  string
+		ver  uint64
+		opID string
+	}{
+		{"invalid key", "relative", 1, "op-1"},
+		{"peers key", constants.PeersKey, 1, "op-1"},
+		{"zero version", "/k", 0, "op-1"},
+		{"empty opID", "/k", 1, ""},
+		{"nul in opID", "/k", 1, "op\x00spoof"},
+	}
+	for _, tc := range cases {
+		if _, _, err := cell.ProposeSlot(ctx, tc.key, tc.ver, tc.opID, []byte("v"), QuorumMajority); !backoff.IsPermanent(err) {
+			t.Fatalf("ProposeSlot(%s): expected permanent error, got %v", tc.name, err)
+		}
+		if _, err := cell.ResolveSlot(ctx, tc.key, tc.ver, tc.opID, []byte("v"), QuorumMajority); !backoff.IsPermanent(err) {
+			t.Fatalf("ResolveSlot(%s): expected permanent error, got %v", tc.name, err)
+		}
+	}
+	if err := cell.Propose(ctx, constants.PeersKey, []byte("{}"), QuorumMajority); err == nil || backoff.IsPermanent(err) {
+		t.Fatalf("Propose(PeersKey): expected unwrapped error outside bo.Retry, got %v", err)
+	}
+}
+
+func TestCell_ResolveSlot_LosingLocalAcceptPlusCatchUp(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	// Local acceptor accepted op-lose at ballot 1, while peer-b holds winning op-win at ballot 2.
+	if err := store.SetAcceptedValue("/k@1", &paxosv1.ProposalID{Number: 1, AgentId: "a"}, wrapSlotValue("op-lose", []byte("vA"))); err != nil {
+		t.Fatalf("SetAcceptedValue: %v", err)
+	}
+
+	cell := NewCell("agent-a", store, nil, NewAcceptor("agent-a", nil, store), nil, "localhost:1", "http://localhost:2")
+	// Both peerB and peerC represent the winning majority for op-win at ballot 2.
+	winPromise := func(id string) *paxosv1.PromiseResponse {
+		return &paxosv1.PromiseResponse{
+			AgentId:              id,
+			Promised:             true,
+			HighestAcceptedId:    &paxosv1.ProposalID{Number: 2, AgentId: "b"},
+			HighestAcceptedValue: wrapSlotValue("op-win", []byte("vB")),
+		}
+	}
+	peerB := &kvResponsePeer{
+		mockPeer: mockPeer{agentID: "peer-b", prepareResp: winPromise("peer-b")},
+		kvResp:   &paxosv1.GetKVEntryResponse{Key: "/k", Value: []byte("vB"), Type: "data", Version: 1},
+	}
+	peerC := &kvResponsePeer{
+		mockPeer: mockPeer{agentID: "peer-c", prepareResp: winPromise("peer-c")},
+		kvResp:   &paxosv1.GetKVEntryResponse{Key: "/k", Value: []byte("vB"), Type: "data", Version: 1},
+	}
+	cell.CatchUp(context.Background(), peerC, "/k")
+	cell.SetPeers([]PeerClient{peerB, peerC})
+
+	won, err := cell.ResolveSlot(context.Background(), "/k", 1, "op-lose", []byte("vA"), QuorumMajority)
+	if err != nil {
+		t.Fatalf("ResolveSlot error: %v", err)
+	}
+	if won {
+		t.Fatalf("expected losing local op-lose NOT to report win after consensus chose op-win")
+	}
+	got, _, ver, _, err := store.GetKVEntry("/k")
+	if err != nil || string(got) != "vB" || ver != 1 {
+		t.Fatalf("expected committed value \"vB\" v1, got val=%q ver=%d err=%v", string(got), ver, err)
+	}
+}
+
+func TestCell_ResolveSlot_RemoteWinPlusCatchUpZeroBallot(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	cell := NewCell("agent-a", store, nil, NewAcceptor("agent-a", nil, store), nil, "localhost:1", "http://localhost:2")
+	spoofedPayload := []byte(slotEnvelopeMagic + "spoof\x00v5")
+	peerC := &kvResponsePeer{
+		mockPeer: mockPeer{agentID: "peer-c"},
+		kvResp:   &paxosv1.GetKVEntryResponse{Key: "/k", Value: spoofedPayload, Type: "data", Version: 5},
+	}
+	// CatchUp stores synthetic ballot 0 with an empty-opID envelope so real ballot 2 wins.
+	cell.CatchUp(context.Background(), peerC, "/k")
+	if _, aID, accRaw, err := store.GetAcceptorState("/k@5"); err != nil || aID == nil || aID.Number != 0 {
+		t.Fatalf("expected CatchUp synthetic ballot 0, got aID=%+v err=%v", aID, err)
+	} else if gotOp, gotVal := unwrapSlotValue(accRaw); gotOp != "" || !bytes.Equal(gotVal, spoofedPayload) {
+		t.Fatalf("CatchUp corrupted magic-prefix payload: op=%q val=%q", gotOp, gotVal)
+	}
+
+	// Force quorum strictly through {self (ballot 0), peerB (ballot 2)}.
+	peerC.err = errors.New("offline after catchup")
+	peerB := &mockPeer{
+		agentID: "peer-b",
+		prepareResp: &paxosv1.PromiseResponse{
+			AgentId:              "peer-b",
+			Promised:             true,
+			HighestAcceptedId:    &paxosv1.ProposalID{Number: 2, AgentId: "b"},
+			HighestAcceptedValue: wrapSlotValue("op-win", spoofedPayload),
+		},
+	}
+	cell.SetPeers([]PeerClient{peerB, peerC})
+
+	won, err := cell.ResolveSlot(context.Background(), "/k", 5, "op-win", spoofedPayload, QuorumMajority)
+	if err != nil {
+		t.Fatalf("ResolveSlot error: %v", err)
+	}
+	if !won {
+		t.Fatalf("expected real ballot 2 op-win to outrank CatchUp ballot 0 and report win")
+	}
+	got, _, ver, _, err := store.GetKVEntry("/k")
+	if err != nil || !bytes.Equal(got, spoofedPayload) || ver != 5 {
+		t.Fatalf("expected unwrapped magic-prefix payload at v5, got val=%q ver=%d err=%v", got, ver, err)
+	}
+}
+
+type hookPeer struct {
+	mockPeer
+	prepareFn func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error)
+	acceptFn  func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error)
+}
+
+func (h *hookPeer) Prepare(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+	if h.prepareFn != nil {
+		return h.prepareFn(ctx, req)
+	}
+	return h.mockPeer.Prepare(ctx, req)
+}
+
+func (h *hookPeer) Accept(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+	if h.acceptFn != nil {
+		return h.acceptFn(ctx, req)
+	}
+	return h.mockPeer.Accept(ctx, req)
+}
+
+func TestCell_ProposeSlot_UncertainFlagsAndPendingSlotRecovery(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	cell := NewCell("agent-a", store, nil, NewAcceptor("agent-a", nil, store), nil, "localhost:1", "http://localhost:2")
+	ctx := context.Background()
+
+	// 1. Phase 1 failure returns uncertain=false.
+	failP1 := &mockPeer{agentID: "p1", err: errors.New("p1 down")}
+	failP2 := &mockPeer{agentID: "p2", err: errors.New("p2 down")}
+	cell.SetPeers([]PeerClient{failP1, failP2})
+	if won, uncertain, err := cell.ProposeSlot(ctx, "/u/p1", 1, "op-1", []byte("v"), QuorumMajority); err == nil || won || uncertain {
+		t.Fatalf("expected Phase 1 failure to return (false, false, err), got (%v, %v, %v)", won, uncertain, err)
+	}
+
+	// 2. Phase 2 failure after adopting another opID returns uncertain=false.
+	adopted := &hookPeer{
+		mockPeer: mockPeer{
+			agentID: "p1",
+			prepareResp: &paxosv1.PromiseResponse{
+				AgentId:              "p1",
+				Promised:             true,
+				HighestAcceptedId:    &paxosv1.ProposalID{Number: 1, AgentId: "other"},
+				HighestAcceptedValue: wrapSlotValue("op-other", []byte("other")),
+			},
+		},
+		acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+			return nil, errors.New("accept lost")
+		},
+	}
+	cell.SetPeers([]PeerClient{adopted, failP2})
+	if won, uncertain, err := cell.ProposeSlot(ctx, "/u/adopt", 1, "op-self", []byte("v"), QuorumMajority); err == nil || won || uncertain {
+		t.Fatalf("expected adopted-value Phase 2 failure to return (false, false, err), got (%v, %v, %v)", won, uncertain, err)
+	}
+
+	// 3. Phase 2 failure carrying own opID returns uncertain=true.
+	failAccept := &hookPeer{
+		mockPeer: mockPeer{agentID: "p1"},
+		acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+			return nil, errors.New("accept timeout")
+		},
+	}
+	cell.SetPeers([]PeerClient{failAccept, failP2})
+	if won, uncertain, err := cell.ProposeSlot(ctx, "/u/own", 1, "op-self", []byte("v"), QuorumMajority); err == nil || won || !uncertain {
+		t.Fatalf("expected own-value Phase 2 failure to return (false, true, err), got (%v, %v, %v)", won, uncertain, err)
+	}
+
+	// 4. End-to-end Cell.Propose recovers uncertain pendingSlot via ResolveSlot on slot 1.
+	acceptCalls := 0
+	flaky := &hookPeer{
+		mockPeer: mockPeer{agentID: "p1"},
+		acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+			acceptCalls++
+			if acceptCalls == 1 {
+				return nil, errors.New("first accept dropped")
+			}
+			return &paxosv1.AcceptedResponse{AgentId: "p1", Accepted: true, HighestPromisedId: req.ProposalId}, nil
+		},
+	}
+	cell.SetPeers([]PeerClient{flaky, failP2})
+	if err := cell.Propose(ctx, "/u/recover", []byte("once"), QuorumMajority); err != nil {
+		t.Fatalf("Cell.Propose failed to recover pendingSlot: %v", err)
+	}
+	got, _, ver, _, err := store.GetKVEntry("/u/recover")
+	if err != nil || string(got) != "once" || ver != 1 {
+		t.Fatalf("expected recovered value \"once\" at v1, got val=%q ver=%d err=%v", string(got), ver, err)
+	}
+}
+
+func TestCell_CatchUpZeroBallotAsSoleAcceptedAndMembershipUnwrapped(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	cell := NewCell("agent-a", store, nil, NewAcceptor("agent-a", nil, store), nil, "localhost:1", "http://localhost:2")
+	peerC := &kvResponsePeer{
+		mockPeer: mockPeer{agentID: "peer-c"},
+		kvResp:   &paxosv1.GetKVEntryResponse{Key: "/k", Value: []byte("caught"), Type: "data", Version: 3},
+	}
+	cell.CatchUp(context.Background(), peerC, "/k")
+
+	// Quorum contains only local synthetic ballot 0 and an empty peer promise.
+	cell.SetPeers([]PeerClient{&mockPeer{agentID: "peer-empty"}})
+	chosen, err := cell.proposer.Propose(context.Background(), "/k@3", wrapSlotValue("op-new", []byte("new")), QuorumMajority)
+	if err != nil {
+		t.Fatalf("Propose error: %v", err)
+	}
+	if _, gotPayload := unwrapSlotValue(chosen); string(gotPayload) != "caught" {
+		t.Fatalf("expected Phase 1 to adopt sole synthetic ballot 0 value \"caught\", got %q", gotPayload)
+	}
+
+	// Membership CatchUp must store raw unwrapped JSON on constants.PeersKey@v.
+	rawPeers := []byte(`{"agent-a":{"short_name":"a","grpc_addr":"127.0.0.1:1","http_url":"http://127.0.0.1:2"}}`)
+	peerM := &kvResponsePeer{
+		mockPeer: mockPeer{agentID: "peer-m"},
+		kvResp:   &paxosv1.GetKVEntryResponse{Key: constants.PeersKey, Value: rawPeers, Type: "membership", Version: 2},
+	}
+	cell.CatchUp(context.Background(), peerM, constants.PeersKey)
+	_, _, accRaw, err := store.GetAcceptorState(constants.PeersKey + "@2")
+	if err != nil || !bytes.Equal(accRaw, rawPeers) {
+		t.Fatalf("expected unwrapped membership payload in acceptor_state, got %q (err=%v)", accRaw, err)
+	}
+}
+
+func TestCell_ProposeSlot_CommitKVFailureUncertainFlag(t *testing.T) {
+	// Case 1: winning opID with CommitKV failure returns uncertain=true.
+	store1, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	cell1 := NewCell("agent-a", store1, nil, NewAcceptor("agent-a", nil, store1), nil, "localhost:1", "http://localhost:2")
+	peer1 := &hookPeer{
+		mockPeer: mockPeer{agentID: "p1"},
+		acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+			_ = store1.Close()
+			return &paxosv1.AcceptedResponse{AgentId: "p1", Accepted: true, HighestPromisedId: req.ProposalId}, nil
+		},
+	}
+	cell1.SetPeers([]PeerClient{peer1})
+	if won, uncertain, err := cell1.ProposeSlot(context.Background(), "/c/win", 1, "op-win", []byte("v"), QuorumMajority); err == nil || won || !uncertain {
+		t.Fatalf("expected (false, true, err) on CommitKV failure after win, got (%v, %v, %v)", won, uncertain, err)
+	}
+
+	// Case 2: competing opID with CommitKV failure returns uncertain=false.
+	store2, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	cell2 := NewCell("agent-a", store2, nil, NewAcceptor("agent-a", nil, store2), nil, "localhost:1", "http://localhost:2")
+	peer2 := &hookPeer{
+		mockPeer: mockPeer{
+			agentID: "p1",
+			prepareResp: &paxosv1.PromiseResponse{
+				AgentId:              "p1",
+				Promised:             true,
+				HighestAcceptedId:    &paxosv1.ProposalID{Number: 1, AgentId: "other"},
+				HighestAcceptedValue: wrapSlotValue("op-other", []byte("other")),
+			},
+		},
+		acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+			_ = store2.Close()
+			return &paxosv1.AcceptedResponse{AgentId: "p1", Accepted: true, HighestPromisedId: req.ProposalId}, nil
+		},
+	}
+	cell2.SetPeers([]PeerClient{peer2})
+	if won, uncertain, err := cell2.ProposeSlot(context.Background(), "/c/lose", 1, "op-self", []byte("v"), QuorumMajority); err == nil || won || uncertain {
+		t.Fatalf("expected (false, false, err) on CommitKV failure after loss, got (%v, %v, %v)", won, uncertain, err)
+	}
+}
+
+func TestCell_ResolveSlot_LockPolicyOnFreshVsAcceptedSlot(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	cell := NewCell("agent-a", store, nil, NewAcceptor("agent-a", nil, store), nil, "localhost:1", "http://localhost:2")
+	lockErr := errors.New("locked by other")
+	cell.SetLockChecker(func(ctx context.Context, key string) error {
+		return lockErr
+	})
+
+	// Fresh slot (highestID == nil): lock policy blocks fresh Phase 2 Accept.
+	cell.SetPeers([]PeerClient{&mockPeer{agentID: "p1"}})
+	if _, err := cell.ResolveSlot(context.Background(), "/l/fresh", 1, "op-1", []byte("v"), QuorumMajority); !backoff.IsPermanent(err) || !errors.Is(err, lockErr) {
+		t.Fatalf("expected permanent lock refusal on fresh slot, got %v", err)
+	}
+
+	// Already-accepted slot (highestID != nil): completes P2c despite lock checker.
+	peerAccepted := &mockPeer{
+		agentID: "p1",
+		prepareResp: &paxosv1.PromiseResponse{
+			AgentId:              "p1",
+			Promised:             true,
+			HighestAcceptedId:    &paxosv1.ProposalID{Number: 1, AgentId: "other"},
+			HighestAcceptedValue: wrapSlotValue("op-prev", []byte("prev")),
+		},
+	}
+	cell.SetPeers([]PeerClient{peerAccepted})
+	won, err := cell.ResolveSlot(context.Background(), "/l/accepted", 1, "op-prev", []byte("prev"), QuorumMajority)
+	if err != nil || !won {
+		t.Fatalf("expected ResolveSlot to complete already-accepted P2c value, got won=%v err=%v", won, err)
+	}
+}
+
+type syncHookPeer struct {
+	mockPeer
+	syncFn func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error)
+	getFn  func(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error)
+}
+
+func (s *syncHookPeer) Sync(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+	if s.syncFn != nil {
+		return s.syncFn(ctx, req)
+	}
+	return &paxosv1.SyncResponse{AgentId: s.agentID}, nil
+}
+
+func (s *syncHookPeer) GetKVEntry(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
+	if s.getFn != nil {
+		return s.getFn(ctx, req)
+	}
+	return &paxosv1.GetKVEntryResponse{}, nil
+}
+
+func TestCell_SyncQuorumAndSyncKeyQuorum(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	cell := NewCell("agent-a", store, nil, NewAcceptor("agent-a", nil, store), nil, "localhost:1", "http://localhost:2")
+	_ = store.AddMember("p1", state.PeerInfo{ShortName: "P1", GRPCAddr: "localhost:1"})
+	_ = store.AddMember("p2", state.PeerInfo{ShortName: "P2", GRPCAddr: "localhost:2"})
+
+	// p1 succeeds on /target but errors on unrelated /other; p2 is offline.
+	p1 := &syncHookPeer{
+		mockPeer: mockPeer{agentID: "p1"},
+		syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+			return &paxosv1.SyncResponse{
+				AgentId: "p1",
+				Keys:    map[string]uint64{"/target": 1, "/other": 1},
+			}, nil
+		},
+		getFn: func(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
+			if req.Key == "/other" {
+				return nil, errors.New("unrelated key error")
+			}
+			return &paxosv1.GetKVEntryResponse{Key: "/target", Value: []byte("ok"), Type: "data", Version: 1}, nil
+		},
+	}
+	p2 := &syncHookPeer{
+		mockPeer: mockPeer{agentID: "p2"},
+		syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+			return nil, errors.New("offline")
+		},
+	}
+	cell.SetPeers([]PeerClient{p1, p2})
+
+	if err := cell.SyncQuorum(context.Background(), QuorumMajority); err == nil {
+		t.Fatalf("expected SyncQuorum to fail when /other catchUp fails on only reachable peer")
+	}
+	if err := cell.SyncKeyQuorum(context.Background(), "/target", QuorumMajority); err != nil {
+		t.Fatalf("expected SyncKeyQuorum(/target) to ignore unrelated /other error, got %v", err)
+	}
+	if err := cell.SyncKeyQuorum(context.Background(), "/target", QuorumAll); err == nil {
+		t.Fatalf("expected SyncKeyQuorum(QuorumAll) to fail with offline p2")
+	}
+
+	// ctx expiring while waiting on a blackholed minority peer must still return nil once majority synced.
+	p1Healthy := &syncHookPeer{
+		mockPeer: mockPeer{agentID: "p1"},
+		syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+			return &paxosv1.SyncResponse{AgentId: "p1"}, nil
+		},
+	}
+	p2Blackhole := &syncHookPeer{
+		mockPeer: mockPeer{agentID: "p2"},
+		syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+	cell.SetPeers([]PeerClient{p1Healthy, p2Blackhole})
+	shortCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if err := cell.SyncKeyQuorum(shortCtx, "/target", QuorumMajority); err != nil {
+		t.Fatalf("expected SyncKeyQuorum to return nil once majority synced despite ctx deadline on minority, got %v", err)
 	}
 }

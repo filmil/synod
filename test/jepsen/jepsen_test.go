@@ -430,8 +430,6 @@ func TestJepsen_AsymmetricBridgePartitionConvergence(t *testing.T) {
 // operations across all 3 nodes and verifies exact register linearizability.
 // Exposes CAS lost-update / duplicate-win bugs when concurrent proposers race.
 func TestJepsen_ConcurrentCASLinearizability(t *testing.T) {
-	requireOpenBugs(t, "https://github.com/filmil/synod/issues/119")
-
 	c := NewJepsenCluster(t, ClusterOptions{
 		NumNodes:     3,
 		EnableMTLS:   false,

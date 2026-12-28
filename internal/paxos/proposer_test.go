@@ -366,3 +366,65 @@ func TestProposer_QuorumAllBlackholeBounded(t *testing.T) {
 		t.Fatalf("QuorumAll failed to respect shorter ctx deadline: %v", elapsed)
 	}
 }
+
+func TestProposer_EarlyUnreachableQuorumExits(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	acceptor := NewAcceptor("proposer-agent", nil, store)
+	bh := &blackholePeer{mockPeer: mockPeer{agentID: "bh-1"}}
+
+	// Phase 1 early exit: QuorumAll with one immediate error + one blackholed peer.
+	p1 := NewProposer("proposer-agent", nil, []PeerClient{&mockPeer{agentID: "fail-1", err: context.Canceled}, bh}, acceptor)
+	start := time.Now()
+	if _, err := p1.Propose(context.Background(), "/early/p1", []byte("v"), QuorumAll); err == nil {
+		t.Fatalf("expected Phase 1 failure")
+	}
+	if elapsed := time.Since(start); elapsed > 400*time.Millisecond {
+		t.Fatalf("sendPrepare waited instead of exiting on unreachable quorum: %v", elapsed)
+	}
+
+	// Phase 2 early exit: QuorumAll with one immediate Accept rejection + one blackholed peer.
+	p2 := NewProposer("proposer-agent", nil, []PeerClient{
+		&mockPeer{agentID: "rej-1", acceptResp: &paxosv1.AcceptedResponse{AgentId: "rej-1", Accepted: false}},
+		bh,
+	}, acceptor)
+	// sendPrepare blocks on bh in QuorumAll, so exercise sendAccept directly.
+	start = time.Now()
+	accepts, _ := p2.sendAccept(context.Background(), p2.peers, "/early/p2", &paxosv1.ProposalID{Number: 1, AgentId: "proposer-agent"}, []byte("v"), "n1", 3)
+	if len(accepts) >= 3 {
+		t.Fatalf("expected Phase 2 not to reach quorum, got %d", len(accepts))
+	}
+	if elapsed := time.Since(start); elapsed > 400*time.Millisecond {
+		t.Fatalf("sendAccept waited instead of exiting on unreachable quorum: %v", elapsed)
+	}
+
+	// Pre-loop unreachable quorum: local acceptor already rejects under QuorumAll,
+	// so neither sendPrepare nor sendAccept should dispatch RPCs to bh.
+	if err := store.SetPromisedID("/early/preloop", &paxosv1.ProposalID{Number: 99, AgentId: "high"}); err != nil {
+		t.Fatalf("SetPromisedID: %v", err)
+	}
+	countedBH := &hookPeer{
+		mockPeer: mockPeer{agentID: "bh-counted"},
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			t.Errorf("sendPrepare unexpectedly called peer when quorum was already unreachable")
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+		acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+			t.Errorf("sendAccept unexpectedly called peer when quorum was already unreachable")
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+	p3 := NewProposer("proposer-agent", nil, []PeerClient{countedBH}, acceptor)
+	if _, err := p3.Propose(context.Background(), "/early/preloop", []byte("v"), QuorumAll); err == nil {
+		t.Fatalf("expected pre-loop Phase 1 rejection")
+	}
+	if acc, _ := p3.sendAccept(context.Background(), p3.peers, "/early/preloop", &paxosv1.ProposalID{Number: 1, AgentId: "proposer-agent"}, []byte("v"), "n2", 2); len(acc) != 0 {
+		t.Fatalf("expected 0 accepts on pre-loop rejection, got %d", len(acc))
+	}
+}
