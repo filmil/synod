@@ -78,7 +78,7 @@ func (p *Proposer) proposeTracked(ctx context.Context, key string, proposed []by
 	required := requiredWithPeers(peers, qt)
 
 	// Phase 1: Prepare
-	promises, rejections := p.sendPrepare(ctx, peers, key, proposalID, nonce, required)
+	promises, rejections, _ := p.sendPrepare(ctx, peers, key, proposalID, nonce, required)
 
 	// Fast-forward our proposal number to be strictly greater than any promised number we saw
 	var highestPromised uint64
@@ -119,7 +119,7 @@ func (p *Proposer) proposeTracked(ctx context.Context, key string, proposed []by
 	sentOwn := isOwn != nil && isOwn(value)
 
 	// Phase 2: Accept
-	accepts, acceptRejections := p.sendAccept(ctx, peers, key, proposalID, value, nonce, required)
+	accepts, acceptRejections, _ := p.sendAccept(ctx, peers, key, proposalID, value, nonce, required)
 
 	highestPromised = 0
 	for _, resp := range accepts {
@@ -157,7 +157,7 @@ func (p *Proposer) resolveSlot(ctx context.Context, key string, qt QuorumType) (
 		}
 	}
 
-	for attempt := 0; attempt < maxAttempts; attempt++ {
+	for attempt := 0; ; attempt++ {
 		if ctx.Err() != nil {
 			return false, nil, ctx.Err()
 		}
@@ -173,7 +173,7 @@ func (p *Proposer) resolveSlot(ctx context.Context, key string, qt QuorumType) (
 		nonce := uuid.New().String()
 		required := requiredWithPeers(peers, qt)
 
-		promises, rejections := p.sendPrepare(ctx, peers, key, proposalID, nonce, required)
+		promises, rejections, errCount := p.sendPrepare(ctx, peers, key, proposalID, nonce, required)
 		var highestPromised uint64
 		for _, resp := range promises {
 			if resp.HighestPromisedId != nil && resp.HighestPromisedId.Number > highestPromised {
@@ -188,7 +188,10 @@ func (p *Proposer) resolveSlot(ctx context.Context, key string, qt QuorumType) (
 		p.fastForwardNextNum(highestPromised, "resolve promises")
 
 		if len(promises) < required {
-			if len(rejections) > 0 && attempt < maxAttempts-1 {
+			if ctx.Err() != nil {
+				return false, nil, ctx.Err()
+			}
+			if len(rejections) > 0 && len(peers)+1-errCount >= required && attempt < maxAttempts-1 {
 				if err := sleepJitter(); err != nil {
 					return false, nil, err
 				}
@@ -209,7 +212,7 @@ func (p *Proposer) resolveSlot(ctx context.Context, key string, qt QuorumType) (
 			return false, nil, nil
 		}
 
-		accepts, acceptRejections := p.sendAccept(ctx, peers, key, proposalID, highestVal, nonce, required)
+		accepts, acceptRejections, accErrCount := p.sendAccept(ctx, peers, key, proposalID, highestVal, nonce, required)
 		highestPromised = 0
 		for _, resp := range accepts {
 			if resp.HighestPromisedId != nil && resp.HighestPromisedId.Number > highestPromised {
@@ -224,7 +227,10 @@ func (p *Proposer) resolveSlot(ctx context.Context, key string, qt QuorumType) (
 		p.fastForwardNextNum(highestPromised, "resolve accept rejections")
 
 		if len(accepts) < required {
-			if len(acceptRejections) > 0 && attempt < maxAttempts-1 {
+			if ctx.Err() != nil {
+				return false, nil, ctx.Err()
+			}
+			if len(acceptRejections) > 0 && len(peers)+1-accErrCount >= required && attempt < maxAttempts-1 {
 				if err := sleepJitter(); err != nil {
 					return false, nil, err
 				}
@@ -234,7 +240,6 @@ func (p *Proposer) resolveSlot(ctx context.Context, key string, qt QuorumType) (
 		}
 		return true, highestVal, nil
 	}
-	return false, nil, fmt.Errorf("failed to resolve slot %s after %d attempts", key, maxAttempts)
 }
 
 func (p *Proposer) fastForwardNextNum(highestPromised uint64, phase string) {
@@ -274,12 +279,13 @@ func (p *Proposer) quorum() int {
 
 const maxPaxosRoundTimeout = 1500 * time.Millisecond
 
-func (p *Proposer) sendPrepare(ctx context.Context, peers []PeerClient, key string, id *paxosv1.ProposalID, nonce string, required int) ([]*paxosv1.PromiseResponse, []*paxosv1.PromiseResponse) {
+func (p *Proposer) sendPrepare(ctx context.Context, peers []PeerClient, key string, id *paxosv1.ProposalID, nonce string, required int) ([]*paxosv1.PromiseResponse, []*paxosv1.PromiseResponse, int) {
 	if ctx.Err() != nil {
-		return nil, nil
+		return nil, nil, 0
 	}
 	var promises []*paxosv1.PromiseResponse
 	var rejections []*paxosv1.PromiseResponse
+	errCount := 0
 
 	req := &paxosv1.PrepareRequest{
 		AgentId:    p.agentID,
@@ -298,12 +304,14 @@ func (p *Proposer) sendPrepare(ctx context.Context, peers []PeerClient, key stri
 		} else {
 			rejections = append(rejections, resp)
 		}
+	} else {
+		errCount++
 	}
 	if len(promises) >= required || len(peers) == 0 {
-		return promises, rejections
+		return promises, rejections, errCount
 	}
 	if len(promises)+len(peers) < required {
-		return promises, rejections
+		return promises, rejections, errCount
 	}
 
 	rpcCtx, cancel := context.WithTimeout(ctx, maxPaxosRoundTimeout)
@@ -331,28 +339,31 @@ func (p *Proposer) sendPrepare(ctx context.Context, peers []PeerClient, key stri
 				if res.resp.Promised {
 					promises = append(promises, res.resp)
 					if len(promises) >= required {
-						return promises, rejections
+						return promises, rejections, errCount
 					}
 				} else {
 					rejections = append(rejections, res.resp)
 				}
+			} else {
+				errCount++
 			}
 			if len(promises)+remaining-1 < required {
-				return promises, rejections
+				return promises, rejections, errCount
 			}
 		case <-rpcCtx.Done():
-			return promises, rejections
+			return promises, rejections, errCount
 		}
 	}
-	return promises, rejections
+	return promises, rejections, errCount
 }
 
-func (p *Proposer) sendAccept(ctx context.Context, peers []PeerClient, key string, id *paxosv1.ProposalID, value []byte, nonce string, required int) ([]*paxosv1.AcceptedResponse, []*paxosv1.AcceptedResponse) {
+func (p *Proposer) sendAccept(ctx context.Context, peers []PeerClient, key string, id *paxosv1.ProposalID, value []byte, nonce string, required int) ([]*paxosv1.AcceptedResponse, []*paxosv1.AcceptedResponse, int) {
 	if ctx.Err() != nil {
-		return nil, nil
+		return nil, nil, 0
 	}
 	var accepts []*paxosv1.AcceptedResponse
 	var rejections []*paxosv1.AcceptedResponse
+	errCount := 0
 
 	req := &paxosv1.AcceptRequest{
 		AgentId:    p.agentID,
@@ -372,12 +383,14 @@ func (p *Proposer) sendAccept(ctx context.Context, peers []PeerClient, key strin
 		} else {
 			rejections = append(rejections, resp)
 		}
+	} else {
+		errCount++
 	}
 	if len(accepts) >= required || len(peers) == 0 {
-		return accepts, rejections
+		return accepts, rejections, errCount
 	}
 	if len(accepts)+len(peers) < required {
-		return accepts, rejections
+		return accepts, rejections, errCount
 	}
 
 	// Do not cancel remaining healthy Accept RPCs immediately on reaching quorum;
@@ -429,21 +442,23 @@ func (p *Proposer) sendAccept(ctx context.Context, peers []PeerClient, key strin
 								}
 							}(left)
 						}
-						return accepts, rejections
+						return accepts, rejections, errCount
 					}
 				} else {
 					rejections = append(rejections, res.resp)
 				}
+			} else {
+				errCount++
 			}
 			if len(accepts)+remaining-1 < required {
 				drained = true
-				return accepts, rejections
+				return accepts, rejections, errCount
 			}
 		case <-rpcCtx.Done():
 			drained = true
-			return accepts, rejections
+			return accepts, rejections, errCount
 		}
 	}
 	drained = true
-	return accepts, rejections
+	return accepts, rejections, errCount
 }

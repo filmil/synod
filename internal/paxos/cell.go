@@ -440,28 +440,29 @@ func (c *Cell) ResolveSlot(ctx context.Context, key string, targetVersion uint64
 //   - qt: quorum requirement for discovering and finishing accepted slots.
 //
 // Returns the local committed version after repair, or the last committed
-// version together with an error if validation, quorum, or storage fails.
+// version observed together with an error if validation, quorum, storage, or
+// the 32-slot repair cap is hit before finding an undecided slot.
 func (c *Cell) ReadRepair(ctx context.Context, key string, qt QuorumType) (uint64, error) {
 	if err := state.ValidateKey(key); err != nil {
 		return 0, backoff.Permanent(err)
 	}
 	const maxReadRepairSlots = 32
-	var version uint64
+	var lastVersion uint64
 	for step := 0; step < maxReadRepairSlots; step++ {
-		var err error
-		_, _, version, _, err = c.store.GetKVEntry(key)
+		_, _, version, _, err := c.store.GetKVEntry(key)
 		if err != nil {
-			return 0, fmt.Errorf("failed to read KV entry for %s: %w", key, err)
+			return lastVersion, fmt.Errorf("failed to read KV entry for %s: %w", key, err)
 		}
+		lastVersion = version
 		if version == math.MaxUint64 {
 			return version, nil
 		}
 		decided, chosenRaw, err := c.proposer.resolveSlot(ctx, fmt.Sprintf("%s@%d", key, version+1), qt)
 		if err != nil {
-			return version, err
+			return lastVersion, err
 		}
 		if !decided {
-			return version, nil
+			return lastVersion, nil
 		}
 		_, chosenPayload := unwrapSlotValue(chosenRaw)
 		valType := "data"
@@ -469,14 +470,11 @@ func (c *Cell) ReadRepair(ctx context.Context, key string, qt QuorumType) (uint6
 			valType = "membership"
 		}
 		if err := c.store.CommitKV(key, chosenPayload, valType, version+1); err != nil {
-			return version, fmt.Errorf("failed to commit repaired kv %s@%d: %w", key, version+1, err)
+			return lastVersion, fmt.Errorf("failed to commit repaired kv %s@%d: %w", key, version+1, err)
 		}
+		lastVersion = version + 1
 	}
-	_, _, version, _, err := c.store.GetKVEntry(key)
-	if err != nil {
-		return 0, fmt.Errorf("failed to read repaired KV entry for %s: %w", key, err)
-	}
-	return version, nil
+	return lastVersion, fmt.Errorf("read repair exceeded %d slots for %s", maxReadRepairSlots, key)
 }
 
 // VerifyAcceptedSlotQuorum checks whether a qt quorum agrees that expectedVal
@@ -486,22 +484,30 @@ func (c *Cell) ReadRepair(ctx context.Context, key string, qt QuorumType) (uint6
 // Parameters:
 //   - ctx: context bounding quorum Prepare/Accept RPCs.
 //   - key: validated absolute Unix-style key path.
-//   - version: consensus slot version to verify; version 0 returns false.
+//   - version: consensus slot version to verify; version 0 returns (false, nil).
 //   - expectedVal: expected unwrapped payload bytes at key@version.
 //   - qt: quorum requirement for verification.
 //
-// Returns true only when a qt quorum confirmed the decided unwrapped payload
-// at key@version equals expectedVal.
-func (c *Cell) VerifyAcceptedSlotQuorum(ctx context.Context, key string, version uint64, expectedVal []byte, qt QuorumType) bool {
-	if version == 0 || state.ValidateKey(key) != nil {
-		return false
+// Returns (true, nil) when a qt quorum confirmed the decided unwrapped payload
+// at key@version equals expectedVal, (false, nil) when the slot is version 0,
+// undecided, or decided with a different value, or (false, err) when key
+// validation, context, or consensus quorum failed.
+func (c *Cell) VerifyAcceptedSlotQuorum(ctx context.Context, key string, version uint64, expectedVal []byte, qt QuorumType) (bool, error) {
+	if err := state.ValidateKey(key); err != nil {
+		return false, backoff.Permanent(err)
+	}
+	if version == 0 {
+		return false, nil
 	}
 	decided, chosenRaw, err := c.proposer.resolveSlot(ctx, fmt.Sprintf("%s@%d", key, version), qt)
-	if err != nil || !decided {
-		return false
+	if err != nil {
+		return false, err
+	}
+	if !decided {
+		return false, nil
 	}
 	_, chosenPayload := unwrapSlotValue(chosenRaw)
-	return bytes.Equal(chosenPayload, expectedVal)
+	return bytes.Equal(chosenPayload, expectedVal), nil
 }
 
 // Propose attempts to reach consensus on updating a key with a new value using the

@@ -58,8 +58,10 @@ func (a *UserAPI) Read(ctx context.Context, key string, quorum paxosv1.ReadQuoru
 		return nil, fmt.Errorf("unknown read quorum: %v", quorum)
 	}
 
-	// Probe with QuorumMajority so a single blackholed minority peer cannot
-	// stall discovery of already-accepted slots during READ_QUORUM_ALL.
+	// Probe with QuorumMajority to finish any majority-accepted slot before
+	// comparing peer kv_store entries (READ_QUORUM_ALL still requires all nodes
+	// to respond or verify below).
+	_, _, startVer, _, _ := a.cell.GetStore().GetKVEntry(key)
 	if _, err := a.cell.ReadRepair(ctx, key, paxos.QuorumMajority); err != nil {
 		return nil, fmt.Errorf("failed to repair key %s for quorum read: %w", key, err)
 	}
@@ -83,7 +85,7 @@ func (a *UserAPI) Read(ctx context.Context, key string, quorum paxosv1.ReadQuoru
 	laggingCount := 0
 	conflictCount := 0
 	if matchCount < required {
-		rpcCtx, cancel := context.WithTimeout(ctx, 600*time.Millisecond)
+		rpcCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 		defer cancel()
 
 		type readResult struct {
@@ -118,15 +120,24 @@ func (a *UserAPI) Read(ctx context.Context, key string, quorum paxosv1.ReadQuoru
 				remaining = 1
 				continue
 			}
-			if matchCount >= required || matchCount+laggingCount+remaining-1 < required || (conflictCount > 0 && matchCount+remaining-1 < required) {
+			if matchCount >= required || (conflictCount == 0 && matchCount+laggingCount >= required) || matchCount+laggingCount+remaining-1 < required {
 				break
 			}
 		}
 	}
 
-	if matchCount < required && conflictCount == 0 && laggingCount > 0 && version > 0 && matchCount+laggingCount >= required {
-		if a.cell.VerifyAcceptedSlotQuorum(ctx, key, version, val, verifyQT) {
+	if matchCount < required && laggingCount > 0 && version > 0 && matchCount+laggingCount >= required {
+		if quorum == paxosv1.ReadQuorum_READ_QUORUM_MAJORITY && version > startVer {
+			// ReadRepair already drove key@version to QuorumMajority in this call.
 			matchCount = required
+		} else {
+			ok, vErr := a.cell.VerifyAcceptedSlotQuorum(ctx, key, version, val, verifyQT)
+			if vErr != nil {
+				return nil, fmt.Errorf("failed to verify accepted slot %s@%d for quorum read: %w", key, version, vErr)
+			}
+			if ok {
+				matchCount = required
+			}
 		}
 	}
 

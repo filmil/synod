@@ -394,7 +394,7 @@ func TestProposer_EarlyUnreachableQuorumExits(t *testing.T) {
 	}, acceptor)
 	// sendPrepare blocks on bh in QuorumAll, so exercise sendAccept directly.
 	start = time.Now()
-	accepts, _ := p2.sendAccept(context.Background(), p2.peers, "/early/p2", &paxosv1.ProposalID{Number: 1, AgentId: "proposer-agent"}, []byte("v"), "n1", 3)
+	accepts, _, _ := p2.sendAccept(context.Background(), p2.peers, "/early/p2", &paxosv1.ProposalID{Number: 1, AgentId: "proposer-agent"}, []byte("v"), "n1", 3)
 	if len(accepts) >= 3 {
 		t.Fatalf("expected Phase 2 not to reach quorum, got %d", len(accepts))
 	}
@@ -424,7 +424,7 @@ func TestProposer_EarlyUnreachableQuorumExits(t *testing.T) {
 	if _, err := p3.Propose(context.Background(), "/early/preloop", []byte("v"), QuorumAll); err == nil {
 		t.Fatalf("expected pre-loop Phase 1 rejection")
 	}
-	if acc, _ := p3.sendAccept(context.Background(), p3.peers, "/early/preloop", &paxosv1.ProposalID{Number: 1, AgentId: "proposer-agent"}, []byte("v"), "n2", 2); len(acc) != 0 {
+	if acc, _, _ := p3.sendAccept(context.Background(), p3.peers, "/early/preloop", &paxosv1.ProposalID{Number: 1, AgentId: "proposer-agent"}, []byte("v"), "n2", 2); len(acc) != 0 {
 		t.Fatalf("expected 0 accepts on pre-loop rejection, got %d", len(acc))
 	}
 }
