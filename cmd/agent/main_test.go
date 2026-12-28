@@ -10,15 +10,18 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"math/big"
 	"net"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/filmil/synod/internal/constants"
 	"github.com/filmil/synod/internal/paxos"
 	"github.com/filmil/synod/internal/server"
 	"github.com/filmil/synod/internal/state"
@@ -95,8 +98,14 @@ func generateTestMTLS(t *testing.T) (*tls.Config, *tls.Config) {
 	return srvTLS, cliTLS
 }
 
-func TestDialJoinPeer_MTLS(t *testing.T) {
+func TestConnectJoinPeer_MTLS(t *testing.T) {
 	srvTLS, cliTLS := generateTestMTLS(t)
+	if srvTLS.MinVersion != tls.VersionTLS13 || cliTLS.MinVersion != tls.VersionTLS13 {
+		t.Fatalf("expected TLS 1.3 MinVersion, got srv=%x cli=%x", srvTLS.MinVersion, cliTLS.MinVersion)
+	}
+	if srvTLS.ClientAuth != tls.RequireAndVerifyClientCert {
+		t.Fatalf("expected RequireAndVerifyClientCert, got %v", srvTLS.ClientAuth)
+	}
 
 	store, err := state.NewStore(t.TempDir())
 	if err != nil {
@@ -112,6 +121,17 @@ func TestDialJoinPeer_MTLS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetIdentity: %v", err)
 	}
+	seedPeers := map[string]state.PeerInfo{
+		agentID: {ShortName: "Alpha", GRPCAddr: "127.0.0.1:50001", HTTPURL: "http://127.0.0.1:8081"},
+	}
+	rawPeers, err := json.Marshal(seedPeers)
+	if err != nil {
+		t.Fatalf("marshal peers: %v", err)
+	}
+	if err := store.CommitKV(constants.PeersKey, rawPeers, "membership", 1); err != nil {
+		t.Fatalf("CommitKV peers: %v", err)
+	}
+
 	acceptor := paxos.NewAcceptor(agentID, ident, store)
 	cell := paxos.NewCell(agentID, store, ident, acceptor, nil, "127.0.0.1:0", "http://127.0.0.1:0")
 	srv := server.NewPaxosServer(agentID, ident, store, acceptor, cell)
@@ -120,33 +140,42 @@ func TestDialJoinPeer_MTLS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	defer lis.Close()
+	addr := lis.Addr().String()
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	srvErr := make(chan error, 1)
 	go func() {
-		_ = server.RunGRPCServerWithOptions(ctx, lis, srv, grpc.Creds(credentials.NewTLS(srvTLS)))
+		srvErr <- server.RunGRPCServerWithOptions(ctx, lis, srv, grpc.Creds(credentials.NewTLS(srvTLS)))
+	}()
+	defer func() {
+		cancel()
+		if err := <-srvErr; err != nil && !strings.Contains(err.Error(), "closed network connection") {
+			t.Errorf("unexpected gRPC server exit error: %v", err)
+		}
 	}()
 
-	// Dialing with mTLS credentials succeeds.
-	mtlsCli, err := dialJoinPeer("temp-peer", lis.Addr().String(), cliTLS)
-	if err != nil {
-		t.Fatalf("dialJoinPeer with mTLS failed: %v", err)
+	// --peer path over TLS 1.3 mTLS fetches existing peers.
+	activeAddr, peerCli, peers, err := connectJoinPeer(addr, "", "127.0.0.1:0", ident, cliTLS)
+	if err != nil || peerCli == nil {
+		t.Fatalf("connectJoinPeer(--peer) failed: cli=%v err=%v", peerCli, err)
 	}
-	defer mtlsCli.Close()
-
-	pingCtx, pingCancel := context.WithTimeout(ctx, 3*time.Second)
-	defer pingCancel()
-	resp, err := mtlsCli.Ping(pingCtx, &paxosv1.PingRequest{AgentId: "probe", Nonce: "n1"})
-	if err != nil {
-		t.Fatalf("Ping over mTLS join client failed: %v", err)
-	}
-	if resp.GetAgentId() != agentID {
-		t.Fatalf("Ping AgentId = %q, want %q", resp.GetAgentId(), agentID)
+	peerCli.Close()
+	if activeAddr != addr || len(peers) != 1 || peers[agentID].ShortName != "Alpha" {
+		t.Fatalf("connectJoinPeer(--peer) got addr=%q peers=%+v", activeAddr, peers)
 	}
 
-	// Dialing in plaintext against an mTLS-only listener fails.
-	plainCli, err := dialJoinPeer("temp-peer", lis.Addr().String(), nil)
+	// --static_peers path over TLS 1.3 mTLS discovers the quorum and fetches existing peers.
+	staticAddr, staticCli, staticPeersMap, err := connectJoinPeer("", "127.0.0.1:0,"+addr, "127.0.0.1:0", ident, cliTLS)
+	if err != nil || staticCli == nil {
+		t.Fatalf("connectJoinPeer(--static_peers) failed: cli=%v err=%v", staticCli, err)
+	}
+	staticCli.Close()
+	if staticAddr != addr || len(staticPeersMap) != 1 || staticPeersMap[agentID].ShortName != "Alpha" {
+		t.Fatalf("connectJoinPeer(--static_peers) got addr=%q peers=%+v", staticAddr, staticPeersMap)
+	}
+
+	// Plaintext dial against mTLS-only listener fails with a transport error (not deadline expiry).
+	plainCli, err := dialJoinPeer("temp-peer", addr, nil)
 	if err != nil {
 		t.Fatalf("dialJoinPeer plaintext create failed: %v", err)
 	}
@@ -155,6 +184,32 @@ func TestDialJoinPeer_MTLS(t *testing.T) {
 	defer failCancel()
 	if _, err := plainCli.Ping(failCtx, &paxosv1.PingRequest{AgentId: "probe", Nonce: "n2"}); err == nil {
 		t.Fatalf("expected plaintext Ping to fail against mTLS-only listener")
+	} else if failCtx.Err() != nil {
+		t.Fatalf("expected immediate transport rejection for plaintext client, got context error: %v (rpc err=%v)", failCtx.Err(), err)
+	}
+
+	// TLS client without a client certificate is rejected by mTLS server.
+	noCertTLS := &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		RootCAs:    cliTLS.RootCAs,
+	}
+	noCertCli, err := dialJoinPeer("temp-peer", addr, noCertTLS)
+	if err != nil {
+		t.Fatalf("dialJoinPeer no-cert create failed: %v", err)
+	}
+	defer noCertCli.Close()
+	ncCtx, ncCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer ncCancel()
+	if _, err := noCertCli.Ping(ncCtx, &paxosv1.PingRequest{AgentId: "probe", Nonce: "n3"}); err == nil {
+		t.Fatalf("expected client without certificate to be rejected by mTLS listener")
+	} else if ncCtx.Err() != nil {
+		t.Fatalf("expected immediate TLS rejection for missing client cert, got context error: %v (rpc err=%v)", ncCtx.Err(), err)
+	}
+
+	// buildSelfInfo populates both gRPC and HTTP endpoints along with certificate.
+	info := buildSelfInfo("Beta", "127.0.0.1:50051", "http://127.0.0.1:8080", ident)
+	if info.ShortName != "Beta" || info.GRPCAddr != "127.0.0.1:50051" || info.HTTPURL != "http://127.0.0.1:8080" || len(info.Certificate) == 0 {
+		t.Fatalf("buildSelfInfo returned incomplete PeerInfo: %+v", info)
 	}
 }
 
@@ -164,19 +219,32 @@ func TestParseStaticPeers(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("parseStaticPeers = %v, want %v", got, want)
 	}
+	if empty := parseStaticPeers("  , , ", "127.0.0.1:5002"); len(empty) != 0 {
+		t.Fatalf("expected empty slice for whitespace-only input, got %v", empty)
+	}
+	if onlySelf := parseStaticPeers("127.0.0.1:5002", "127.0.0.1:5002"); len(onlySelf) != 0 {
+		t.Fatalf("expected empty slice when only self is listed, got %v", onlySelf)
+	}
 }
 
 func TestResolveShortName(t *testing.T) {
 	peers := map[string]state.PeerInfo{
 		"other": {ShortName: "Alice"},
+		"self":  {ShortName: "SelfName"},
 	}
 	if got := resolveShortName("self", "Bob", peers); got != "Bob" {
 		t.Fatalf("expected unused name Bob to be preserved, got %q", got)
+	}
+	if got := resolveShortName("self", "SelfName", peers); got != "SelfName" {
+		t.Fatalf("expected self's own existing name to be preserved, got %q", got)
 	}
 	if got := resolveShortName("self", "Alice", peers); got == "Alice" || got == "" || got == "PendingName" {
 		t.Fatalf("expected colliding name Alice to be replaced, got %q", got)
 	}
 	if got := resolveShortName("self", "PendingName", peers); got == "" || got == "PendingName" || got == "Alice" {
 		t.Fatalf("expected PendingName to be resolved to a unique name, got %q", got)
+	}
+	if got := resolveShortName("self", "", peers); got == "" || got == "PendingName" || got == "Alice" {
+		t.Fatalf("expected empty name to be resolved to a unique name, got %q", got)
 	}
 }

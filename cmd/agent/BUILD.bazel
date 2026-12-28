@@ -34,6 +34,7 @@ go_test(
     srcs = ["main_test.go"],
     embed = [":agent_lib"],
     deps = [
+        "//internal/constants",
         "//internal/paxos",
         "//internal/server",
         "//internal/state",

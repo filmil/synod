@@ -966,7 +966,7 @@ func TestJepsen_MinorityBlackholeDoesNotStallMajorityQuorum(t *testing.T) {
 // `//cmd/agent` OS subprocesses configured with TLS 1.3 mTLS (`--tls_cert`,
 // `--tls_key`, `--tls_ca`) and `--peer`, verifying that node 2 joins node 1 over
 // mTLS and that node 1's bootstrap `/_internal/peers` record advertises its real
-// gRPC host:port.
+// gRPC host:port and HTTP URL.
 func TestJepsen_AgentSubprocessMTLSJoinAndBootstrapEndpoints(t *testing.T) {
 	agentBin := resolveAgentBinary(t)
 	mtls := GenerateMTLSBundle(t)
@@ -1050,7 +1050,9 @@ func TestJepsen_AgentSubprocessMTLSJoinAndBootstrapEndpoints(t *testing.T) {
 		rCancel()
 		if err == nil && len(kv.GetValue()) > 0 {
 			lastVal = string(kv.GetValue())
-			if strings.Count(lastVal, `"grpc_addr"`) >= 2 && !strings.Contains(lastVal, `"grpc_addr":""`) {
+			if strings.Count(lastVal, `"grpc_addr"`) >= 2 &&
+				!strings.Contains(lastVal, `"grpc_addr":""`) &&
+				!strings.Contains(lastVal, `"http_url":""`) {
 				joined = true
 				break
 			}
