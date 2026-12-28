@@ -3,6 +3,7 @@
 package userapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -53,16 +54,26 @@ func (a *UserAPI) readLockValue(ctx context.Context, lockPath string) ([]byte, e
 }
 
 func validateLockDuration(durationMs int64) (time.Duration, error) {
-	if durationMs <= 0 || durationMs > math.MaxInt64/int64(time.Millisecond) {
+	if durationMs <= 0 {
 		return 0, fmt.Errorf("duration_ms must be a positive millisecond duration")
+	}
+	remainingNs := math.MaxInt64 - time.Now().UnixNano()
+	if remainingNs <= 0 || durationMs > remainingNs/int64(time.Millisecond) {
+		return 0, fmt.Errorf("duration_ms exceeds representable lease expiry")
 	}
 	return time.Duration(durationMs) * time.Millisecond, nil
 }
 
+type acquiredLockEntry struct {
+	path        string
+	expectedVal []byte
+}
+
 // AcquireLock attempts to acquire locks for all lockable segments in a key path.
 // If acquiring any inner segment fails or is contended, any outer segments newly
-// acquired by this call are rolled back in reverse order without releasing
-// pre-existing outer locks already owned by this agent.
+// acquired (or whose writes were uncertain) by this call are rolled back in
+// reverse order only if their stored value still matches the lease written by
+// this call, without releasing pre-existing outer locks or concurrent renewals.
 func (a *UserAPI) AcquireLock(ctx context.Context, req *paxosv1.AcquireLockRequest) (*paxosv1.AcquireLockResponse, error) {
 	duration, err := validateLockDuration(req.DurationMs)
 	if err != nil {
@@ -82,40 +93,43 @@ func (a *UserAPI) AcquireLock(ctx context.Context, req *paxosv1.AcquireLockReque
 		return nil, fmt.Errorf("failed to get agent ID: %w", err)
 	}
 
-	// Acquire locks sequentially and record only segments newly acquired here.
-	var newlyAcquired []string
+	// Acquire locks sequentially and record exact bytes for newly acquired or uncertain segments.
+	var newlyAcquired []acquiredLockEntry
 	for _, lockPath := range lockPaths {
-		acquired, isNew, uncertain, err := a.acquireSingleLock(ctx, lockPath, agentID, duration)
+		acquired, isNew, uncertain, writtenVal, reason, err := a.acquireSingleLock(ctx, lockPath, agentID, duration)
 		if err != nil {
-			if uncertain {
-				newlyAcquired = append(newlyAcquired, lockPath)
+			if uncertain && len(writtenVal) > 0 {
+				newlyAcquired = append(newlyAcquired, acquiredLockEntry{path: lockPath, expectedVal: writtenVal})
 			}
-			a.rollbackAcquiredLocks(ctx, agentID, newlyAcquired)
+			a.rollbackAcquiredLocks(ctx, newlyAcquired)
 			return nil, fmt.Errorf("failed to acquire lock at %s: %w", lockPath, err)
 		}
 		if !acquired {
-			if uncertain {
-				newlyAcquired = append(newlyAcquired, lockPath)
+			if uncertain && len(writtenVal) > 0 {
+				newlyAcquired = append(newlyAcquired, acquiredLockEntry{path: lockPath, expectedVal: writtenVal})
 			}
-			a.rollbackAcquiredLocks(ctx, agentID, newlyAcquired)
-			return &paxosv1.AcquireLockResponse{Success: false, Message: fmt.Sprintf("lock at %s is held by another agent", lockPath)}, nil
+			a.rollbackAcquiredLocks(ctx, newlyAcquired)
+			if reason == "" {
+				reason = fmt.Sprintf("lock at %s is held by another agent", lockPath)
+			}
+			return &paxosv1.AcquireLockResponse{Success: false, Message: reason}, nil
 		}
 		if isNew {
-			newlyAcquired = append(newlyAcquired, lockPath)
+			newlyAcquired = append(newlyAcquired, acquiredLockEntry{path: lockPath, expectedVal: writtenVal})
 		}
 	}
 
 	return &paxosv1.AcquireLockResponse{Success: true, Message: "Locks acquired"}, nil
 }
 
-func (a *UserAPI) acquireSingleLock(ctx context.Context, lockPath, agentID string, duration time.Duration) (acquired bool, newlyAcquired bool, uncertain bool, err error) {
+func (a *UserAPI) acquireSingleLock(ctx context.Context, lockPath, agentID string, duration time.Duration) (acquired bool, newlyAcquired bool, uncertain bool, writtenVal []byte, reason string, err error) {
 	val, err := a.readLockValue(ctx, lockPath)
 	if err != nil {
-		return false, false, false, fmt.Errorf("failed to read lock path %s: %w", lockPath, err)
+		return false, false, false, nil, "", fmt.Errorf("failed to read lock path %s: %w", lockPath, err)
 	}
 
 	now := time.Now().UnixNano()
-	expiresAt := time.Now().Add(duration).UnixNano()
+	expiresAt := now + int64(duration)
 	wasActiveOwner := false
 
 	if len(val) > 0 {
@@ -123,14 +137,16 @@ func (a *UserAPI) acquireSingleLock(ctx context.Context, lockPath, agentID strin
 		if err := json.Unmarshal(val, &currentLock); err == nil {
 			// Check if lock is active and held by someone else.
 			if currentLock.AgentID != agentID && currentLock.ExpiresAt > now {
-				return false, false, false, nil
+				return false, false, false, nil, "", nil
 			}
 			if currentLock.AgentID == agentID && currentLock.ExpiresAt > now {
-				wasActiveOwner = true
-				// Never shorten an existing outer lease during a nested acquire.
-				if currentLock.ExpiresAt > expiresAt {
-					expiresAt = currentLock.ExpiresAt
+				// Avoid a redundant CAS (and spurious contention with concurrent
+				// RenewLock/AcquireLock on the same agent) if our active lease
+				// already covers expiresAt.
+				if currentLock.ExpiresAt >= expiresAt {
+					return true, false, false, nil, "", nil
 				}
+				wasActiveOwner = true
 			}
 		}
 	}
@@ -145,53 +161,65 @@ func (a *UserAPI) acquireSingleLock(ctx context.Context, lockPath, agentID strin
 	// Note: CheckLocks excludes lockPath itself when mutating a _lockable key.
 	resp, err := a.CompareAndWrite(ctx, lockPath, val, newVal, paxos.QuorumMajority)
 	if err != nil {
-		return false, false, !wasActiveOwner, err
+		if wasActiveOwner {
+			return false, false, false, nil, "", err
+		}
+		return false, false, true, newVal, "", err
 	}
 	if !resp.GetSuccess() {
 		msg := resp.GetMessage()
 		isDefiniteMismatch := strings.Contains(msg, "old value mismatch") || strings.Contains(msg, "lock check failed")
-		return false, false, !wasActiveOwner && !isDefiniteMismatch, nil
+		if wasActiveOwner || isDefiniteMismatch {
+			return false, false, false, nil, fmt.Sprintf("failed to acquire lock at %s: %s", lockPath, msg), nil
+		}
+		return false, false, true, newVal, fmt.Sprintf("failed to acquire lock at %s: %s", lockPath, msg), nil
 	}
-	return true, !wasActiveOwner, false, nil
+	return true, !wasActiveOwner, false, newVal, "", nil
 }
 
-func (a *UserAPI) rollbackAcquiredLocks(ctx context.Context, agentID string, paths []string) {
-	if len(paths) == 0 {
+func (a *UserAPI) rollbackAcquiredLocks(ctx context.Context, entries []acquiredLockEntry) {
+	if len(entries) == 0 {
 		return
 	}
 	rbCtx := ctx
-	if ctx.Err() != nil {
-		var cancel context.CancelFunc
-		rbCtx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+	var cancel context.CancelFunc
+	deadline, hasDeadline := ctx.Deadline()
+	minBudget := time.Duration(len(entries)) * 5 * time.Second
+	if ctx.Err() != nil || !hasDeadline || time.Until(deadline) < minBudget {
+		rbCtx, cancel = context.WithTimeout(context.Background(), minBudget)
 		defer cancel()
 	}
 
-	for i := len(paths) - 1; i >= 0; i-- {
-		lockPath := paths[i]
-		curVal, err := a.readLockValue(rbCtx, lockPath)
-		if err != nil || len(curVal) == 0 {
+	for i := len(entries) - 1; i >= 0; i-- {
+		entry := entries[i]
+		curVal, err := a.readLockValue(rbCtx, entry.path)
+		if err != nil {
+			glog.Warningf("UserAPI: failed to read lock at %s during rollback: %v", entry.path, err)
 			continue
 		}
-		var curLock LockData
-		if err := json.Unmarshal(curVal, &curLock); err != nil || curLock.AgentID != agentID {
+		if !bytes.Equal(curVal, entry.expectedVal) {
 			continue
 		}
 
-		resp, err := a.CompareAndWrite(rbCtx, lockPath, curVal, []byte{}, paxos.QuorumAll)
+		// Bound QuorumAll to maxPaxosRoundTimeout so an unreachable minority node
+		// cannot starve the QuorumMajority fallback or outer-path rollbacks.
+		allCtx, allCancel := context.WithTimeout(rbCtx, 1500*time.Millisecond)
+		resp, err := a.CompareAndWrite(allCtx, entry.path, curVal, []byte{}, paxos.QuorumAll)
+		allCancel()
 		if err == nil && resp.GetSuccess() {
 			continue
 		}
-		// Fall back to QuorumMajority so rollback still clears the lock if a
-		// minority node is unreachable.
-		curVal, err = a.readLockValue(rbCtx, lockPath)
-		if err != nil || len(curVal) == 0 {
+
+		curVal, err = a.readLockValue(rbCtx, entry.path)
+		if err != nil {
+			glog.Warningf("UserAPI: failed to re-read lock at %s during fallback rollback: %v", entry.path, err)
 			continue
 		}
-		if err := json.Unmarshal(curVal, &curLock); err != nil || curLock.AgentID != agentID {
+		if !bytes.Equal(curVal, entry.expectedVal) {
 			continue
 		}
-		if fbResp, fbErr := a.CompareAndWrite(rbCtx, lockPath, curVal, []byte{}, paxos.QuorumMajority); fbErr != nil || !fbResp.GetSuccess() {
-			glog.Warningf("UserAPI: failed to roll back lock at %s: err=%v msg=%s", lockPath, fbErr, fbResp.GetMessage())
+		if fbResp, fbErr := a.CompareAndWrite(rbCtx, entry.path, curVal, []byte{}, paxos.QuorumMajority); fbErr != nil || !fbResp.GetSuccess() {
+			glog.Warningf("UserAPI: failed to roll back lock at %s: err=%v msg=%s", entry.path, fbErr, fbResp.GetMessage())
 		}
 	}
 }
@@ -208,7 +236,7 @@ func (a *UserAPI) ReleaseLock(ctx context.Context, req *paxosv1.ReleaseLockReque
 		lockPath := lockPaths[i]
 		val, err := a.readLockValue(ctx, lockPath)
 		if err != nil {
-			return &paxosv1.ReleaseLockResponse{Success: false, Message: fmt.Sprintf("failed to read lock at %s: %v", lockPath, err)}, nil
+			return nil, fmt.Errorf("failed to read lock at %s: %w", lockPath, err)
 		}
 
 		if len(val) > 0 {
@@ -258,10 +286,10 @@ func (a *UserAPI) RenewLock(ctx context.Context, req *paxosv1.RenewLockRequest) 
 	for _, lockPath := range lockPaths {
 		val, err := a.readLockValue(ctx, lockPath)
 		if err != nil {
-			return &paxosv1.RenewLockResponse{Success: false, Message: fmt.Sprintf("failed to read lock at %s: %v", lockPath, err)}, nil
+			return nil, fmt.Errorf("failed to read lock at %s: %w", lockPath, err)
 		}
 		now := time.Now().UnixNano()
-		expiresAt := time.Now().Add(duration).UnixNano()
+		expiresAt := now + int64(duration)
 
 		if len(val) > 0 {
 			var currentLock LockData
@@ -306,13 +334,13 @@ func (a *UserAPI) CheckLocks(ctx context.Context, keyPath string) error {
 	if err != nil {
 		return fmt.Errorf("failed to get agent ID: %w", err)
 	}
-	now := time.Now().UnixNano()
 
 	for _, lockPath := range lockPaths {
 		val, err := a.readLockValue(ctx, lockPath)
 		if err != nil {
 			return fmt.Errorf("failed to read lock at %s: %w", lockPath, err)
 		}
+		now := time.Now().UnixNano()
 		if len(val) == 0 {
 			return fmt.Errorf("lock required at %s but is empty", lockPath)
 		}
