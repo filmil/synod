@@ -433,3 +433,54 @@ func TestCommitKV_PropagatesEmptyValueDeletion(t *testing.T) {
 		t.Fatalf("expected nil CommitKV to record deleted=true v1, got ver=%d del=%v err=%v", ver, del, err)
 	}
 }
+
+func TestSetAcceptedValue_PreservesHigherPromisedID(t *testing.T) {
+	s, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer s.Close()
+
+	key := "/p2b/slot@1"
+	high := &paxosv1.ProposalID{Number: 10, AgentId: "z"}
+	low := &paxosv1.ProposalID{Number: 2, AgentId: "a"}
+	mid := &paxosv1.ProposalID{Number: 5, AgentId: "m"}
+
+	if err := s.SetPromisedID(key, high); err != nil {
+		t.Fatalf("SetPromisedID high: %v", err)
+	}
+	// SetPromisedID with lower ID must be a no-op.
+	if err := s.SetPromisedID(key, low); err != nil {
+		t.Fatalf("SetPromisedID low: %v", err)
+	}
+	// SetAcceptedValue with lower ID must not regress promised_id below #10.
+	if err := s.SetAcceptedValue(key, low, []byte("low-val")); err != nil {
+		t.Fatalf("SetAcceptedValue low: %v", err)
+	}
+	promised, accepted, val, err := s.GetAcceptorState(key)
+	if err != nil {
+		t.Fatalf("GetAcceptorState: %v", err)
+	}
+	if promised == nil || promised.Number != 10 || promised.AgentId != "z" {
+		t.Fatalf("promised_id regressed: got %+v, want {10, z}", promised)
+	}
+	if accepted == nil || accepted.Number != 2 || string(val) != "low-val" {
+		t.Fatalf("unexpected accepted state: id=%+v val=%q", accepted, string(val))
+	}
+
+	// Higher accepted value advances accepted_id while still preserving promised_id #10.
+	if err := s.SetAcceptedValue(key, mid, []byte("mid-val")); err != nil {
+		t.Fatalf("SetAcceptedValue mid: %v", err)
+	}
+	// Stale accepted value lower than mid must not overwrite mid.
+	if err := s.SetAcceptedValue(key, low, []byte("stale-val")); err != nil {
+		t.Fatalf("SetAcceptedValue stale low: %v", err)
+	}
+	promised, accepted, val, err = s.GetAcceptorState(key)
+	if err != nil {
+		t.Fatalf("GetAcceptorState after stale: %v", err)
+	}
+	if promised.Number != 10 || accepted.Number != 5 || string(val) != "mid-val" {
+		t.Fatalf("acceptor state regressed: promised=%+v accepted=%+v val=%q", promised, accepted, string(val))
+	}
+}

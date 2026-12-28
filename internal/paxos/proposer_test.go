@@ -220,3 +220,26 @@ func TestProposer_FastForwardNextNum(t *testing.T) {
 		t.Fatalf("Expected nextNum to fast-forward to 43, got %d", p.nextNum)
 	}
 }
+
+func TestProposer_SetPeersPreservesNextNum(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	acceptor := NewAcceptor("proposer-agent", nil, store)
+	p := NewProposer("proposer-agent", nil, nil, acceptor)
+	p.fastForwardNextNum(41, "test")
+	if p.nextNum != 42 {
+		t.Fatalf("expected nextNum=42, got %d", p.nextNum)
+	}
+
+	p.SetPeers([]PeerClient{&mockPeer{agentID: "peer-1"}})
+	if p.nextNum != 42 {
+		t.Fatalf("SetPeers reset nextNum to %d, want 42", p.nextNum)
+	}
+	if len(p.peers) != 1 {
+		t.Fatalf("expected 1 peer after SetPeers, got %d", len(p.peers))
+	}
+}
