@@ -968,8 +968,6 @@ func TestJepsen_MinorityBlackholeDoesNotStallMajorityQuorum(t *testing.T) {
 // mTLS and that node 1's bootstrap `/_internal/peers` record advertises its real
 // gRPC host:port.
 func TestJepsen_AgentSubprocessMTLSJoinAndBootstrapEndpoints(t *testing.T) {
-	requireOpenBugs(t, "https://github.com/filmil/synod/issues/126")
-
 	agentBin := resolveAgentBinary(t)
 	mtls := GenerateMTLSBundle(t)
 
