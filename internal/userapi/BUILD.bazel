@@ -17,6 +17,7 @@ go_library(
         "//internal/state",
         "//proto/paxos/v1:paxosv1_go_proto",
         "@com_github_golang_glog//:glog",
+        "@com_github_google_uuid//:uuid",
     ],
 )
 

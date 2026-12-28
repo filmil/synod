@@ -287,45 +287,112 @@ func (c *Cell) SetPeers(peers []PeerClient) {
 	c.proposer.SetPeers(peers)
 }
 
+const slotEnvelopeMagic = "\x00synod-op:"
+
+func wrapSlotValue(opID string, payload []byte) []byte {
+	if opID == "" {
+		return append([]byte(nil), payload...)
+	}
+	hdr := slotEnvelopeMagic + opID + "\x00"
+	out := make([]byte, len(hdr)+len(payload))
+	copy(out, hdr)
+	copy(out[len(hdr):], payload)
+	return out
+}
+
+func unwrapSlotValue(raw []byte) (string, []byte) {
+	if !bytes.HasPrefix(raw, []byte(slotEnvelopeMagic)) {
+		return "", raw
+	}
+	rest := raw[len(slotEnvelopeMagic):]
+	sep := bytes.IndexByte(rest, 0)
+	if sep < 0 {
+		return "", raw
+	}
+	return string(rest[:sep]), rest[sep+1:]
+}
+
+// ProposeSlot runs a single Paxos consensus instance at key@targetVersion
+// carrying an internal opID envelope, commits the unwrapped payload to kv_store,
+// and reports whether this opID won the slot (without retrying at higher versions).
+func (c *Cell) ProposeSlot(ctx context.Context, key string, targetVersion uint64, opID string, value []byte, qt QuorumType) (bool, error) {
+	if err := state.ValidateKey(key); err != nil {
+		return false, err
+	}
+	if checker := c.getLockChecker(); checker != nil {
+		if err := checker(ctx, key); err != nil {
+			return false, backoff.Permanent(fmt.Errorf("write refused by lock policy: %w", err))
+		}
+	}
+
+	instanceKey := fmt.Sprintf("%s@%d", key, targetVersion)
+	glog.Infof("Cell(%s): Proposing slot %s (op=%s)", c.agentID, instanceKey, opID)
+
+	chosenRaw, err := c.proposer.Propose(ctx, instanceKey, wrapSlotValue(opID, value), qt)
+	if err != nil {
+		return false, err
+	}
+
+	chosenOpID, chosenPayload := unwrapSlotValue(chosenRaw)
+	if err := c.store.CommitKV(key, chosenPayload, "data", targetVersion); err != nil {
+		return false, fmt.Errorf("failed to commit kv: %w", err)
+	}
+	return opID != "" && chosenOpID == opID, nil
+}
+
+// DidWinSlot reports whether opID won any local Paxos acceptor slot for key in
+// the inclusive version range [fromVersion, toVersion], returning that version.
+func (c *Cell) DidWinSlot(key, opID string, fromVersion, toVersion uint64) (uint64, bool) {
+	if opID == "" || fromVersion == 0 || toVersion < fromVersion {
+		return 0, false
+	}
+	for ver := fromVersion; ver <= toVersion; ver++ {
+		_, _, acceptedRaw, err := c.store.GetAcceptorState(fmt.Sprintf("%s@%d", key, ver))
+		if err != nil {
+			continue
+		}
+		if gotOp, _ := unwrapSlotValue(acceptedRaw); gotOp == opID {
+			return ver, true
+		}
+	}
+	return 0, false
+}
+
 // Propose attempts to reach consensus on updating a key with a new value using the
 // specified quorum constraint. It automatically retries on concurrent modification errors.
 func (c *Cell) Propose(ctx context.Context, key string, value []byte, qt QuorumType) error {
 	if err := state.ValidateKey(key); err != nil {
 		return err
 	}
+	opID := uuid.New().String()
+	var startCheckDone bool
+	var firstTargetVer uint64
+
 	bo := backoff.New()
 	bo.MaxElapsedTime = 2 * time.Minute
 
 	return bo.Retry(ctx, "Propose", func() error {
-		// Verify locks before proceeding
-		if checker := c.getLockChecker(); checker != nil {
-			if err := checker(ctx, key); err != nil {
-				return backoff.Permanent(fmt.Errorf("write refused by lock policy: %w", err))
-			}
-		}
-
 		_, _, version, _, err := c.store.GetKVEntry(key)
 		if err != nil {
 			return fmt.Errorf("failed to get KV entry for %s: %w", key, err)
 		}
-		nextVersion := version + 1
-		instanceKey := fmt.Sprintf("%s@%d", key, nextVersion)
+		if !startCheckDone {
+			startCheckDone = true
+			firstTargetVer = version + 1
+		} else if version >= firstTargetVer {
+			if _, ok := c.DidWinSlot(key, opID, firstTargetVer, version); ok {
+				return nil
+			}
+		}
 
-		glog.Infof("Cell(%s): Proposing data for %s", c.agentID, instanceKey)
-
-		chosenValue, err := c.proposer.Propose(ctx, instanceKey, value, qt)
+		won, err := c.ProposeSlot(ctx, key, version+1, opID, value, qt)
 		if err != nil {
 			return err
 		}
-
-		if err := c.store.CommitKV(key, chosenValue, "data", nextVersion); err != nil {
-			return fmt.Errorf("failed to commit kv: %w", err)
-		}
-
-		if bytes.Equal(chosenValue, value) {
+		if won {
 			return nil
 		}
-		glog.Infof("Cell(%s): Value at %s was overwritten by someone else, retrying via backoff...", c.agentID, instanceKey)
+		glog.Infof("Cell(%s): Slot %s@%d was won by another proposal, retrying via backoff...", c.agentID, key, version+1)
 		return fmt.Errorf("concurrent data update during proposal")
 	})
 }
@@ -651,12 +718,14 @@ func (c *Cell) CatchUp(ctx context.Context, p PeerClient, key string) {
 	}
 	glog.Infof("Cell(%s): Catching up entry %s type %s version %d", c.agentID, key, resp.Type, resp.Version)
 
-	// Record the caught-up value on its versioned slot key when Version > 0.
-	// Store.SetAcceptedValue ignores it if a higher promise or acceptance exists.
+	// Record the caught-up value on its versioned slot key when Version > 0
+	// and no accepted value already exists (preserving any opID envelope).
 	if resp.Version > 0 {
 		slotKey := fmt.Sprintf("%s@%d", key, resp.Version)
-		if err := c.store.SetAcceptedValue(slotKey, &paxosv1.ProposalID{Number: resp.Version, AgentId: p.AgentID()}, val); err != nil {
-			glog.Errorf("Cell(%s): Failed to set accepted value during catchup: %v", c.agentID, err)
+		if _, curAccID, _, _ := c.store.GetAcceptorState(slotKey); curAccID == nil {
+			if err := c.store.SetAcceptedValue(slotKey, &paxosv1.ProposalID{Number: resp.Version, AgentId: p.AgentID()}, val); err != nil {
+				glog.Errorf("Cell(%s): Failed to set accepted value during catchup: %v", c.agentID, err)
+			}
 		}
 	}
 

@@ -13,6 +13,7 @@ import (
 	"github.com/filmil/synod/internal/state"
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
 	"github.com/golang/glog"
+	"github.com/google/uuid"
 )
 
 // UserAPI provides client-facing operations for interacting with the Key-Value store.
@@ -109,12 +110,17 @@ func (a *UserAPI) Read(ctx context.Context, key string, quorum paxosv1.ReadQuoru
 	return nil, fmt.Errorf("failed to achieve all peers quorum for read: %d/%d", matchCount, totalNodes)
 }
 
-// CompareAndWrite implements CAS using paxos proposal and backoff.
+// CompareAndWrite implements linearizable single-slot CAS using a unique
+// proposal token so concurrent callers never overwrite a lost slot or report
+// duplicate wins for identical target values.
 func (a *UserAPI) CompareAndWrite(ctx context.Context, key string, oldValue, newValue []byte, qt paxos.QuorumType) (*paxosv1.CompareAndWriteResponse, error) {
 	bo := backoff.New()
+	opID := uuid.New().String()
 
 	var success bool
 	var version uint64
+	var startCheckDone bool
+	var firstTargetVer uint64
 
 	// Sync once at the start
 	a.cell.SyncWithPeers(ctx)
@@ -130,19 +136,37 @@ func (a *UserAPI) CompareAndWrite(ctx context.Context, key string, oldValue, new
 			return fmt.Errorf("failed to read key %s: %w", key, err)
 		}
 
+		if !startCheckDone {
+			startCheckDone = true
+			firstTargetVer = v + 1
+		} else if v >= firstTargetVer {
+			if wonVer, ok := a.cell.DidWinSlot(key, opID, firstTargetVer, v); ok {
+				success = true
+				version = wonVer
+				return nil
+			}
+		}
+
 		if !bytes.Equal(currentVal, oldValue) {
 			return backoff.Permanent(fmt.Errorf("CompareAndWrite failed: old value mismatch"))
 		}
 
-		// Issue proposal
-		err = a.cell.Propose(ctx, key, newValue, qt)
+		// Propose strictly for slot v+1 without advancing internally to v+2.
+		won, err := a.cell.ProposeSlot(ctx, key, v+1, opID, newValue, qt)
 		if err != nil {
 			return err
 		}
+		if won {
+			success = true
+			version = v + 1
+			return nil
+		}
 
-		success = true
-		version = v + 1
-		return nil
+		afterVal, _, _, _, rErr := a.cell.GetStore().GetKVEntry(key)
+		if rErr == nil && !bytes.Equal(afterVal, oldValue) {
+			return backoff.Permanent(fmt.Errorf("CompareAndWrite failed: old value mismatch"))
+		}
+		return fmt.Errorf("slot %d won by concurrent identical-state transition; retrying", v+1)
 	})
 
 	if err != nil {
