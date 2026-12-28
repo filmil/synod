@@ -1,0 +1,266 @@
+% SPDX-License-Identifier: Apache-2.0
+% Shared TikZ artwork for the synod monochrome Ex Libris quorum triad stamp logo.
+% Matches the visual grammar of github.com/filmil/infra-fuse/docs/logo/logo-body.tex.
+% Expects a single monochrome color definition: ink.
+
+% Soft fuzzy-circle fading for gentle uneven stamp-pad pressure.
+\tikzfading[name=softblob,
+            inner color=transparent!0,
+            outer color=transparent!100]
+
+% Concave-cornered classic Ex Libris bookplate frame path.
+% Starts/ends at top midpoint (0, S) so -- cycle closes a long straight segment
+% (avoiding 1sp closing-segment overflow under random steps decoration).
+% #1 = half-width S, #2 = inward corner arc radius R (centered at (+-S, +-S)).
+\newcommand{\exlibrisframe}[2]{%
+  (0, #1) -- ({#1-#2}, #1)
+  arc[start angle=180, end angle=270, radius=#2]
+  -- (#1, {-#1+#2})
+  arc[start angle=90, end angle=180, radius=#2]
+  -- ({-#1+#2}, -#1)
+  arc[start angle=0, end angle=90, radius=#2]
+  -- (-#1, {#1-#2})
+  arc[start angle=270, end angle=360, radius=#2]
+  -- cycle%
+}
+
+% ===========================================================================
+% Unified PDF alpha wear mask applied ONCE over the flattened monochrome ink
+% composite (Ex Libris stamp border + Quorum Triad Seal).
+% transparent!0 = full stamp ink, transparent!100 = dry paper knockout.
+% High-contrast knockouts produce an authentic B/W linocut / rubber-stamp print.
+% ===========================================================================
+\begin{tikzfadingfrompicture}[name=vintagewear]
+  \useasboundingbox (-5,-5) rectangle (5,5);
+  \fill[transparent!0] (-5,-5) rectangle (5,5);
+
+  % 1. Subtle uneven stamp-pad pressure (gentle so B/W ink stays stark & crisp).
+  \fill[transparent!100, path fading=softblob, opacity=0.22] (3.45, 3.35) circle (2.2cm);
+  \fill[transparent!100, path fading=softblob, opacity=0.20] (-3.45, -3.35) circle (2.1cm);
+  \fill[transparent!100, path fading=softblob, opacity=0.16] (1.35, 0.85) circle (1.4cm);
+  \fill[transparent!100, path fading=softblob, opacity=0.14] (-1.25, 1.10) circle (1.3cm);
+
+  % 2. Organic dry-pad breaks & pitted woodcut gaps along the frame rules.
+  \pgfmathsetseed{1917}
+  \foreach \bx/\by in {
+    -4.18/1.85,  2.30/4.18,  4.18/-1.55, -1.75/-4.18,
+    -4.18/-2.35, 1.15/-4.18, -1.30/4.18,  4.18/2.15,
+     3.40/3.40, -3.40/-3.40
+  } {
+    \foreach \m in {1,...,22} {
+      \pgfmathsetmacro{\ox}{\bx + (-0.22 + 0.44*rnd)}
+      \pgfmathsetmacro{\oy}{\by + (-0.22 + 0.44*rnd)}
+      \pgfmathsetmacro{\ow}{0.028 + 0.085*rnd}
+      \pgfmathsetmacro{\oh}{0.022 + 0.068*rnd}
+      \pgfmathsetmacro{\oa}{180*rnd}
+      \pgfmathsetmacro{\op}{int(82 + 18*rnd)}
+      \fill[transparent!\op, rotate around={\oa:(\ox,\oy)}]
+        (\ox,\oy) rectangle ({\ox+\ow},{\oy+\oh});
+    }
+  }
+
+  % 3. High-contrast dry-stamp paper-tooth grit across the entire Ex Libris border.
+  \pgfmathsetseed{1942}
+  \foreach \k in {1,...,1600} {
+    \pgfmathsetmacro{\px}{-4.65 + 9.3*rnd}
+    \pgfmathsetmacro{\py}{-4.65 + 9.3*rnd}
+    \pgfmathsetmacro{\prx}{0.015 + 0.062*rnd}
+    \pgfmathsetmacro{\pry}{0.011 + 0.046*rnd}
+    \pgfmathsetmacro{\pang}{180*rnd}
+    \pgfmathsetmacro{\pop}{int(82 + 18*rnd)}
+    \fill[transparent!\pop, rotate around={\pang:(\px,\py)}]
+      (\px,\py) rectangle ({\px+\prx},{\py+\pry});
+  }
+
+  % 4. Multi-chip rubber-stamp edge wear clusters biting into the outer/inner rules.
+  \pgfmathsetseed{1949}
+  \foreach \k in {1,...,54} {
+    \pgfmathsetmacro{\fx}{-4.45 + 8.9*rnd}
+    \pgfmathsetmacro{\fy}{-4.45 + 8.9*rnd}
+    \pgfmathparse{(abs(\fx)>3.3 || abs(\fy)>3.3) ? 1 : 0}
+    \ifnum\pgfmathresult=1
+      \foreach \m in {1,...,11} {
+        \pgfmathsetmacro{\ox}{\fx + (-0.11 + 0.22*rnd)}
+        \pgfmathsetmacro{\oy}{\fy + (-0.11 + 0.22*rnd)}
+        \pgfmathsetmacro{\ow}{0.026 + 0.065*rnd}
+        \pgfmathsetmacro{\oh}{0.019 + 0.050*rnd}
+        \pgfmathsetmacro{\oa}{180*rnd}
+        \pgfmathsetmacro{\op}{int(86 + 14*rnd)}
+        \fill[transparent!\op, rotate around={\oa:(\ox,\oy)}]
+          (\ox,\oy) rectangle ({\ox+\ow},{\oy+\oh});
+      }
+    \fi
+  }
+
+  % 5. Subtle cloth/woodcut grain & crisp paper-tooth speckles over the triad zone.
+  \pgfmathsetseed{2211}
+  \foreach \k in {1,...,260} {
+    \pgfmathsetmacro{\ry}{-2.90 + 5.75*rnd}
+    \pgfmathsetmacro{\rx}{-2.95 + 5.60*rnd}
+    \pgfmathsetmacro{\rw}{0.05 + 0.20*rnd}
+    \pgfmathsetmacro{\rop}{int(72 + 28*rnd)}
+    \draw[transparent!\rop, line width=0.34pt] (\rx,\ry) -- ({\rx+\rw},\ry);
+  }
+  \pgfmathsetseed{2213}
+  \foreach \k in {1,...,170} {
+    \pgfmathsetmacro{\rx}{-2.95 + 5.90*rnd}
+    \pgfmathsetmacro{\ry}{-2.90 + 5.55*rnd}
+    \pgfmathsetmacro{\rh}{0.04 + 0.16*rnd}
+    \pgfmathsetmacro{\rop}{int(68 + 32*rnd)}
+    \draw[transparent!\rop, line width=0.30pt] (\rx,\ry) -- (\rx,{\ry+\rh});
+  }
+
+  \pgfmathsetseed{2217}
+  \foreach \k in {1,...,1450} {
+    \pgfmathsetmacro{\rx}{-3.00 + 6.00*rnd}
+    \pgfmathsetmacro{\ry}{-2.95 + 5.85*rnd}
+    \pgfmathsetmacro{\rw}{0.014 + 0.050*rnd}
+    \pgfmathsetmacro{\rh}{0.011 + 0.036*rnd}
+    \pgfmathsetmacro{\rang}{180*rnd}
+    \pgfmathsetmacro{\rop}{int(84 + 16*rnd)}
+    \fill[transparent!\rop, rotate around={\rang:(\rx,\ry)}]
+      (\rx,\ry) rectangle ({\rx+\rw},{\ry+\rh});
+  }
+
+  % 6. Edge-erosion clusters along the three interlocking rings and central core.
+  \pgfmathsetseed{2229}
+  \foreach \cx/\cy in {
+     0.00/2.53,  1.50/1.67, -1.50/1.67,
+    -2.55/-0.81, -1.95/-2.20, -0.25/-2.40,
+     2.55/-0.81,  1.95/-2.20,  0.25/-2.40,
+     0.32/0.15,  -0.32/0.15,   0.00/-0.72
+  } {
+    \foreach \m in {1,...,15} {
+      \pgfmathsetmacro{\ox}{\cx + (-0.14 + 0.28*rnd)}
+      \pgfmathsetmacro{\oy}{\cy + (-0.11 + 0.22*rnd)}
+      \pgfmathsetmacro{\ow}{0.024 + 0.058*rnd}
+      \pgfmathsetmacro{\oh}{0.018 + 0.044*rnd}
+      \pgfmathsetmacro{\oa}{180*rnd}
+      \pgfmathsetmacro{\op}{int(86 + 14*rnd)}
+      \fill[transparent!\op, rotate around={\oa:(\ox,\oy)}]
+        (\ox,\oy) rectangle ({\ox+\ow},{\oy+\oh});
+    }
+  }
+\end{tikzfadingfrompicture}
+
+\begin{document}
+\begin{tikzpicture}[x=1cm, y=1cm]
+  % Exact 10cm x 10cm square transparent canvas.
+  \useasboundingbox (-5,-5) rectangle (5,5);
+  \clip (-5,-5) rectangle (5,5);
+
+  % =========================================================================
+  % ALL STAMP INK flattened in one transparency group and eroded cleanly
+  % through `vintagewear`, with subtle hand-stamped tilt (-1.1 deg).
+  % =========================================================================
+  \begin{scope}
+    \pgfsetfading{vintagewear}{}
+    \begin{scope}[transparency group]
+      \begin{scope}[rotate=-1.1]
+
+        % --- Classic restrained Ex Libris concave-corner double-rule frame ---
+        \begin{scope}[color=ink]
+          \pgfmathsetseed{1921}
+
+          % Primary bold hand-carved outer Ex Libris border rule.
+          % Half-width S = 4.26, inward concave corner radius R = 0.66.
+          \draw[ink, line width=4.0pt, opacity=1.0, line join=miter,
+                decorate, decoration={random steps, segment length=3.5pt, amplitude=0.28pt}]
+            \exlibrisframe{4.26}{0.66};
+
+          % Crisp inset parallel inner hairline rule echoing the concave corners.
+          \draw[ink, line width=1.25pt, opacity=0.98, line join=miter,
+                decorate, decoration={random steps, segment length=4.3pt, amplitude=0.18pt}]
+            (0, 3.96) -- (3.3481, 3.96)
+            arc[start angle=198.2100, end angle=251.7900, radius=0.96]
+            -- (3.96, -3.3481)
+            arc[start angle=108.2100, end angle=161.7900, radius=0.96]
+            -- (-3.3481, -3.96)
+            arc[start angle=18.2100, end angle=71.7900, radius=0.96]
+            -- (-3.96, 3.3481)
+            arc[start angle=288.2100, end angle=341.7900, radius=0.96]
+            -- cycle;
+
+          % Four crisp geometric corner diamonds tucked into each concave notch.
+          \foreach \sx in {-1,1} {
+            \foreach \sy in {-1,1} {
+              \fill[ink, opacity=1.0]
+                (\sx*4.09, \sy*4.09) ++(0, 0.20) -- ++(0.20, -0.20)
+                -- ++(-0.20, -0.20) -- ++(-0.20, 0.20) -- cycle;
+            }
+          }
+
+          % Subtle minimal midpoint diamonds anchored on the inner rule.
+          \foreach \mx/\my in {0/3.96, 0/-3.96, 3.96/0, -3.96/0} {
+            \fill[ink, opacity=1.0]
+              (\mx, \my) ++(0, 0.115) -- ++(0.115, -0.115)
+              -- ++(-0.115, -0.115) -- ++(-0.115, 0.115) -- cycle;
+          }
+        \end{scope}
+
+        % --- Quorum Triad Seal centered optically at (0, -0.27) ---
+        \begin{scope}[color=ink]
+          \pgfmathsetseed{2231}
+
+          % Three interlocking hand-carved peer rings (d = 1.08, R = 1.72).
+          % Open-overlap arcs (0..366 deg) avoid 1sp closing-segment overflow.
+          \foreach \cx/\cy in {0/0.81, -0.9353/-0.81, 0.9353/-0.81} {
+            % Subtle cloth/ink-squeeze halo.
+            \draw[ink, line width=10.0pt, opacity=0.14, line cap=butt]
+              ({\cx+1.72}, \cy) arc[start angle=0, end angle=366, radius=1.72];
+            % Bold carved woodcut ring.
+            \draw[ink, line width=8.2pt, opacity=1.0, line cap=butt,
+                  decorate, decoration={random steps, segment length=3.8pt, amplitude=0.30pt}]
+              ({\cx+1.72}, \cy) arc[start angle=0, end angle=366, radius=1.72];
+          }
+
+          % Central QuorumAll consensus core (exact intersection of all 3 circles)
+          % with a true transparent diamond knockout.
+          \begin{scope}
+            \clip (0, 0.81) circle (1.72);
+            \clip (-0.9353, -0.81) circle (1.72);
+            \clip (0.9353, -0.81) circle (1.72);
+            \fill[ink, opacity=1.0, even odd rule]
+              (-3,-3) rectangle (3,3)
+              (0, -0.27) ++(0, 0.30) -- ++(0.30, -0.30)
+              -- ++(-0.30, -0.30) -- ++(-0.30, 0.30) -- cycle;
+          \end{scope}
+
+          % Three bold solid peer dots centered in the outer peer lobes
+          % (distance 1.85cm from (0, -0.27) at 90, 210, 330 deg).
+          \foreach \px/\py in {0/1.58, -1.602/-1.195, 1.602/-1.195} {
+            \fill[ink, opacity=0.14] (\px, \py) circle (0.27cm);
+            \fill[ink, opacity=1.0]  (\px, \py) circle (0.24cm);
+          }
+        \end{scope}
+
+      \end{scope}
+    \end{scope}
+  \end{scope}
+
+  % =========================================================================
+  % Restrained stray monochrome stamp-ink specks near the triad zone
+  % and outer stamp edge (avoids cluttering open negative space).
+  % =========================================================================
+  \pgfmathsetseed{2241}
+  \foreach \k in {1,...,42} {
+    \pgfmathsetmacro{\sx}{-2.85 + 5.7*rnd}
+    \pgfmathsetmacro{\sy}{-2.85 + 5.7*rnd}
+    \pgfmathsetmacro{\sr}{0.008 + 0.020*rnd}
+    \pgfmathsetmacro{\sop}{0.55 + 0.45*rnd}
+    \fill[ink, opacity=\sop] (\sx,\sy) circle (\sr cm);
+  }
+
+  \pgfmathsetseed{1953}
+  \foreach \k in {1,...,38} {
+    \pgfmathsetmacro{\dx}{-4.55 + 9.1*rnd}
+    \pgfmathsetmacro{\dy}{-4.55 + 9.1*rnd}
+    \pgfmathparse{(abs(\dx)>3.6 || abs(\dy)>3.6) ? 1 : 0}
+    \ifnum\pgfmathresult=1
+      \pgfmathsetmacro{\dr}{0.008 + 0.020*rnd}
+      \pgfmathsetmacro{\dop}{0.50 + 0.50*rnd}
+      \fill[ink, opacity=\dop] (\dx,\dy) circle (\dr cm);
+    \fi
+  }
+\end{tikzpicture}
+\end{document}
