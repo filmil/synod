@@ -46,10 +46,13 @@ func TestStoreInternalKeys(t *testing.T) {
 		t.Fatalf("failed to commit peers KV: %v", err)
 	}
 
-	// Acceptor state for internal key
+	// Acceptor state for internal key: accept #1 then raise promise to #5 (must keep accepted #1).
 	pID := &paxosv1.ProposalID{Number: 1, AgentId: "agent-1"}
 	if err := s.SetAcceptedValue("/_internal/test", pID, []byte("internal-val")); err != nil {
 		t.Fatalf("failed to set accepted value for internal key: %v", err)
+	}
+	if err := s.SetPromisedID("/_internal/test", &paxosv1.ProposalID{Number: 5, AgentId: "agent-5"}); err != nil {
+		t.Fatalf("failed to raise promised ID on internal key: %v", err)
 	}
 	highPromise := &paxosv1.ProposalID{Number: 7, AgentId: "agent-2"}
 	if err := s.SetPromisedID(constants.PeersKey+"@2", highPromise); err != nil {
@@ -70,6 +73,24 @@ func TestStoreInternalKeys(t *testing.T) {
 	_, aID, aVal, err := s.GetAcceptorState("/_internal/test")
 	if err != nil || aID.Number != 1 || string(aVal) != "internal-val" {
 		t.Fatalf("failed to get internal acceptor state: %v, aID: %+v, aVal: %s", err, aID, string(aVal))
+	}
+
+	// Malformed /_internal/peers JSON is rejected without clobbering existing membership.
+	if err := s.CommitKV(constants.PeersKey, []byte("{bad-json"), "membership", 2); err == nil {
+		t.Fatalf("expected invalid peers JSON to be rejected")
+	}
+
+	// Update /_internal/peers to version 2 and verify live cache + sorted read APIs.
+	peers["agent-2"] = PeerInfo{ShortName: "Beta2", GRPCAddr: "127.0.0.1:50062"}
+	peersRaw2, err := json.Marshal(peers)
+	if err != nil {
+		t.Fatalf("marshal peers v2: %v", err)
+	}
+	if err := s.CommitKV(constants.PeersKey, peersRaw2, "membership", 2); err != nil {
+		t.Fatalf("failed to commit peers KV v2: %v", err)
+	}
+	if st, err := s.GetKVState(); err != nil || st[constants.PeersKey] != 2 || st["/_internal/test"] != 1 {
+		t.Fatalf("unexpected GetKVState before restart: err=%v state=%+v", err, st)
 	}
 
 	s.Close()
@@ -93,9 +114,10 @@ func TestStoreInternalKeys(t *testing.T) {
 		t.Fatalf("internal KV should persist after restart: err=%v val=%q version=%d", err, string(val), version)
 	}
 
-	// Verify internal acceptor state PERSISTS across restart
+	// Verify internal acceptor state PERSISTS across restart (including ON CONFLICT preservation).
 	gotPromised, aID, aVal, err := s2.GetAcceptorState("/_internal/test")
-	if err != nil || gotPromised == nil || gotPromised.Number != 1 || aID == nil || aID.Number != 1 || string(aVal) != "internal-val" {
+	if err != nil || gotPromised == nil || gotPromised.Number != 5 || gotPromised.AgentId != "agent-5" ||
+		aID == nil || aID.Number != 1 || aID.AgentId != "agent-1" || string(aVal) != "internal-val" {
 		t.Fatalf("internal acceptor state should persist after restart: err=%v promised=%+v accepted=%+v val=%q", err, gotPromised, aID, string(aVal))
 	}
 	peersPromised, _, _, err := s2.GetAcceptorState(constants.PeersKey + "@2")
@@ -103,10 +125,46 @@ func TestStoreInternalKeys(t *testing.T) {
 		t.Fatalf("internal peers promise should persist after restart: err=%v promised=%+v", err, peersPromised)
 	}
 
-	// Verify membership cache is hydrated from persisted /_internal/peers
+	// Verify membership cache is hydrated from persisted /_internal/peers v2
 	gotMembers, err := s2.GetMembers()
-	if err != nil || len(gotMembers) != 2 || gotMembers["agent-1"].ShortName != "Alpha" || gotMembers["agent-2"].GRPCAddr != "127.0.0.1:50052" {
+	if err != nil || len(gotMembers) != 2 || gotMembers["agent-1"].ShortName != "Alpha" || gotMembers["agent-2"].GRPCAddr != "127.0.0.1:50062" {
 		t.Fatalf("persisted membership should be hydrated after restart: err=%v members=%+v", err, gotMembers)
+	}
+
+	// Verify GetKVState, GetAllKVs, and GetKVsByPrefix return sorted entries including /_internal.
+	allKVs, err := s2.GetAllKVs()
+	if err != nil || len(allKVs) != 3 || allKVs[0].Key != constants.PeersKey || allKVs[1].Key != "/_internal/test" || allKVs[2].Key != "/normal" {
+		t.Fatalf("unexpected GetAllKVs after restart: err=%v entries=%+v", err, allKVs)
+	}
+	internalKVs, err := s2.GetKVsByPrefix("/_internal")
+	if err != nil || len(internalKVs) != 2 || internalKVs[0].Key != constants.PeersKey || internalKVs[1].Key != "/_internal/test" {
+		t.Fatalf("unexpected GetKVsByPrefix(/_internal) after restart: err=%v entries=%+v", err, internalKVs)
+	}
+
+	// JSON "null" normalizes to non-nil empty membership map.
+	if err := s2.CommitKV(constants.PeersKey, []byte("null"), "membership", 3); err != nil {
+		t.Fatalf("commit null peers: %v", err)
+	}
+	if err := s2.AddMember("temp", PeerInfo{ShortName: "Temp"}); err != nil {
+		t.Fatalf("AddMember after null peers should not panic: %v", err)
+	}
+
+	// Deleting /_internal/peers clears membership live and after restart.
+	if err := s2.CommitKV(constants.PeersKey, []byte{}, "membership", 4); err != nil {
+		t.Fatalf("delete peers: %v", err)
+	}
+	if m, _ := s2.GetMembers(); len(m) != 0 {
+		t.Fatalf("expected empty members after delete, got %+v", m)
+	}
+	s2.Close()
+
+	s3, err := NewStore(tmpDir)
+	if err != nil {
+		t.Fatalf("reopen store after peers delete: %v", err)
+	}
+	defer s3.Close()
+	if m, _ := s3.GetMembers(); len(m) != 0 {
+		t.Fatalf("expected empty members after restart following delete, got %+v", m)
 	}
 }
 

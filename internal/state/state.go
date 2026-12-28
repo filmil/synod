@@ -178,12 +178,11 @@ func (s *Store) init() error {
 	var peersDeleted bool
 	err = s.db.QueryRow("SELECT value, deleted FROM kv_store WHERE key = ?", constants.PeersKey).Scan(&peersRaw, &peersDeleted)
 	if err == nil && !peersDeleted && len(peersRaw) > 0 {
-		var peers map[string]PeerInfo
-		if jsonErr := json.Unmarshal(peersRaw, &peers); jsonErr != nil {
-			glog.Errorf("Store: failed to unmarshal persisted %s: %v", constants.PeersKey, jsonErr)
-		} else {
-			s.members = peers
+		peers, parseErr := parsePeersMap(peersRaw)
+		if parseErr != nil {
+			return fmt.Errorf("failed to unmarshal persisted %s: %w", constants.PeersKey, parseErr)
 		}
+		s.members = peers
 	} else if err != nil && err != sql.ErrNoRows {
 		return fmt.Errorf("failed to load persisted %s: %w", constants.PeersKey, err)
 	}
@@ -508,6 +507,17 @@ func (s *Store) notifyWatchers(entry KVEntry) {
 	}
 }
 
+func parsePeersMap(raw []byte) (map[string]PeerInfo, error) {
+	var peers map[string]PeerInfo
+	if err := json.Unmarshal(raw, &peers); err != nil {
+		return nil, err
+	}
+	if peers == nil {
+		peers = make(map[string]PeerInfo)
+	}
+	return peers, nil
+}
+
 // CommitKV saves a value to the Key-Value store after consensus is reached.
 // If the value is empty, the entry is marked as deleted.
 func (s *Store) CommitKV(key string, value []byte, valType string, version uint64) error {
@@ -515,6 +525,18 @@ func (s *Store) CommitKV(key string, value []byte, valType string, version uint6
 		return err
 	}
 	deleted := len(value) == 0
+	var parsedPeers map[string]PeerInfo
+	if key == constants.PeersKey {
+		if deleted {
+			parsedPeers = make(map[string]PeerInfo)
+		} else {
+			var err error
+			parsedPeers, err = parsePeersMap(value)
+			if err != nil {
+				return fmt.Errorf("invalid %s JSON payload: %w", constants.PeersKey, err)
+			}
+		}
+	}
 	entry := KVEntry{
 		Key:     key,
 		Value:   append([]byte(nil), value...),
@@ -522,6 +544,8 @@ func (s *Store) CommitKV(key string, value []byte, valType string, version uint6
 		Version: version,
 		Deleted: deleted,
 	}
+
+	s.mu.Lock()
 	_, err := s.db.Exec(`
 		INSERT INTO kv_store (key, value, type, version, deleted) VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(key) DO UPDATE SET
@@ -531,22 +555,13 @@ func (s *Store) CommitKV(key string, value []byte, valType string, version uint6
 			deleted = excluded.deleted`,
 		key, value, valType, version, deleted)
 	if err != nil {
+		s.mu.Unlock()
 		return fmt.Errorf("failed to commit KV: %w", err)
 	}
 	if key == constants.PeersKey {
-		s.mu.Lock()
-		if deleted {
-			s.members = make(map[string]PeerInfo)
-		} else {
-			var peers map[string]PeerInfo
-			if jsonErr := json.Unmarshal(value, &peers); jsonErr != nil {
-				glog.Errorf("Store: failed to unmarshal %s on CommitKV: %v", constants.PeersKey, jsonErr)
-			} else {
-				s.members = peers
-			}
-		}
-		s.mu.Unlock()
+		s.members = parsedPeers
 	}
+	s.mu.Unlock()
 	s.notifyWatchers(entry)
 	return nil
 }
