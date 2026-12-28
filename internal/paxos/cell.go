@@ -571,18 +571,19 @@ func (c *Cell) SyncWithPeers(ctx context.Context) {
 		resp *paxosv1.SyncResponse
 	}
 	selfGRPCAddr, selfHTTPURL := c.selfEndpoints()
-	req := &paxosv1.SyncRequest{
-		AgentId:  c.agentID,
-		HostPort: selfGRPCAddr,
-		HttpUrl:  selfHTTPURL,
-	}
-	c.ident.Authenticate(req)
 
 	// Fan out Sync concurrently with a bounded per-peer timeout so one
-	// blackholed peer cannot stall sync with healthy peers.
+	// blackholed peer cannot stall sync with healthy peers. Each peer gets
+	// its own authenticated SyncRequest.
 	syncCh := make(chan syncResult, len(peers))
 	for _, p := range peers {
 		go func(pc PeerClient) {
+			req := &paxosv1.SyncRequest{
+				AgentId:  c.agentID,
+				HostPort: selfGRPCAddr,
+				HttpUrl:  selfHTTPURL,
+			}
+			c.ident.Authenticate(req)
 			peerCtx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
 			resp, err := pc.Sync(peerCtx, req)
 			cancel()
@@ -595,11 +596,19 @@ func (c *Cell) SyncWithPeers(ctx context.Context) {
 	}
 
 	for range peers {
-		res := <-syncCh
+		var res syncResult
+		select {
+		case res = <-syncCh:
+		case <-ctx.Done():
+			return
+		}
 		if res.resp == nil {
 			continue
 		}
 		for key, peerPropNum := range res.resp.Keys {
+			if ctx.Err() != nil {
+				return
+			}
 			localPropNum, exists := localState[key]
 			if !exists || peerPropNum > localPropNum {
 				glog.Infof("Cell(%s): Peer %s has newer state for key %s (%d > %d), catching up...",

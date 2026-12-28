@@ -349,3 +349,59 @@ func TestUserAPI_Locking(t *testing.T) {
 		t.Error("CheckLocks should have failed after release, but it succeeded")
 	}
 }
+
+type blockingReadPeer struct {
+	mockPeer
+}
+
+func (b *blockingReadPeer) GetKVEntry(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestUserAPI_Read_BlackholedMinorityPeer(t *testing.T) {
+	api, store, cleanup := setupTest(t)
+	defer cleanup()
+
+	key := "/bh/read"
+	val := []byte("ok")
+	if err := store.CommitKV(key, val, "data", 1); err != nil {
+		t.Fatalf("CommitKV: %v", err)
+	}
+	peer1 := &mockPeer{
+		agentID:   "healthy-1",
+		kvEntries: map[string]*paxosv1.GetKVEntryResponse{key: {Value: val, Version: 1}},
+	}
+	peer2 := &blockingReadPeer{mockPeer: mockPeer{agentID: "blackhole-2"}}
+	_ = store.AddMember(peer1.agentID, state.PeerInfo{ShortName: "H1", GRPCAddr: "localhost:1"})
+	_ = store.AddMember(peer2.agentID, state.PeerInfo{ShortName: "BH2", GRPCAddr: "localhost:2"})
+	api.cell.SetPeers([]paxos.PeerClient{peer1, peer2})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	start := time.Now()
+	resp, err := api.Read(ctx, key, paxosv1.ReadQuorum_READ_QUORUM_MAJORITY)
+	if err != nil || string(resp.GetValue()) != "ok" {
+		t.Fatalf("majority Read stalled/failed under minority blackhole: resp=%+v err=%v", resp, err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("majority Read waited too long for blackholed peer: %v", elapsed)
+	}
+
+	// READ_QUORUM_ALL fails promptly once blackhole timeout hits (bounded by 1.5s or ctx).
+	allCtx, allCancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer allCancel()
+	if _, err := api.Read(allCtx, key, paxosv1.ReadQuorum_READ_QUORUM_ALL); err == nil {
+		t.Fatalf("expected READ_QUORUM_ALL to fail with blackholed peer")
+	}
+
+	// Mismatch + blackhole exits immediately when quorum becomes unreachable.
+	peer1.kvEntries[key] = &paxosv1.GetKVEntryResponse{Value: []byte("other"), Version: 1}
+	start = time.Now()
+	if _, err := api.Read(ctx, key, paxosv1.ReadQuorum_READ_QUORUM_ALL); err == nil {
+		t.Fatalf("expected READ_QUORUM_ALL mismatch+blackhole to fail")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("READ_QUORUM_ALL did not exit early when quorum became unreachable: %v", elapsed)
+	}
+}

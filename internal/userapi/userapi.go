@@ -59,7 +59,7 @@ func (a *UserAPI) Read(ctx context.Context, key string, quorum paxosv1.ReadQuoru
 
 	matchCount := 1 // self matches
 	if matchCount < required {
-		rpcCtx, cancel := context.WithCancel(ctx)
+		rpcCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 		defer cancel()
 
 		type readResult struct {
@@ -70,7 +70,7 @@ func (a *UserAPI) Read(ctx context.Context, key string, quorum paxosv1.ReadQuoru
 		for _, p := range peers {
 			go func(pc paxos.PeerClient) {
 				r, e := pc.GetKVEntry(rpcCtx, &paxosv1.GetKVEntryRequest{Key: key})
-				if e != nil {
+				if e != nil && rpcCtx.Err() == nil {
 					glog.Warningf("UserAPI: failed to read key %s from peer %s: %v", key, pc.AgentID(), e)
 				}
 				ch <- readResult{resp: r, err: e}
@@ -80,17 +80,14 @@ func (a *UserAPI) Read(ctx context.Context, key string, quorum paxosv1.ReadQuoru
 		for remaining := len(peers); remaining > 0; remaining-- {
 			select {
 			case res := <-ch:
-				if res.err != nil || res.resp == nil {
-					continue
-				}
-				if bytes.Equal(res.resp.Value, val) && res.resp.Version == version {
+				if res.err == nil && res.resp != nil && bytes.Equal(res.resp.Value, val) && res.resp.Version == version {
 					matchCount++
 				}
 			case <-rpcCtx.Done():
 				remaining = 1
 				continue
 			}
-			if matchCount >= required {
+			if matchCount >= required || matchCount+remaining-1 < required {
 				break
 			}
 		}
