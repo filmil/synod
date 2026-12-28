@@ -407,40 +407,171 @@ func TestUserAPI_Read_BlackholedMinorityPeer(t *testing.T) {
 }
 
 func TestUserAPI_CompareAndWrite_ConcurrentDuplicateValueSingleWinner(t *testing.T) {
-	api, _, cleanup := setupTest(t)
+	for round := 0; round < 5; round++ {
+		api, store, cleanup := setupTest(t)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		const workers = 4
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		type casResult struct {
+			ok  bool
+			ver uint64
+		}
+		results := make(chan casResult, workers)
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				resp, err := api.CompareAndWrite(ctx, "/cas/dup", nil, []byte("same"), paxos.QuorumMajority)
+				if err != nil {
+					t.Errorf("round %d CompareAndWrite error: %v", round, err)
+					results <- casResult{}
+					return
+				}
+				results <- casResult{ok: resp.GetSuccess(), ver: resp.GetVersion()}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(results)
+
+		wins := 0
+		var winVer uint64
+		for r := range results {
+			if r.ok {
+				wins++
+				winVer = r.ver
+			}
+		}
+		cancel()
+		val, _, ver, _, err := store.GetKVEntry("/cas/dup")
+		cleanup()
+		if wins != 1 {
+			t.Fatalf("round %d: expected exactly 1 winning CAS(\"\"->\"same\"), got %d wins", round, wins)
+		}
+		if winVer != 1 {
+			t.Fatalf("round %d: expected winning CAS version 1, got %d", round, winVer)
+		}
+		if err != nil || string(val) != "same" || ver != 1 {
+			t.Fatalf("round %d: expected stored unwrapped value \"same\" at v1, got val=%q ver=%d err=%v", round, string(val), ver, err)
+		}
+	}
+}
+
+func TestUserAPI_CompareAndWrite_DistinctValuesSingleWinner(t *testing.T) {
+	api, store, cleanup := setupTest(t)
 	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	candidates := []string{"val-a", "val-b", "val-c", "val-d"}
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	type casResult struct {
+		ok  bool
+		val string
+		ver uint64
+	}
+	results := make(chan casResult, len(candidates))
+	for _, cand := range candidates {
+		wg.Add(1)
+		go func(v string) {
+			defer wg.Done()
+			<-start
+			resp, err := api.CompareAndWrite(ctx, "/cas/distinct", nil, []byte(v), paxos.QuorumMajority)
+			if err != nil {
+				t.Errorf("CompareAndWrite(%s) error: %v", v, err)
+				results <- casResult{}
+				return
+			}
+			results <- casResult{ok: resp.GetSuccess(), val: v, ver: resp.GetVersion()}
+		}(cand)
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+
+	var winner casResult
+	wins := 0
+	for r := range results {
+		if r.ok {
+			wins++
+			winner = r
+		}
+	}
+	if wins != 1 || winner.ver != 1 {
+		t.Fatalf("expected 1 winner at v1, got wins=%d winner=%+v", wins, winner)
+	}
+	got, _, ver, _, err := store.GetKVEntry("/cas/distinct")
+	if err != nil || string(got) != winner.val || ver != 1 {
+		t.Fatalf("stored value mismatch: got=%q ver=%d err=%v, want %q v1", string(got), ver, err, winner.val)
+	}
+}
+
+func TestUserAPI_CompareAndWrite_OldEqualsNewConcurrentRetry(t *testing.T) {
+	api, store, cleanup := setupTest(t)
+	defer cleanup()
+
+	if err := store.CommitKV("/cas/self", []byte("a"), "data", 1); err != nil {
+		t.Fatalf("seed CommitKV: %v", err)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	var wg sync.WaitGroup
 	start := make(chan struct{})
-	results := make(chan bool, 2)
+	versions := make(chan uint64, 2)
 	for i := 0; i < 2; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			<-start
-			resp, err := api.CompareAndWrite(ctx, "/cas/dup", nil, []byte("same"), paxos.QuorumMajority)
-			if err != nil {
-				t.Errorf("CompareAndWrite error: %v", err)
-				results <- false
+			resp, err := api.CompareAndWrite(ctx, "/cas/self", []byte("a"), []byte("a"), paxos.QuorumMajority)
+			if err != nil || !resp.GetSuccess() {
+				t.Errorf("CompareAndWrite(\"a\"->\"a\") failed: resp=%+v err=%v", resp, err)
 				return
 			}
-			results <- resp.GetSuccess()
+			versions <- resp.GetVersion()
 		}()
 	}
 	close(start)
 	wg.Wait()
-	close(results)
+	close(versions)
 
-	wins := 0
-	for ok := range results {
-		if ok {
-			wins++
-		}
+	seen := map[uint64]bool{}
+	for v := range versions {
+		seen[v] = true
 	}
-	if wins != 1 {
-		t.Fatalf("expected exactly 1 winning CAS(\"\"->\"same\"), got %d wins", wins)
+	if len(seen) != 2 || !seen[2] || !seen[3] {
+		t.Fatalf("expected distinct sequential winning versions {2, 3}, got %v", seen)
+	}
+	got, _, ver, _, err := store.GetKVEntry("/cas/self")
+	if err != nil || string(got) != "a" || ver != 3 {
+		t.Fatalf("expected final value \"a\" at v3, got val=%q ver=%d err=%v", string(got), ver, err)
+	}
+}
+
+func TestUserAPI_CompareAndWrite_InvalidKeyFailsImmediately(t *testing.T) {
+	api, _, cleanup := setupTest(t)
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	resp, err := api.CompareAndWrite(ctx, "not-absolute", nil, []byte("x"), paxos.QuorumMajority)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("expected validation failure in response, got err=%v", err)
+	}
+	if resp.GetSuccess() {
+		t.Fatalf("expected invalid key CompareAndWrite to fail")
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("invalid key CompareAndWrite retried instead of failing immediately: %v", elapsed)
 	}
 }

@@ -33,6 +33,7 @@ go_test(
     ],
     embed = [":paxos"],
     deps = [
+        "//internal/backoff",
         "//internal/constants",
         "//internal/state",
         "//proto/paxos/v1:paxosv1_go_proto",
