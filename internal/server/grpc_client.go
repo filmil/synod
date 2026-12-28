@@ -4,10 +4,12 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 )
 
@@ -21,9 +23,19 @@ type PaxosClient struct {
 	conn *grpc.ClientConn
 }
 
-// NewPaxosClient establishes a connection to the specified address.
+// NewPaxosClient establishes a plaintext gRPC connection to the specified address.
 func NewPaxosClient(agentID string, addr string) (*PaxosClient, error) {
-	conn, err := grpc.Dial(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	return NewPaxosClientWithTLS(agentID, addr, nil)
+}
+
+// NewPaxosClientWithTLS establishes a gRPC connection using TLS when tlsCfg is
+// non-nil, or insecure credentials otherwise.
+func NewPaxosClientWithTLS(agentID, addr string, tlsCfg *tls.Config) (*PaxosClient, error) {
+	creds := insecure.NewCredentials()
+	if tlsCfg != nil {
+		creds = credentials.NewTLS(tlsCfg)
+	}
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds))
 	if err != nil {
 		return nil, fmt.Errorf("failed to dial: %w", err)
 	}

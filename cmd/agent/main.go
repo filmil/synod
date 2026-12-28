@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -22,6 +23,8 @@ import (
 	"github.com/filmil/synod/internal/userapi"
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
 	"github.com/golang/glog"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 )
 
 var (
@@ -33,6 +36,9 @@ var (
 	pingInterval    = flag.Duration("ping_interval", 2*time.Minute, "Interval to ping peers")
 	identityPass    = flag.String("identity_passphrase", "", "Passphrase for the agent's private key")
 	trustedCertsDir = flag.String("trusted_certs_dir", "", "Directory containing trusted peer certificates")
+	tlsCertFile     = flag.String("tls_cert", "", "Path to PEM TLS certificate for gRPC TLS 1.3 mTLS")
+	tlsKeyFile      = flag.String("tls_key", "", "Path to PEM TLS private key for gRPC TLS 1.3 mTLS")
+	tlsCAFile       = flag.String("tls_ca", "", "Path to PEM CA bundle for gRPC TLS 1.3 mTLS")
 )
 
 func configureLogging(absStateDir string) {
@@ -256,8 +262,18 @@ func main() {
 	}
 	httpURL := fmt.Sprintf("http://%s", httpLis.Addr().String())
 
+	var serverTLS, clientTLS *tls.Config
+	if *tlsCertFile != "" || *tlsKeyFile != "" || *tlsCAFile != "" {
+		serverTLS, clientTLS, err = server.LoadMTLSConfigs(*tlsCertFile, *tlsKeyFile, *tlsCAFile)
+		if err != nil {
+			glog.Errorf("Failed to load TLS 1.3 mTLS configs: %v", err)
+			os.Exit(1)
+		}
+		glog.Info("Enabled gRPC TLS 1.3 mutual TLS")
+	}
+
 	peerFactory := func(id, addr string) (paxos.PeerClient, error) {
-		return server.NewPaxosClient(id, addr)
+		return server.NewPaxosClientWithTLS(id, addr, clientTLS)
 	}
 
 	acceptor := paxos.NewAcceptor(agentID, ident, store)
@@ -340,7 +356,11 @@ func main() {
 	defer cancel()
 
 	go func() {
-		if err := server.RunGRPCServer(ctx, grpcLis, paxosSrv); err != nil {
+		var srvOpts []grpc.ServerOption
+		if serverTLS != nil {
+			srvOpts = append(srvOpts, grpc.Creds(credentials.NewTLS(serverTLS)))
+		}
+		if err := server.RunGRPCServerWithOptions(ctx, grpcLis, paxosSrv, srvOpts...); err != nil {
 			errChan <- err
 		}
 	}()

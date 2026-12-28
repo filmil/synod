@@ -271,9 +271,16 @@ func (s *PaxosServer) authInterceptor(ctx context.Context, req any, info *grpc.U
 
 // RunGRPCServer starts the gRPC server and registers the Paxos and User APIs.
 func RunGRPCServer(ctx context.Context, lis net.Listener, srv *PaxosServer) error {
-	s := grpc.NewServer(
+	return RunGRPCServerWithOptions(ctx, lis, srv)
+}
+
+// RunGRPCServerWithOptions starts the gRPC server with additional grpc.ServerOption
+// values (for example TLS 1.3 mTLS credentials).
+func RunGRPCServerWithOptions(ctx context.Context, lis net.Listener, srv *PaxosServer, extraOpts ...grpc.ServerOption) error {
+	opts := append([]grpc.ServerOption{
 		grpc.ChainUnaryInterceptor(timeoutInterceptor, srv.authInterceptor),
-	)
+	}, extraOpts...)
+	s := grpc.NewServer(opts...)
 
 	paxosv1.RegisterPaxosServiceServer(s, srv)
 	paxosv1.RegisterUserServiceServer(s, srv)
