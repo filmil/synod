@@ -511,3 +511,62 @@ func TestSetAcceptedValue_PreservesHigherPromisedID(t *testing.T) {
 		t.Fatalf("AgentId tie-break failed: promised=%+v accepted=%+v val=%q err=%v", promised, accepted, string(val), err)
 	}
 }
+
+func TestGetKVEntriesByPrefix_TombstonesAndFFUpperBound(t *testing.T) {
+	s, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer s.Close()
+
+	if err := s.CommitKV("/p/live", []byte("v1"), "data", 1); err != nil {
+		t.Fatalf("CommitKV live: %v", err)
+	}
+	if err := s.CommitKV("/p/del", []byte("old"), "data", 1); err != nil {
+		t.Fatalf("CommitKV del v1: %v", err)
+	}
+	if err := s.CommitKV("/p/del", nil, "data", 2); err != nil {
+		t.Fatalf("CommitKV del v2 tombstone: %v", err)
+	}
+	if err := s.CommitKV("/q/other", []byte("x"), "data", 1); err != nil {
+		t.Fatalf("CommitKV other: %v", err)
+	}
+
+	liveOnly, err := s.GetKVsByPrefix("/p/")
+	if err != nil || len(liveOnly) != 1 || liveOnly[0].Key != "/p/live" {
+		t.Fatalf("GetKVsByPrefix expected only /p/live, got %+v (err=%v)", liveOnly, err)
+	}
+	withDel, err := s.GetKVEntriesByPrefix("/p/", true)
+	if err != nil || len(withDel) != 2 || withDel[0].Key != "/p/del" || !withDel[0].Deleted || withDel[0].Version != 2 {
+		t.Fatalf("GetKVEntriesByPrefix(includeDeleted=true) unexpected result: %+v (err=%v)", withDel, err)
+	}
+
+	// Trailing 0xFF byte must not wrap around to 0x00 and miss matching keys,
+	// while keys at/above the computed upper bound must be excluded.
+	ffPrefix := "/a\xff\xff"
+	if err := s.CommitKV(ffPrefix+"/k", []byte("ok"), "data", 1); err != nil {
+		t.Fatalf("CommitKV ff live: %v", err)
+	}
+	if err := s.CommitKV(ffPrefix+"/d", nil, "data", 2); err != nil {
+		t.Fatalf("CommitKV ff tombstone: %v", err)
+	}
+	if err := s.CommitKV("/b/x", []byte("outside"), "data", 1); err != nil {
+		t.Fatalf("CommitKV outside upper bound: %v", err)
+	}
+	ffEntries, err := s.GetKVEntriesByPrefix(ffPrefix, true)
+	if err != nil || len(ffEntries) != 2 {
+		t.Fatalf("expected 2 entries for 0xFF prefix, got %+v (err=%v)", ffEntries, err)
+	}
+	if bound, ok := prefixUpperBound("/\xfe"); !ok || bound != "/\xff" {
+		t.Fatalf("prefixUpperBound(\"/\\xfe\") = (%q, %v), want (\"/\\xff\", true)", bound, ok)
+	}
+	if bound, ok := prefixUpperBound(ffPrefix); !ok || bound != "/b" {
+		t.Fatalf("prefixUpperBound(%q) = (%q, %v), want (\"/b\", true)", ffPrefix, bound, ok)
+	}
+	if _, ok := prefixUpperBound("\xff\xff"); ok {
+		t.Fatalf("expected prefixUpperBound of all-0xFF string to return ok=false")
+	}
+	if _, ok := prefixUpperBound(""); ok {
+		t.Fatalf("expected prefixUpperBound of empty string to return ok=false")
+	}
+}

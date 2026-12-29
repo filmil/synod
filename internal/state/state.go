@@ -735,33 +735,62 @@ func (s *Store) GetAllKVs() ([]KVEntry, error) {
 	return entries, nil
 }
 
-// GetKVsByPrefix retrieves all non-deleted entries from the Key-Value store
-// that start with the specified prefix.
-func (s *Store) GetKVsByPrefix(prefix string) ([]KVEntry, error) {
+// prefixUpperBound returns the exclusive upper bound string for scanning keys
+// matching prefix without byte overflow on trailing 0xFF bytes. It returns
+// ("", false) when prefix is empty or every byte of prefix is 0xFF.
+func prefixUpperBound(prefix string) (string, bool) {
+	b := []byte(prefix)
+	for i := len(b) - 1; i >= 0; i-- {
+		if b[i] < 0xFF {
+			b[i]++
+			return string(b[:i+1]), true
+		}
+	}
+	return "", false
+}
+
+// GetKVEntriesByPrefix retrieves entries from the Key-Value store whose keys
+// start with prefix, ordered lexicographically by key.
+//
+// Parameters:
+//   - prefix: validated absolute Unix-style key prefix (handles trailing 0xFF
+//     bytes without wraparound).
+//   - includeDeleted: when true, includes deletion tombstone rows (Deleted=true)
+//     so callers such as Watch can replay deletions since a prior version.
+//
+// Returns the matching KVEntry slice, or an error if prefix validation or the
+// SQLite query fails.
+func (s *Store) GetKVEntriesByPrefix(prefix string, includeDeleted bool) ([]KVEntry, error) {
 	if err := ValidateKey(prefix); err != nil {
 		return nil, err
 	}
 
-	// Calculate the end range for the prefix to allow efficient SQLite indexing.
-	// E.g. prefix "/foo" -> range ["/foo", "/fop")
-	prefixEnd := prefix[:len(prefix)-1] + string(prefix[len(prefix)-1]+1)
+	prefixEnd, hasUpper := prefixUpperBound(prefix)
+	if !hasUpper {
+		return nil, fmt.Errorf("failed to compute upper bound for prefix %q", prefix)
+	}
+	query := `
+		SELECT key, value, type, version, deleted
+		FROM kv_store
+		WHERE key >= ? AND key < ?`
+	if !includeDeleted {
+		query += ` AND deleted = FALSE`
+	}
+	query += ` ORDER BY key`
 
-	rows, err := s.db.Query(`
-		SELECT key, value, type, version, deleted 
-		FROM kv_store 
-		WHERE key >= ? AND key < ? AND deleted = FALSE 
-		ORDER BY key`, prefix, prefixEnd)
+	rows, err := s.db.Query(query, prefix, prefixEnd)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	entries, err := scanKVRows(rows)
-	if err != nil {
-		return nil, err
-	}
+	return scanKVRows(rows)
+}
 
-	return entries, nil
+// GetKVsByPrefix retrieves all non-deleted entries from the Key-Value store
+// that start with the specified prefix.
+func (s *Store) GetKVsByPrefix(prefix string) ([]KVEntry, error) {
+	return s.GetKVEntriesByPrefix(prefix, false)
 }
 
 // LogMessage records an incoming or outgoing message and its reply to the database.

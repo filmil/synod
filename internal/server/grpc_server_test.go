@@ -195,6 +195,87 @@ func TestWatchStreamsInitialAndLiveUpdates(t *testing.T) {
 	}
 }
 
+func TestWatch_ReplaysTombstonesAndSuppressesOldVersions(t *testing.T) {
+	agentID, store, acceptor, cell, cleanup := setupTestGRPCServer(t)
+	defer cleanup()
+
+	ident, _ := store.GetIdentity("")
+	srv := NewPaxosServer(agentID, ident, store, acceptor, cell)
+
+	if err := store.CommitKV("/w/keep", []byte("v1"), "data", 1); err != nil {
+		t.Fatalf("CommitKV keep: %v", err)
+	}
+	if err := store.CommitKV("/w/gone", []byte("v1"), "data", 1); err != nil {
+		t.Fatalf("CommitKV gone v1: %v", err)
+	}
+	if err := store.CommitKV("/w/gone", nil, "data", 2); err != nil {
+		t.Fatalf("CommitKV gone tombstone v2: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	stream := &fakeWatchStream{ctx: ctx, notify: make(chan struct{}, 4)}
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Watch(&paxosv1.WatchRequest{Prefix: "/w/", SinceVersion: 1}, stream)
+	}()
+
+	<-stream.notify
+	// Emit a newer update on /w/keep and a brand-new key at Version 1 (<= SinceVersion 1).
+	if err := store.CommitKV("/w/keep", []byte("v2"), "data", 2); err != nil {
+		t.Fatalf("CommitKV keep v2: %v", err)
+	}
+	<-stream.notify
+	if err := store.CommitKV("/w/new", []byte("fresh"), "data", 1); err != nil {
+		t.Fatalf("CommitKV new v1: %v", err)
+	}
+	<-stream.notify
+	cancel()
+
+	if err := <-done; err != nil {
+		t.Fatalf("Watch returned error: %v", err)
+	}
+	if len(stream.events) != 3 {
+		t.Fatalf("expected 3 events (tombstone + live v2 + live new v1), got %d: %+v", len(stream.events), stream.events)
+	}
+	if stream.events[0].Key != "/w/gone" || stream.events[0].Version != 2 || !stream.events[0].Deleted {
+		t.Fatalf("expected deletion tombstone for /w/gone@2, got %+v", stream.events[0])
+	}
+	if stream.events[1].Key != "/w/keep" || stream.events[1].Version != 2 || stream.events[1].Deleted {
+		t.Fatalf("expected live update /w/keep@2, got %+v", stream.events[1])
+	}
+	if stream.events[2].Key != "/w/new" || stream.events[2].Version != 1 || stream.events[2].Deleted {
+		t.Fatalf("expected brand-new live key /w/new@1, got %+v", stream.events[2])
+	}
+
+	// Fresh Watch(SinceVersion=0) must NOT replay historical deletion tombstones.
+	ctx0, cancel0 := context.WithCancel(context.Background())
+	stream0 := &fakeWatchStream{ctx: ctx0, notify: make(chan struct{}, 4)}
+	done0 := make(chan error, 1)
+	go func() {
+		done0 <- srv.Watch(&paxosv1.WatchRequest{Prefix: "/w/", SinceVersion: 0}, stream0)
+	}()
+	<-stream0.notify
+	<-stream0.notify
+	cancel0()
+	if err := <-done0; err != nil {
+		t.Fatalf("Watch(SinceVersion=0) returned error: %v", err)
+	}
+	for _, ev := range stream0.events {
+		if ev.Deleted {
+			t.Fatalf("fresh Watch(SinceVersion=0) unexpectedly replayed historical tombstone: %+v", ev)
+		}
+	}
+
+	// Pre-canceled Watch context returns nil immediately.
+	canceled, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if err := srv.Watch(&paxosv1.WatchRequest{Prefix: "/w/", SinceVersion: 0}, &fakeWatchStream{ctx: canceled, notify: make(chan struct{}, 1)}); err != nil {
+		t.Fatalf("expected pre-canceled Watch to return nil, got %v", err)
+	}
+}
+
 func TestRunGRPCServerWithTLS13MTLS(t *testing.T) {
 	agentID, store, acceptor, cell, cleanup := setupTestGRPCServer(t)
 	defer cleanup()

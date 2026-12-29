@@ -326,9 +326,18 @@ func (a *UserAPI) Shutdown(ctx context.Context, req *paxosv1.ShutdownRequest) (*
 	return &paxosv1.ShutdownResponse{Success: true, Message: "Shutdown initiated. Entering lame duck mode."}, nil
 }
 
-// ReadPrefix returns all non-deleted Key-Value entries matching the specified prefix.
+// ReadPrefix performs a best-effort peer sync (non-linearizable) and returns
+// all non-deleted Key-Value entries matching prefix. It returns ctx.Err() if
+// ctx is canceled before or during sync.
 func (a *UserAPI) ReadPrefix(ctx context.Context, prefix string) (*paxosv1.ReadPrefixResponse, error) {
 	if err := state.ValidateKey(prefix); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	a.cell.SyncWithPeers(ctx)
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 

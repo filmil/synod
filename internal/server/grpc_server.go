@@ -192,21 +192,41 @@ func (s *PaxosServer) Shutdown(ctx context.Context, req *paxosv1.ShutdownRequest
 	return s.userAPI.Shutdown(ctx, req)
 }
 
-// Watch streams updates for all keys matching req.Prefix with version > req.SinceVersion.
+// Watch performs a best-effort peer sync and streams updates for keys matching
+// req.Prefix. On initial catch-up it emits entries with version > req.SinceVersion
+// (including deletion tombstones only when req.SinceVersion > 0 so fresh
+// watches do not replay historical deletes). Once caught up, it streams all
+// newer per-key updates including newly created keys at version 1. It returns
+// nil when the stream context is canceled.
 func (s *PaxosServer) Watch(req *paxosv1.WatchRequest, stream paxosv1.UserService_WatchServer) error {
 	if err := state.ValidateKey(req.Prefix); err != nil {
 		return err
 	}
 
+	ctx := stream.Context()
+	if ctx.Err() != nil {
+		return nil
+	}
+	if s.cell != nil {
+		s.cell.SyncWithPeers(ctx)
+		if ctx.Err() != nil {
+			return nil
+		}
+	}
+
 	ch, unsub := s.store.Subscribe(req.Prefix)
 	defer unsub()
 
+	includeDeleted := req.SinceVersion > 0
 	lastSent := make(map[string]uint64)
-	entries, err := s.store.GetKVsByPrefix(req.Prefix)
+	entries, err := s.store.GetKVEntriesByPrefix(req.Prefix, includeDeleted)
 	if err != nil {
 		return err
 	}
 	for _, e := range entries {
+		// Record every snapshot version (including <= SinceVersion) so older
+		// buffered channel duplicates cannot regress or leak through later.
+		lastSent[e.Key] = e.Version
 		if e.Version <= req.SinceVersion {
 			continue
 		}
@@ -219,10 +239,8 @@ func (s *PaxosServer) Watch(req *paxosv1.WatchRequest, stream paxosv1.UserServic
 		}); err != nil {
 			return err
 		}
-		lastSent[e.Key] = e.Version
 	}
 
-	ctx := stream.Context()
 	for {
 		select {
 		case <-ctx.Done():
@@ -231,6 +249,8 @@ func (s *PaxosServer) Watch(req *paxosv1.WatchRequest, stream paxosv1.UserServic
 			if !ok {
 				return nil
 			}
+			// Versions are per-key starting at 1, so only compare against lastSent
+			// for the same key (never drop brand-new live keys via req.SinceVersion).
 			if prev, seen := lastSent[ev.Key]; seen && ev.Version <= prev {
 				continue
 			}
