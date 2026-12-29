@@ -85,14 +85,46 @@ func NewStore(stateDir string) (*Store, error) {
 		return nil, fmt.Errorf("failed to open database: %w", err)
 	}
 
-	// Set SQLite to exclusive locking mode
-	if _, err := db.Exec("PRAGMA locking_mode = EXCLUSIVE;"); err != nil {
+	// Limit to a single pooled connection with no idle/lifetime recycling so
+	// connection-scoped EXCLUSIVE/WAL pragmas stay active for the Store lifetime.
+	db.SetMaxOpenConns(1)
+	db.SetConnMaxLifetime(0)
+	db.SetConnMaxIdleTime(0)
+
+	// Set and verify SQLite exclusive locking, WAL journaling, and FULL
+	// synchronous durability pragmas. SQLite returns the resulting mode string
+	// rather than raising an error when it refuses to switch modes.
+	var lockingMode string
+	if err := db.QueryRow("PRAGMA locking_mode = EXCLUSIVE;").Scan(&lockingMode); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("failed to set exclusive locking mode: %w", err)
 	}
-
-	// Limit to a single connection to avoid "database is locked" when using EXCLUSIVE mode.
-	db.SetMaxOpenConns(1)
+	if strings.ToLower(lockingMode) != "exclusive" {
+		db.Close()
+		return nil, fmt.Errorf("failed to enter exclusive locking mode: got %q, want \"exclusive\"", lockingMode)
+	}
+	var journalMode string
+	if err := db.QueryRow("PRAGMA journal_mode = WAL;").Scan(&journalMode); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to enable WAL journal mode: %w", err)
+	}
+	if strings.ToLower(journalMode) != "wal" {
+		db.Close()
+		return nil, fmt.Errorf("failed to enter WAL journal mode: got %q, want \"wal\"", journalMode)
+	}
+	if _, err := db.Exec("PRAGMA synchronous = FULL;"); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to set synchronous = FULL: %w", err)
+	}
+	var syncMode int
+	if err := db.QueryRow("PRAGMA synchronous;").Scan(&syncMode); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to query synchronous mode: %w", err)
+	}
+	if syncMode != 2 {
+		db.Close()
+		return nil, fmt.Errorf("failed to enable FULL synchronous mode: got %d, want 2", syncMode)
+	}
 
 	s := &Store{
 		db:       db,
@@ -366,11 +398,15 @@ func compareProposalID(a, b *paxosv1.ProposalID) int {
 	}
 }
 
-func (s *Store) getAcceptorStateLocked(key string) (promisedID *paxosv1.ProposalID, acceptedID *paxosv1.ProposalID, acceptedValue []byte, err error) {
+type sqlQueryer interface {
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+func (s *Store) getAcceptorStateWith(q sqlQueryer, key string) (promisedID *paxosv1.ProposalID, acceptedID *paxosv1.ProposalID, acceptedValue []byte, err error) {
 	var pIDNum, aIDNum sql.NullInt64
 	var pIDAgent, aIDAgent sql.NullString
 
-	err = s.db.QueryRow(`
+	err = q.QueryRow(`
 		SELECT promised_id_num, promised_id_agent, accepted_id_num, accepted_id_agent, accepted_value
 		FROM acceptor_state WHERE key = ?`, key).Scan(
 		&pIDNum, &pIDAgent, &aIDNum, &aIDAgent, &acceptedValue)
@@ -390,6 +426,10 @@ func (s *Store) getAcceptorStateLocked(key string) (promisedID *paxosv1.Proposal
 	}
 
 	return promisedID, acceptedID, acceptedValue, nil
+}
+
+func (s *Store) getAcceptorStateLocked(key string) (promisedID *paxosv1.ProposalID, acceptedID *paxosv1.ProposalID, acceptedValue []byte, err error) {
+	return s.getAcceptorStateWith(s.db, key)
 }
 
 // GetAcceptorState retrieves the highest promised and accepted proposal IDs, and the
@@ -438,6 +478,66 @@ func (s *Store) SetPromisedID(key string, id *paxosv1.ProposalID) error {
 	return nil
 }
 
+// SetPromisedIDAndLog atomically records a higher promised ProposalID (never
+// lowering an existing higher promise) and appends a message_log entry in a
+// single SQLite transaction.
+//
+// Parameters:
+//   - key: validated absolute Unix-style Paxos slot key.
+//   - id: non-nil ProposalID with Number <= math.MaxInt64.
+//   - msgType: message classification (e.g., "Prepare").
+//   - sender: agent ID that sent the request.
+//   - receiver: agent ID that handled the request.
+//   - message: serialized request payload bytes for message_log.
+//   - reply: serialized response payload bytes for message_log.
+//
+// Returns nil on commit, or an error if key/id validation or SQLite operations
+// fail (rolling back both writes).
+func (s *Store) SetPromisedIDAndLog(key string, id *paxosv1.ProposalID, msgType, sender, receiver string, message, reply []byte) error {
+	if err := ValidateKey(key); err != nil {
+		return err
+	}
+	if id == nil {
+		return fmt.Errorf("proposal ID is required")
+	}
+	if id.Number > math.MaxInt64 {
+		return fmt.Errorf("proposal ID number %d exceeds int64 range", id.Number)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	curPromised, _, _, err := s.getAcceptorStateWith(tx, key)
+	if err != nil {
+		return fmt.Errorf("failed to read acceptor state: %w", err)
+	}
+	if compareProposalID(id, curPromised) > 0 {
+		if _, err := tx.Exec(`
+			INSERT INTO acceptor_state (key, promised_id_num, promised_id_agent)
+			VALUES (?, ?, ?)
+			ON CONFLICT(key) DO UPDATE SET
+				promised_id_num = excluded.promised_id_num,
+				promised_id_agent = excluded.promised_id_agent`,
+			key, int64(id.Number), id.AgentId); err != nil {
+			return fmt.Errorf("failed to set promised ID: %w", err)
+		}
+	}
+	if _, err := tx.Exec(`
+		INSERT INTO message_log (type, sender, receiver, message, reply)
+		VALUES (?, ?, ?, ?, ?)`,
+		msgType, sender, receiver, message, reply); err != nil {
+		return fmt.Errorf("failed to log message: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit promised ID and log: %w", err)
+	}
+	return nil
+}
+
 // SetAcceptedValue records the acceptance of a proposal for a given key.
 // To uphold Paxos P2b and prevent equivocation, calls with id < promised_id or
 // id <= accepted_id are ignored without mutating persisted state.
@@ -476,6 +576,71 @@ func (s *Store) SetAcceptedValue(key string, id *paxosv1.ProposalID, value []byt
 		key, int64(id.Number), id.AgentId, int64(id.Number), id.AgentId, value)
 	if err != nil {
 		return fmt.Errorf("failed to set accepted value: %w", err)
+	}
+	return nil
+}
+
+// SetAcceptedValueAndLog atomically records an accepted proposal (enforcing
+// Paxos P2b so calls with id < promised_id or id <= accepted_id do not mutate
+// acceptor_state) and appends a message_log entry in a single SQLite
+// transaction.
+//
+// Parameters:
+//   - key: validated absolute Unix-style Paxos slot key.
+//   - id: non-nil ProposalID with Number <= math.MaxInt64.
+//   - value: accepted raw value bytes.
+//   - msgType: message classification (e.g., "Accept").
+//   - sender: agent ID that sent the request.
+//   - receiver: agent ID that handled the request.
+//   - message: serialized request payload bytes for message_log.
+//   - reply: serialized response payload bytes for message_log.
+//
+// Returns nil on commit, or an error if key/id validation or SQLite operations
+// fail (rolling back both writes).
+func (s *Store) SetAcceptedValueAndLog(key string, id *paxosv1.ProposalID, value []byte, msgType, sender, receiver string, message, reply []byte) error {
+	if err := ValidateKey(key); err != nil {
+		return err
+	}
+	if id == nil {
+		return fmt.Errorf("proposal ID is required")
+	}
+	if id.Number > math.MaxInt64 {
+		return fmt.Errorf("proposal ID number %d exceeds int64 range", id.Number)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	curPromised, curAccepted, _, err := s.getAcceptorStateWith(tx, key)
+	if err != nil {
+		return fmt.Errorf("failed to read acceptor state: %w", err)
+	}
+	if compareProposalID(id, curPromised) >= 0 && (curAccepted == nil || compareProposalID(id, curAccepted) > 0) {
+		if _, err := tx.Exec(`
+			INSERT INTO acceptor_state (key, promised_id_num, promised_id_agent, accepted_id_num, accepted_id_agent, accepted_value)
+			VALUES (?, ?, ?, ?, ?, ?)
+			ON CONFLICT(key) DO UPDATE SET
+				promised_id_num = excluded.promised_id_num,
+				promised_id_agent = excluded.promised_id_agent,
+				accepted_id_num = excluded.accepted_id_num,
+				accepted_id_agent = excluded.accepted_id_agent,
+				accepted_value = excluded.accepted_value`,
+			key, int64(id.Number), id.AgentId, int64(id.Number), id.AgentId, value); err != nil {
+			return fmt.Errorf("failed to set accepted value: %w", err)
+		}
+	}
+	if _, err := tx.Exec(`
+		INSERT INTO message_log (type, sender, receiver, message, reply)
+		VALUES (?, ?, ?, ?, ?)`,
+		msgType, sender, receiver, message, reply); err != nil {
+		return fmt.Errorf("failed to log message: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit accepted value and log: %w", err)
 	}
 	return nil
 }

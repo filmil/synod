@@ -422,8 +422,8 @@ func TestProposer_EarlyUnreachableQuorumExits(t *testing.T) {
 		},
 	}
 	p3 := NewProposer("proposer-agent", nil, []PeerClient{countedBH}, acceptor)
-	if _, err := p3.Propose(context.Background(), "/early/preloop", []byte("v"), QuorumAll); err == nil {
-		t.Fatalf("expected pre-loop Phase 1 rejection")
+	if pr, _, _ := p3.sendPrepare(context.Background(), p3.peers, "/early/preloop", &paxosv1.ProposalID{Number: 1, AgentId: "proposer-agent"}, "n2", 2); len(pr) != 0 {
+		t.Fatalf("expected 0 promises on pre-loop rejection, got %d", len(pr))
 	}
 	if acc, _, _ := p3.sendAccept(context.Background(), p3.peers, "/early/preloop", &paxosv1.ProposalID{Number: 1, AgentId: "proposer-agent"}, []byte("v"), "n2", 2); len(acc) != 0 {
 		t.Fatalf("expected 0 accepts on pre-loop rejection, got %d", len(acc))
@@ -1039,5 +1039,206 @@ func TestProposer_ResolveSlot_UndecidedAndPreemptionRetry(t *testing.T) {
 	p2rMu.Unlock()
 	if gotP2R < 2 {
 		t.Fatalf("expected >=2 Phase 2 attempts after waiting for slow peer, got %d", gotP2R)
+	}
+}
+
+func TestProposer_SameSlotSerializationAndLocalFastForward(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	acceptor := NewAcceptor("proposer-agent", nil, store)
+
+	// 1. Propose fast-forwards ProposalId.Number past local promisedID (skipped when selfExcluded).
+	if err := store.SetPromisedID("/ser/ff", &paxosv1.ProposalID{Number: 11, AgentId: "other"}); err != nil {
+		t.Fatalf("SetPromisedID: %v", err)
+	}
+	var ffMu sync.Mutex
+	var ffNum uint64
+	ffPeer := &hookPeer{
+		mockPeer: mockPeer{agentID: "p1"},
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			ffMu.Lock()
+			if ffNum == 0 {
+				ffNum = req.ProposalId.Number
+			}
+			ffMu.Unlock()
+			return &paxosv1.PromiseResponse{AgentId: "p1", Promised: true, HighestPromisedId: req.ProposalId}, nil
+		},
+	}
+	pFF := NewProposer("proposer-agent", nil, []PeerClient{ffPeer}, acceptor)
+	if _, err := pFF.Propose(context.Background(), "/ser/ff", []byte("v"), QuorumMajority); err != nil {
+		t.Fatalf("Propose /ser/ff failed: %v", err)
+	}
+	ffMu.Lock()
+	gotFF := ffNum
+	ffMu.Unlock()
+	if gotFF != 12 {
+		t.Fatalf("expected Propose to fast-forward past local promisedID=11 to 12, got %d", gotFF)
+	}
+
+	var exMu sync.Mutex
+	var exNum uint64
+	exPeer := &hookPeer{
+		mockPeer: mockPeer{agentID: "p1"},
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			exMu.Lock()
+			if exNum == 0 {
+				exNum = req.ProposalId.Number
+			}
+			exMu.Unlock()
+			return &paxosv1.PromiseResponse{AgentId: "p1", Promised: true, HighestPromisedId: req.ProposalId}, nil
+		},
+	}
+	pEx := NewProposer("proposer-agent", nil, []PeerClient{exPeer}, acceptor)
+	pEx.setSelfExcluded(true)
+	pEx.SetElectorate([]PeerClient{exPeer}, 1)
+	if _, err := pEx.Propose(context.Background(), "/ser/ff", []byte("v"), QuorumMajority); err != nil {
+		t.Fatalf("Propose selfExcluded failed: %v", err)
+	}
+	exMu.Lock()
+	gotEx := exNum
+	exMu.Unlock()
+	if gotEx != 1 {
+		t.Fatalf("expected selfExcluded Propose to skip local fast-forward and send 1, got %d", gotEx)
+	}
+
+	// 2. Concurrent Propose and resolveSlot on the same slot serialize without overlap;
+	// distinct slots execute concurrently; canceled waiter cleans up slotLocks.
+	var (
+		inflightMu    sync.Mutex
+		sameActive    int
+		maxSameActive int
+	)
+	enteredA := make(chan struct{}, 4)
+	releaseA := make(chan struct{})
+	var releaseAOnce sync.Once
+	enteredB := make(chan struct{}, 1)
+	serPeer := &hookPeer{
+		mockPeer: mockPeer{agentID: "p1"},
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			if req.Key == "/ser/same" {
+				inflightMu.Lock()
+				sameActive++
+				if sameActive > maxSameActive {
+					maxSameActive = sameActive
+				}
+				inflightMu.Unlock()
+				select {
+				case enteredA <- struct{}{}:
+				default:
+				}
+				select {
+				case <-releaseA:
+				case <-ctx.Done():
+					inflightMu.Lock()
+					sameActive--
+					inflightMu.Unlock()
+					return nil, ctx.Err()
+				}
+				inflightMu.Lock()
+				sameActive--
+				inflightMu.Unlock()
+			}
+			if req.Key == "/ser/other" {
+				select {
+				case enteredB <- struct{}{}:
+				default:
+				}
+			}
+			return &paxosv1.PromiseResponse{AgentId: "p1", Promised: true, HighestPromisedId: req.ProposalId}, nil
+		},
+		acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+			return &paxosv1.AcceptedResponse{AgentId: "p1", Accepted: true, HighestPromisedId: req.ProposalId}, nil
+		},
+	}
+	pSer := NewProposer("proposer-agent", nil, []PeerClient{serPeer}, acceptor)
+	errCh := make(chan error, 3)
+
+	go func() {
+		_, err := pSer.Propose(context.Background(), "/ser/same", []byte("one"), QuorumMajority)
+		errCh <- err
+	}()
+	<-enteredA
+
+	// Distinct key must proceed immediately while /ser/same is held.
+	otherDone := make(chan error, 1)
+	go func() {
+		_, err := pSer.Propose(context.Background(), "/ser/other", []byte("two"), QuorumMajority)
+		otherDone <- err
+	}()
+	select {
+	case <-enteredB:
+	case <-time.After(2 * time.Second):
+		releaseAOnce.Do(func() { close(releaseA) })
+		t.Fatalf("distinct key /ser/other was blocked by /ser/same lock")
+	}
+	if err := <-otherDone; err != nil {
+		releaseAOnce.Do(func() { close(releaseA) })
+		t.Fatalf("Propose /ser/other failed: %v", err)
+	}
+
+	// Pre-canceled context returns context.Canceled immediately without leaking slotLocks.
+	preCanceled, cancelPre := context.WithCancel(context.Background())
+	cancelPre()
+	if _, err := pSer.acquireSlot(preCanceled, "/ser/same"); !errors.Is(err, context.Canceled) {
+		releaseAOnce.Do(func() { close(releaseA) })
+		t.Fatalf("expected context.Canceled for pre-canceled acquireSlot, got %v", err)
+	}
+
+	// Timed-out waiter on /ser/same exits promptly with context.DeadlineExceeded.
+	cancelCtx, cancelWait := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancelWait()
+	if _, _, err := pSer.resolveSlot(cancelCtx, "/ser/same", QuorumMajority); !errors.Is(err, context.DeadlineExceeded) {
+		releaseAOnce.Do(func() { close(releaseA) })
+		t.Fatalf("expected DeadlineExceeded waiting on busy slot, got %v", err)
+	}
+
+	// Concurrent Propose and resolveSlot on /ser/same wait cleanly until holder finishes.
+	go func() {
+		_, err := pSer.Propose(context.Background(), "/ser/same", []byte("one-b"), QuorumMajority)
+		errCh <- err
+	}()
+	go func() {
+		_, _, err := pSer.resolveSlot(context.Background(), "/ser/same", QuorumMajority)
+		errCh <- err
+	}()
+	waitDeadline := time.Now().Add(2 * time.Second)
+	for {
+		pSer.slotMu.Lock()
+		refs := 0
+		if e := pSer.slotLocks["/ser/same"]; e != nil {
+			refs = e.refs
+		}
+		pSer.slotMu.Unlock()
+		if refs >= 3 {
+			break
+		}
+		if time.Now().After(waitDeadline) {
+			releaseAOnce.Do(func() { close(releaseA) })
+			t.Fatalf("timed out waiting for concurrent Propose and resolveSlot to queue on /ser/same (refs=%d)", refs)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	releaseAOnce.Do(func() { close(releaseA) })
+
+	for i := 0; i < 3; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("serialized same-slot call %d failed: %v", i, err)
+		}
+	}
+	inflightMu.Lock()
+	gotMax := maxSameActive
+	inflightMu.Unlock()
+	if gotMax != 1 {
+		t.Fatalf("same-slot Prepare overlapped: maxSameActive=%d, want 1", gotMax)
+	}
+	pSer.slotMu.Lock()
+	remainingLocks := len(pSer.slotLocks)
+	pSer.slotMu.Unlock()
+	if remainingLocks != 0 {
+		t.Fatalf("expected pSer.slotLocks to be empty after release, got %d", remainingLocks)
 	}
 }

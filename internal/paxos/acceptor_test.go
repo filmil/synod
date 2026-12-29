@@ -118,3 +118,65 @@ func TestAcceptor_ValidatorRejectionSignsResponse(t *testing.T) {
 		t.Fatalf("expected signed validator rejection from %s, got verified=%v signer=%q err=%v", agentID, verified, signerID, vErr)
 	}
 }
+
+func TestAcceptor_DuplicateBallotRejectsEquivocatingValue(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	ident, err := identity.Generate("acceptor-eq")
+	if err != nil {
+		t.Fatalf("identity.Generate: %v", err)
+	}
+	agentID := ident.AgentID()
+	a := NewAcceptor(agentID, ident, store)
+	ctx := context.Background()
+	propID := &paxosv1.ProposalID{Number: 7, AgentId: "proposer-a"}
+
+	pResp, err := a.Prepare(ctx, &paxosv1.PrepareRequest{
+		AgentId:    "proposer-a",
+		ProposalId: propID,
+		Key:        "/eq/key@1",
+	})
+	if err != nil || !pResp.GetPromised() {
+		t.Fatalf("Prepare failed: resp=%+v err=%v", pResp, err)
+	}
+	aResp, err := a.Accept(ctx, &paxosv1.AcceptRequest{
+		AgentId:    "proposer-a",
+		ProposalId: propID,
+		Key:        "/eq/key@1",
+		Value:      []byte("first"),
+	})
+	if err != nil || !aResp.GetAccepted() {
+		t.Fatalf("initial Accept failed: resp=%+v err=%v", aResp, err)
+	}
+	dupResp, err := a.Accept(ctx, &paxosv1.AcceptRequest{
+		AgentId:    "proposer-a",
+		ProposalId: propID,
+		Key:        "/eq/key@1",
+		Value:      []byte("first"),
+	})
+	if err != nil || !dupResp.GetAccepted() {
+		t.Fatalf("idempotent duplicate Accept failed: resp=%+v err=%v", dupResp, err)
+	}
+	eqResp, err := a.Accept(ctx, &paxosv1.AcceptRequest{
+		AgentId:    "proposer-a",
+		ProposalId: propID,
+		Key:        "/eq/key@1",
+		Value:      []byte("evil"),
+	})
+	if err != nil {
+		t.Fatalf("equivocating Accept returned error: %v", err)
+	}
+	if eqResp.GetAccepted() {
+		t.Fatalf("expected equivocating Accept with same ProposalID to be rejected")
+	}
+	if verified, signerID, _, vErr := identity.VerifyAuthenticatedSender(eqResp); vErr != nil || !verified || signerID != agentID {
+		t.Fatalf("expected signed equivocation rejection from %s, got verified=%v signer=%q err=%v", agentID, verified, signerID, vErr)
+	}
+	if _, gotA, gotVal, err := store.GetAcceptorState("/eq/key@1"); err != nil || gotA == nil || gotA.Number != 7 || string(gotVal) != "first" {
+		t.Fatalf("expected accepted value to stay \"first\", got accepted=%+v val=%q err=%v", gotA, string(gotVal), err)
+	}
+}
