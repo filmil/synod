@@ -1690,3 +1690,232 @@ func TestUserAPI_AcquireLock_RetriesResolveContentionAndFailsFastOnPartition(t *
 		}
 	})
 }
+
+func TestUserAPI_RenewLock_FencingNoShrinkAndNestedPrevalidation(t *testing.T) {
+	api, store, cleanup := setupTest(t)
+	defer cleanup()
+
+	agentID, _ := store.GetAgentID()
+	now := time.Now()
+
+	// 0. Invalid KeyPath rejected cleanly.
+	if resp, err := api.RenewLock(context.Background(), &paxosv1.RenewLockRequest{
+		KeyPath: "relative/path/_lockable", DurationMs: 5_000,
+	}); err != nil || resp.GetSuccess() {
+		t.Fatalf("expected invalid KeyPath RenewLock rejected, got resp=%+v err=%v", resp, err)
+	}
+	if resp, err := api.ReleaseLock(context.Background(), &paxosv1.ReleaseLockRequest{
+		KeyPath: "relative/path/_lockable",
+	}); err != nil || resp.GetSuccess() {
+		t.Fatalf("expected invalid KeyPath ReleaseLock rejected, got resp=%+v err=%v", resp, err)
+	}
+
+	// 1. Expired lock owned by self cannot be resurrected via RenewLock.
+	selfExpired, _ := json.Marshal(LockData{AgentID: agentID, ExpiresAt: now.Add(-time.Second).UnixNano()})
+	if err := store.CommitKV("/r/self-exp/_lockable", selfExpired, "data", 1); err != nil {
+		t.Fatalf("seed self-exp: %v", err)
+	}
+	if resp, err := api.RenewLock(context.Background(), &paxosv1.RenewLockRequest{
+		KeyPath: "/r/self-exp/_lockable", DurationMs: 10_000,
+	}); err != nil || resp.GetSuccess() {
+		t.Fatalf("expected expired owner RenewLock rejected, got resp=%+v err=%v", resp, err)
+	}
+
+	// 2. Expired lock owned by foreign agent cannot be stolen via RenewLock.
+	foreignExpired, _ := json.Marshal(LockData{AgentID: "other-agent", ExpiresAt: now.Add(-time.Second).UnixNano()})
+	if err := store.CommitKV("/r/foreign-exp/_lockable", foreignExpired, "data", 1); err != nil {
+		t.Fatalf("seed foreign-exp: %v", err)
+	}
+	if resp, err := api.RenewLock(context.Background(), &paxosv1.RenewLockRequest{
+		KeyPath: "/r/foreign-exp/_lockable", DurationMs: 10_000,
+	}); err != nil || resp.GetSuccess() {
+		t.Fatalf("expected foreign expired RenewLock rejected, got resp=%+v err=%v", resp, err)
+	}
+
+	// 3. Nested RenewLock pre-validates inner segment before extending outer.
+	outerPath := "/r/outer/_lockable"
+	innerPath := outerPath + "/inner/_lockable"
+	outerExpiry := now.Add(5 * time.Second).UnixNano()
+	outerRaw, _ := json.Marshal(LockData{AgentID: agentID, ExpiresAt: outerExpiry})
+	innerForeign, _ := json.Marshal(LockData{AgentID: "other-agent", ExpiresAt: now.Add(10 * time.Second).UnixNano()})
+	_ = store.CommitKV(outerPath, outerRaw, "data", 1)
+	_ = store.CommitKV(innerPath, innerForeign, "data", 1)
+	if resp, err := api.RenewLock(context.Background(), &paxosv1.RenewLockRequest{
+		KeyPath: innerPath + "/res", DurationMs: 20_000,
+	}); err != nil || resp.GetSuccess() {
+		t.Fatalf("expected nested RenewLock with foreign inner lock to fail, got resp=%+v err=%v", resp, err)
+	}
+	if gotOuter, _, ver, _, _ := store.GetKVEntry(outerPath); ver != 1 || !bytes.Equal(gotOuter, outerRaw) {
+		t.Fatalf("expected outer lock untouched when inner lock failed pre-validation, got ver=%d raw=%q", ver, gotOuter)
+	}
+
+	// 4. Shorter RenewLock never shrinks an active lease.
+	longExpiry := now.Add(30 * time.Second).UnixNano()
+	longRaw, _ := json.Marshal(LockData{AgentID: agentID, ExpiresAt: longExpiry})
+	_ = store.CommitKV("/r/long/_lockable", longRaw, "data", 1)
+	if resp, err := api.RenewLock(context.Background(), &paxosv1.RenewLockRequest{
+		KeyPath: "/r/long/_lockable", DurationMs: 2_000,
+	}); err != nil || !resp.GetSuccess() {
+		t.Fatalf("expected shorter active RenewLock to succeed idempotently, got resp=%+v err=%v", resp, err)
+	}
+	if gotRaw, _, ver, _, _ := store.GetKVEntry("/r/long/_lockable"); ver != 1 || !bytes.Equal(gotRaw, longRaw) {
+		t.Fatalf("expected longer active lease untouched (no CAS shrink), got ver=%d raw=%q", ver, gotRaw)
+	}
+
+	// 5. Concurrent same-agent renewal mismatch succeeds idempotently when active expiry >= requested.
+	concNow := time.Now()
+	shortExpiry := concNow.Add(10 * time.Second).UnixNano()
+	shortRaw, _ := json.Marshal(LockData{AgentID: agentID, ExpiresAt: shortExpiry})
+	_ = store.CommitKV("/r/conc/_lockable", shortRaw, "data", 1)
+	renewedExpiry := concNow.Add(60 * time.Second).UnixNano()
+	renewedRaw, _ := json.Marshal(LockData{AgentID: agentID, ExpiresAt: renewedExpiry})
+	var raceMu sync.Mutex
+	raceOnce := false
+	peer := &mockPeer{
+		agentID: "peer-1",
+		syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+			return &paxosv1.SyncResponse{AgentId: "peer-1"}, nil
+		},
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			raceMu.Lock()
+			if !raceOnce {
+				raceOnce = true
+				_ = store.CommitKV("/r/conc/_lockable", renewedRaw, "data", 2)
+			}
+			raceMu.Unlock()
+			return &paxosv1.PromiseResponse{AgentId: "peer-1", Promised: true, HighestPromisedId: req.ProposalId}, nil
+		},
+	}
+	_ = store.AddMember("peer-1", state.PeerInfo{ShortName: "P1", GRPCAddr: "127.0.0.1:1"})
+	api.cell.SetPeers([]paxos.PeerClient{peer})
+	// Force CAS old-value mismatch via a local bump before accept.
+	if resp, err := api.RenewLock(context.Background(), &paxosv1.RenewLockRequest{
+		KeyPath: "/r/conc/_lockable", DurationMs: 20_000,
+	}); err != nil || !resp.GetSuccess() {
+		t.Fatalf("expected concurrent same-agent RenewLock to succeed idempotently, got resp=%+v err=%v", resp, err)
+	}
+	raceMu.Lock()
+	triggered := raceOnce
+	raceMu.Unlock()
+	if !triggered {
+		t.Fatalf("expected concurrent CAS race hook to fire")
+	}
+	if gotRaw, _, ver, _, _ := store.GetKVEntry("/r/conc/_lockable"); ver != 2 || !bytes.Equal(gotRaw, renewedRaw) {
+		t.Fatalf("expected concurrent v2 renewed lease preserved, got ver=%d raw=%q", ver, gotRaw)
+	}
+
+	// 6. Concurrent same-agent renewal with shorter expiry retries CAS against new value.
+	shorterNow := time.Now()
+	s1Raw, _ := json.Marshal(LockData{AgentID: agentID, ExpiresAt: shorterNow.Add(5 * time.Second).UnixNano()})
+	s2Raw, _ := json.Marshal(LockData{AgentID: agentID, ExpiresAt: shorterNow.Add(8 * time.Second).UnixNano()})
+	_ = store.CommitKV("/r/conc2/_lockable", s1Raw, "data", 1)
+	var s2Mu sync.Mutex
+	s2Done := false
+	peer.prepareFn = func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+		s2Mu.Lock()
+		if !s2Done && strings.HasPrefix(req.Key, "/r/conc2/_lockable@") {
+			s2Done = true
+			_ = store.CommitKV("/r/conc2/_lockable", s2Raw, "data", 2)
+		}
+		s2Mu.Unlock()
+		return &paxosv1.PromiseResponse{AgentId: "peer-1", Promised: true, HighestPromisedId: req.ProposalId}, nil
+	}
+	if resp, err := api.RenewLock(context.Background(), &paxosv1.RenewLockRequest{
+		KeyPath: "/r/conc2/_lockable", DurationMs: 25_000,
+	}); err != nil || !resp.GetSuccess() {
+		t.Fatalf("expected concurrent shorter-expiry RenewLock retry to succeed, got resp=%+v err=%v", resp, err)
+	}
+	if _, _, ver, _, _ := store.GetKVEntry("/r/conc2/_lockable"); ver != 3 {
+		t.Fatalf("expected retried renewal to commit v3, got %d", ver)
+	}
+}
+
+func TestUserAPI_ReleaseLock_FallsBackToQuorumMajorityOnMinorityFault(t *testing.T) {
+	api, store, cleanup := setupTest(t)
+	defer cleanup()
+
+	agentID, _ := store.GetAgentID()
+	outerPath := "/rel/outer/_lockable"
+	innerPath := outerPath + "/inner/_lockable"
+	lockRaw, _ := json.Marshal(LockData{AgentID: agentID, ExpiresAt: time.Now().Add(20 * time.Second).UnixNano()})
+	_ = store.CommitKV(outerPath, lockRaw, "data", 1)
+	_ = store.CommitKV(innerPath, lockRaw, "data", 1)
+
+	healthy := &mockPeer{
+		agentID: "peer-1",
+		syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+			return &paxosv1.SyncResponse{AgentId: "peer-1"}, nil
+		},
+		kvEntries: map[string]*paxosv1.GetKVEntryResponse{
+			outerPath: {Key: outerPath, Value: lockRaw, Type: "data", Version: 1},
+			innerPath: {Key: innerPath, Value: lockRaw, Type: "data", Version: 1},
+		},
+	}
+	blackholed := &blockingReadPeer{
+		mockPeer: mockPeer{
+			agentID: "peer-2",
+			syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+			prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+			acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		},
+	}
+	_ = store.AddMember("peer-1", state.PeerInfo{ShortName: "P1", GRPCAddr: "127.0.0.1:1"})
+	_ = store.AddMember("peer-2", state.PeerInfo{ShortName: "P2", GRPCAddr: "127.0.0.1:2"})
+	api.cell.SetPeers([]paxos.PeerClient{healthy, blackholed})
+
+	// Check preferMajority deterministically: once QuorumAll fails on a minority
+	// fault, releaseSingleLock returns preferMajority=true for outer segments.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	preferMaj, relResp, err := api.releaseSingleLock(ctx, innerPath, agentID, false)
+	if err != nil || relResp != nil || !preferMaj {
+		t.Fatalf("expected inner releaseSingleLock to fall back and return preferMajority=true, got preferMaj=%v resp=%+v err=%v", preferMaj, relResp, err)
+	}
+	preferMaj2, relResp2, err2 := api.releaseSingleLock(ctx, outerPath, agentID, preferMaj)
+	if err2 != nil || relResp2 != nil || !preferMaj2 {
+		t.Fatalf("expected outer releaseSingleLock with preferMajority=true to succeed, got preferMaj=%v resp=%+v err=%v", preferMaj2, relResp2, err2)
+	}
+	for _, p := range []string{outerPath, innerPath} {
+		if got, _, _, del, _ := store.GetKVEntry(p); !del || len(got) != 0 {
+			t.Fatalf("expected lock %s cleared, got val=%q del=%v", p, got, del)
+		}
+	}
+	// Verify foreign takeover or concurrent renewal during QuorumAll fallback
+	// returns success without deleting the new lease.
+	takeoverPath := "/rel/takeover/_lockable"
+	selfOld, _ := json.Marshal(LockData{AgentID: agentID, ExpiresAt: time.Now().Add(20 * time.Second).UnixNano()})
+	otherNew, _ := json.Marshal(LockData{AgentID: "other-holder", ExpiresAt: time.Now().Add(30 * time.Second).UnixNano()})
+	_ = store.CommitKV(takeoverPath, selfOld, "data", 1)
+	healthy.mu.Lock()
+	healthy.kvEntries[takeoverPath] = &paxosv1.GetKVEntryResponse{Key: takeoverPath, Value: selfOld, Type: "data", Version: 1}
+	healthy.mu.Unlock()
+	var tkOnce sync.Once
+	healthy.prepareFn = func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+		if strings.HasPrefix(req.Key, takeoverPath+"@") {
+			tkOnce.Do(func() {
+				_ = store.CommitKV(takeoverPath, otherNew, "data", 2)
+				healthy.mu.Lock()
+				healthy.kvEntries[takeoverPath] = &paxosv1.GetKVEntryResponse{Key: takeoverPath, Value: otherNew, Type: "data", Version: 2}
+				healthy.mu.Unlock()
+			})
+		}
+		return &paxosv1.PromiseResponse{AgentId: "peer-1", Promised: true, HighestPromisedId: req.ProposalId}, nil
+	}
+	tkCtx, tkCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer tkCancel()
+	if tkResp, tkErr := api.ReleaseLock(tkCtx, &paxosv1.ReleaseLockRequest{KeyPath: takeoverPath}); tkErr != nil || !tkResp.GetSuccess() {
+		t.Fatalf("expected foreign takeover during ReleaseLock fallback to succeed cleanly, got resp=%+v err=%v", tkResp, tkErr)
+	}
+	if got, _, ver, _, _ := store.GetKVEntry(takeoverPath); ver != 2 || !bytes.Equal(got, otherNew) {
+		t.Fatalf("expected foreign holder lease untouched, got ver=%d val=%q", ver, got)
+	}
+}

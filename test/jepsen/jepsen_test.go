@@ -2941,3 +2941,156 @@ func TestJepsen_EvictedMemberAutoRejoinsViaAuthenticatedJoinCluster(t *testing.T
 		t.Fatalf("rejoined node 2 AcquireLock failed: err=%v msg=%s", lErr, lResp.GetMessage())
 	}
 }
+
+// TestJepsen_LockRenewExpiryFencingAndMinorityFaultRelease verifies that
+// RenewLock rejects expired owner, active/expired foreign locks without
+// shrinking active leases, and that ReleaseLock succeeds promptly via
+// QuorumMajority fallback when a minority peer is blackholed.
+func TestJepsen_LockRenewExpiryFencingAndMinorityFaultRelease(t *testing.T) {
+	c := NewJepsenCluster(t, ClusterOptions{
+		NumNodes:     3,
+		EnableMTLS:   true,
+		SyncInterval: 0,
+		PingInterval: 0,
+	})
+
+	// Phase A: expired lock cannot be resurrected by ex-holder or hijacked by another agent via RenewLock.
+	singleLock := "/jepsen/lockops/_lockable"
+	acqCtx, acqCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	acqResp, acqErr := c.UserClient[0].AcquireLock(acqCtx, &paxosv1.AcquireLockRequest{
+		KeyPath:    singleLock,
+		DurationMs: 10000,
+	})
+	acqCancel()
+	if acqErr != nil || !acqResp.GetSuccess() {
+		t.Fatalf("node 0 AcquireLock failed: err=%v msg=%s", acqErr, acqResp.GetMessage())
+	}
+	// Active foreign RenewLock must fail cleanly.
+	actForeignCtx, actForeignCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	actForeignResp, actForeignErr := c.UserClient[1].RenewLock(actForeignCtx, &paxosv1.RenewLockRequest{
+		KeyPath:    singleLock,
+		DurationMs: 10000,
+	})
+	actForeignCancel()
+	if actForeignErr != nil || actForeignResp.GetSuccess() {
+		t.Fatalf("active foreign RenewLock should fail cleanly: err=%v msg=%s", actForeignErr, actForeignResp.GetMessage())
+	}
+	// Re-acquire a short lease on a fresh key and let it expire.
+	expLock := "/jepsen/lockops-exp/_lockable"
+	expAcqCtx, expAcqCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	expAcqResp, expAcqErr := c.UserClient[0].AcquireLock(expAcqCtx, &paxosv1.AcquireLockRequest{
+		KeyPath:    expLock,
+		DurationMs: 350,
+	})
+	expAcqCancel()
+	if expAcqErr != nil || !expAcqResp.GetSuccess() {
+		t.Fatalf("node 0 short AcquireLock failed: err=%v msg=%s", expAcqErr, expAcqResp.GetMessage())
+	}
+	time.Sleep(450 * time.Millisecond)
+
+	resurrectCtx, resurrectCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	resurrectResp, resurrectErr := c.UserClient[0].RenewLock(resurrectCtx, &paxosv1.RenewLockRequest{
+		KeyPath:    expLock,
+		DurationMs: 10000,
+	})
+	resurrectCancel()
+	if resurrectErr != nil || resurrectResp.GetSuccess() {
+		t.Fatalf("expired holder node 0 RenewLock should fail cleanly: err=%v msg=%s", resurrectErr, resurrectResp.GetMessage())
+	}
+
+	hijackCtx, hijackCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	hijackResp, hijackErr := c.UserClient[1].RenewLock(hijackCtx, &paxosv1.RenewLockRequest{
+		KeyPath:    expLock,
+		DurationMs: 10000,
+	})
+	hijackCancel()
+	if hijackErr != nil || hijackResp.GetSuccess() {
+		t.Fatalf("expired foreign node 1 RenewLock should fail cleanly: err=%v msg=%s", hijackErr, hijackResp.GetMessage())
+	}
+
+	// Phase B: shorter RenewLock never shrinks active nested lease expiry.
+	nestedKey := "/jepsen/lockops/outer/_lockable/inner/_lockable/res"
+	outerLock := "/jepsen/lockops/outer/_lockable"
+	innerLock := "/jepsen/lockops/outer/_lockable/inner/_lockable"
+	nAcqCtx, nAcqCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	nAcqResp, nAcqErr := c.UserClient[0].AcquireLock(nAcqCtx, &paxosv1.AcquireLockRequest{
+		KeyPath:    nestedKey,
+		DurationMs: 15000,
+	})
+	nAcqCancel()
+	if nAcqErr != nil || !nAcqResp.GetSuccess() {
+		t.Fatalf("node 0 nested AcquireLock failed: err=%v msg=%s", nAcqErr, nAcqResp.GetMessage())
+	}
+
+	type lockJSON struct {
+		AgentID   string `json:"agent_id"`
+		ExpiresAt int64  `json:"expires_at"`
+	}
+	readExpiry := func(lockPath string) int64 {
+		t.Helper()
+		raw, _, _, _, err := c.Nodes[0].Store.GetKVEntry(lockPath)
+		if err != nil || len(raw) == 0 {
+			t.Fatalf("read lock %s failed: len=%d err=%v", lockPath, len(raw), err)
+		}
+		var ld lockJSON
+		if err := json.Unmarshal(raw, &ld); err != nil {
+			t.Fatalf("unmarshal lock %s: %v", lockPath, err)
+		}
+		return ld.ExpiresAt
+	}
+	outerBefore := readExpiry(outerLock)
+	innerBefore := readExpiry(innerLock)
+
+	shrinkCtx, shrinkCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	shrinkResp, shrinkErr := c.UserClient[0].RenewLock(shrinkCtx, &paxosv1.RenewLockRequest{
+		KeyPath:    nestedKey,
+		DurationMs: 2000,
+	})
+	shrinkCancel()
+	if shrinkErr != nil || !shrinkResp.GetSuccess() {
+		t.Fatalf("shorter active RenewLock failed: err=%v msg=%s", shrinkErr, shrinkResp.GetMessage())
+	}
+	if after := readExpiry(outerLock); after < outerBefore {
+		t.Fatalf("RenewLock shrank outer lease expiry: got %d, before %d", after, outerBefore)
+	}
+	if after := readExpiry(innerLock); after < innerBefore {
+		t.Fatalf("RenewLock shrank inner lease expiry: got %d, before %d", after, innerBefore)
+	}
+
+	// Phase C: ReleaseLock completes promptly (< 10s, well before the 20s lease TTL)
+	// with minority node 2 blackholed.
+	relKey := "/jepsen/lockops/rel/_lockable/inner/_lockable/res"
+	rAcqCtx, rAcqCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	rAcqResp, rAcqErr := c.UserClient[0].AcquireLock(rAcqCtx, &paxosv1.AcquireLockRequest{
+		KeyPath:    relKey,
+		DurationMs: 20000,
+	})
+	rAcqCancel()
+	if rAcqErr != nil || !rAcqResp.GetSuccess() {
+		t.Fatalf("node 0 Phase C AcquireLock failed: err=%v msg=%s", rAcqErr, rAcqResp.GetMessage())
+	}
+	c.Mesh.Isolate(2, ModeBlackhole)
+	relStart := time.Now()
+	relCtx, relCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	relResp, relErr := c.UserClient[0].ReleaseLock(relCtx, &paxosv1.ReleaseLockRequest{
+		KeyPath: relKey,
+	})
+	relCancel()
+	relElapsed := time.Since(relStart)
+	if relErr != nil || !relResp.GetSuccess() {
+		t.Fatalf("ReleaseLock stalled/failed under minority blackhole after %v: err=%v msg=%s", relElapsed, relErr, relResp.GetMessage())
+	}
+	if relElapsed >= 10*time.Second {
+		t.Fatalf("ReleaseLock took %v (>= 10s) under minority blackhole", relElapsed)
+	}
+
+	handoffCtx, handoffCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	handoffResp, handoffErr := c.UserClient[1].AcquireLock(handoffCtx, &paxosv1.AcquireLockRequest{
+		KeyPath:    relKey,
+		DurationMs: 15000,
+	})
+	handoffCancel()
+	if handoffErr != nil || !handoffResp.GetSuccess() {
+		t.Fatalf("node 1 failed immediate AcquireLock after node 0 ReleaseLock under minority blackhole: err=%v msg=%s", handoffErr, handoffResp.GetMessage())
+	}
+}
