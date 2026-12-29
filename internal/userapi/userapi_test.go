@@ -1311,3 +1311,51 @@ func TestUserAPI_Read_UsesCommittedElectorateSize(t *testing.T) {
 		t.Fatalf("expected READ_QUORUM_MAJORITY to fail with 0 connected peers in a 3-node committed electorate")
 	}
 }
+
+func TestUserAPI_ReadPrefix_SyncsPeersAndChecksContext(t *testing.T) {
+	api, store, cleanup := setupTest(t)
+	defer cleanup()
+
+	var syncCalls int
+	cancelInSync := false
+	cancelCtx, cancelInFn := context.WithCancel(context.Background())
+	peer1 := &mockPeer{
+		agentID: "peer-1",
+		syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+			syncCalls++
+			if cancelInSync {
+				cancelInFn()
+			}
+			return &paxosv1.SyncResponse{
+				AgentId: "peer-1",
+				Keys:    map[string]uint64{"/pfx/a": 1, "/pfx/b": 1},
+			}, nil
+		},
+		kvEntries: map[string]*paxosv1.GetKVEntryResponse{
+			"/pfx/a": {Key: "/pfx/a", Value: []byte("one"), Type: "data", Version: 1},
+			"/pfx/b": {Key: "/pfx/b", Value: []byte("two"), Type: "data", Version: 1},
+		},
+	}
+	_ = store.AddMember("peer-1", state.PeerInfo{ShortName: "P1", GRPCAddr: "127.0.0.1:1"})
+	api.cell.SetPeers([]paxos.PeerClient{peer1})
+
+	resp, err := api.ReadPrefix(context.Background(), "/pfx/")
+	if err != nil || len(resp.GetEntries()) != 2 {
+		t.Fatalf("expected synced ReadPrefix to return 2 entries, got %+v (err=%v)", resp, err)
+	}
+
+	callsBefore := syncCalls
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := api.ReadPrefix(canceled, "/pfx/"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected ReadPrefix on canceled ctx to return context.Canceled, got %v", err)
+	}
+	if syncCalls != callsBefore {
+		t.Fatalf("expected ReadPrefix on pre-canceled ctx to skip SyncWithPeers, got %d calls", syncCalls-callsBefore)
+	}
+
+	cancelInSync = true
+	if _, err := api.ReadPrefix(cancelCtx, "/pfx/"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected ReadPrefix canceled during SyncWithPeers to return context.Canceled, got %v", err)
+	}
+}

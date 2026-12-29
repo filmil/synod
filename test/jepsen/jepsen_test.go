@@ -1443,3 +1443,100 @@ func TestJepsen_IsolatedRestartCannotSplitBrainOrShrinkQuorum(t *testing.T) {
 		}
 	})
 }
+
+// TestJepsen_WatchTombstonesAcrossPartitionReconnectAndReadPrefixSync verifies
+// that ReadPrefix performs peer sync across healed partitions (excluding
+// tombstones) and that reconnecting Watch(SinceVersion) across a partition
+// emits Deleted: true tombstone events for keys deleted while disconnected.
+func TestJepsen_WatchTombstonesAcrossPartitionReconnectAndReadPrefixSync(t *testing.T) {
+	c := NewJepsenCluster(t, ClusterOptions{
+		NumNodes:     3,
+		EnableMTLS:   false,
+		SyncInterval: 0,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// Isolate node 2 during writes so node 2 is guaranteed to have 0 local entries.
+	c.Mesh.Isolate(2, ModeCutRST)
+	for _, kv := range [][2]string{{"/jepsen/watch/k1", "v1"}, {"/jepsen/watch/k2", "v2"}} {
+		resp, err := c.UserClient[0].CompareAndWrite(ctx, &paxosv1.CompareAndWriteRequest{
+			Key:      kv[0],
+			OldValue: nil,
+			NewValue: []byte(kv[1]),
+			Quorum:   paxosv1.WriteQuorum_WRITE_QUORUM_MAJORITY,
+		})
+		if err != nil || !resp.GetSuccess() {
+			t.Fatalf("write %s failed: err=%v msg=%s", kv[0], err, resp.GetMessage())
+		}
+	}
+	if local, _ := c.Nodes[2].Store.GetKVsByPrefix("/jepsen/watch/"); len(local) != 0 {
+		t.Fatalf("expected isolated node 2 to have 0 local entries before heal, got %+v", local)
+	}
+
+	t.Run("ReadPrefixSyncsWithPeers", func(t *testing.T) {
+		c.Mesh.HealAll()
+		pfxResp, err := c.UserClient[2].ReadPrefix(ctx, &paxosv1.ReadPrefixRequest{Prefix: "/jepsen/watch/"})
+		if err != nil {
+			t.Fatalf("ReadPrefix on node 2 failed: %v", err)
+		}
+		if len(pfxResp.GetEntries()) != 2 {
+			t.Fatalf("ReadPrefix on healed node 2 returned %d entries, want 2: %+v",
+				len(pfxResp.GetEntries()), pfxResp.GetEntries())
+		}
+	})
+
+	t.Run("WatchEmitsDeletionTombstonesOnSinceVersionCatchUp", func(t *testing.T) {
+		// Connect Watch on node 1 at v1, disconnect, isolate node 1 while node 0
+		// deletes /jepsen/watch/k1@2, heal, and reconnect Watch(SinceVersion=1).
+		w1Ctx, w1Cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		s1, err := c.UserClient[1].Watch(w1Ctx, &paxosv1.WatchRequest{Prefix: "/jepsen/watch/", SinceVersion: 0})
+		if err != nil {
+			w1Cancel()
+			t.Fatalf("open initial Watch on node 1: %v", err)
+		}
+		if _, err := s1.Recv(); err != nil {
+			w1Cancel()
+			t.Fatalf("initial Watch Recv on node 1 failed: %v", err)
+		}
+		w1Cancel()
+
+		c.Mesh.Isolate(1, ModeCutRST)
+		delResp, err := c.UserClient[0].CompareAndWrite(ctx, &paxosv1.CompareAndWriteRequest{
+			Key:      "/jepsen/watch/k1",
+			OldValue: []byte("v1"),
+			NewValue: nil,
+			Quorum:   paxosv1.WriteQuorum_WRITE_QUORUM_MAJORITY,
+		})
+		if err != nil || !delResp.GetSuccess() || delResp.GetVersion() != 2 {
+			t.Fatalf("delete /jepsen/watch/k1 failed: err=%v resp=%+v", err, delResp)
+		}
+		if _, _, v1Local, _, _ := c.Nodes[1].Store.GetKVEntry("/jepsen/watch/k1"); v1Local >= 2 {
+			t.Fatalf("expected isolated node 1 to lack tombstone v2 before heal, got v=%d", v1Local)
+		}
+
+		c.Mesh.HealAll()
+		wCtx, wCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer wCancel()
+		stream, err := c.UserClient[1].Watch(wCtx, &paxosv1.WatchRequest{
+			Prefix:       "/jepsen/watch/",
+			SinceVersion: 1,
+		})
+		if err != nil {
+			t.Fatalf("reconnect Watch on node 1: %v", err)
+		}
+		ev, err := stream.Recv()
+		if err != nil {
+			t.Fatalf("reconnected Watch(SinceVersion=1) failed to emit deletion tombstone: %v", err)
+		}
+		if ev.GetKey() != "/jepsen/watch/k1" || ev.GetVersion() != 2 || !ev.GetDeleted() {
+			t.Fatalf("unexpected Watch tombstone event: %+v", ev)
+		}
+
+		// ReadPrefix on node 2 after deletion must sync the tombstone and omit k1.
+		pfxAfter, err := c.UserClient[2].ReadPrefix(ctx, &paxosv1.ReadPrefixRequest{Prefix: "/jepsen/watch/"})
+		if err != nil || len(pfxAfter.GetEntries()) != 1 || pfxAfter.GetEntries()[0].GetKey() != "/jepsen/watch/k2" {
+			t.Fatalf("expected post-delete ReadPrefix to return only /jepsen/watch/k2, got %+v (err=%v)", pfxAfter, err)
+		}
+	})
+}
