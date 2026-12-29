@@ -5,6 +5,7 @@ package jepsen
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -19,7 +20,10 @@ import (
 	"github.com/filmil/synod/internal/constants"
 	"github.com/filmil/synod/internal/paxos"
 	"github.com/filmil/synod/internal/server"
+	"github.com/filmil/synod/internal/state"
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 // resolveAgentBinary locates the compiled //cmd/agent binary in Bazel runfiles.
@@ -1234,4 +1238,208 @@ func TestJepsen_HighLatencyContentionAndCleanStop(t *testing.T) {
 	if rErr != nil || string(rResp.GetValue()) != "seeded" {
 		t.Fatalf("post-restart Read on node 2 failed: err=%v val=%q", rErr, string(rResp.GetValue()))
 	}
+}
+
+// TestJepsen_IsolatedRestartCannotSplitBrainOrShrinkQuorum verifies that an
+// isolated restarted node, a 2-of-5 minority whose committed electorate
+// contains missing-endpoint members, and a //cmd/agent subprocess restarted on
+// a persisted 3-node state_dir without --peer cannot unilaterally commit
+// majority writes or membership removals.
+func TestJepsen_IsolatedRestartCannotSplitBrainOrShrinkQuorum(t *testing.T) {
+	t.Run("IsolatedRestart", func(t *testing.T) {
+		c := NewJepsenCluster(t, ClusterOptions{
+			NumNodes:     3,
+			EnableMTLS:   false,
+			SyncInterval: 0,
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		resp, err := c.UserClient[0].CompareAndWrite(ctx, &paxosv1.CompareAndWriteRequest{
+			Key:      "/jepsen/split",
+			OldValue: nil,
+			NewValue: []byte("v1"),
+			Quorum:   paxosv1.WriteQuorum_WRITE_QUORUM_MAJORITY,
+		})
+		if err != nil || !resp.GetSuccess() {
+			t.Fatalf("initial write failed: err=%v msg=%s", err, resp.GetMessage())
+		}
+
+		c.Mesh.Isolate(2, ModeCutRST)
+		restarted := c.RestartNode(2)
+
+		pCtx, pCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		pErr := restarted.Cell.Propose(pCtx, "/jepsen/split", []byte("isolated-split-brain"), paxos.QuorumMajority)
+		pCancel()
+		if pErr == nil {
+			t.Fatalf("SPLIT-BRAIN: isolated restarted 1-of-3 node committed majority write!")
+		}
+
+		rCtx, rCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		rErr := restarted.Cell.ProposeRemoval(rCtx, c.Nodes[0].ID)
+		rCancel()
+		if rErr == nil {
+			t.Fatalf("SPLIT-BRAIN: isolated restarted 1-of-3 node committed removal of node 0!")
+		}
+	})
+
+	t.Run("MissingEndpointsShrinkQuorum", func(t *testing.T) {
+		c := NewJepsenCluster(t, ClusterOptions{
+			NumNodes:     5,
+			EnableMTLS:   false,
+			SyncInterval: 0,
+		})
+		// Commit a readable key before partitioning so READ_QUORUM_MAJORITY fails
+		// strictly on quorum enforcement rather than not-found.
+		seedCtx, seedCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		seedResp, seedErr := c.UserClient[0].CompareAndWrite(seedCtx, &paxosv1.CompareAndWriteRequest{
+			Key:      "/jepsen/missing-ep-read",
+			OldValue: nil,
+			NewValue: []byte("committed"),
+			Quorum:   paxosv1.WriteQuorum_WRITE_QUORUM_MAJORITY,
+		})
+		seedCancel()
+		if seedErr != nil || !seedResp.GetSuccess() {
+			t.Fatalf("seed write failed: err=%v msg=%s", seedErr, seedResp.GetMessage())
+		}
+		raw, _, ver, _, err := c.Nodes[0].Store.GetKVEntry(constants.PeersKey)
+		if err != nil || len(raw) == 0 {
+			t.Fatalf("read peers: ver=%d err=%v", ver, err)
+		}
+		var peers map[string]state.PeerInfo
+		if err := json.Unmarshal(raw, &peers); err != nil {
+			t.Fatalf("unmarshal peers: %v", err)
+		}
+		for _, idx := range []int{3, 4} {
+			info := peers[c.Nodes[idx].ID]
+			info.GRPCAddr = ""
+			peers[c.Nodes[idx].ID] = info
+		}
+		updated, err := json.Marshal(peers)
+		if err != nil {
+			t.Fatalf("marshal peers: %v", err)
+		}
+		for _, n := range c.Nodes {
+			if err := n.Store.CommitKV(constants.PeersKey, updated, "membership", ver+1); err != nil {
+				t.Fatalf("commit missing-endpoint peers on node %d: %v", n.Index, err)
+			}
+			n.Cell.ApplyMembershipChange(updated)
+		}
+
+		c.Mesh.Partition([]int{0, 1}, ModeCutRST)
+		n0 := c.RestartNode(0)
+		n1 := c.RestartNode(1)
+		sCtx, sCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		n0.Cell.SyncWithPeers(sCtx)
+		n1.Cell.SyncWithPeers(sCtx)
+		sCancel()
+		if got := n0.Cell.VotingMemberCount(); got != 5 {
+			t.Fatalf("expected restarted node 0 VotingMemberCount=5, got %d", got)
+		}
+		locCtx, locCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		locResp, locErr := c.UserClient[0].Read(locCtx, &paxosv1.ReadRequest{
+			Key:    "/jepsen/missing-ep-read",
+			Quorum: paxosv1.ReadQuorum_READ_QUORUM_LOCAL,
+		})
+		locCancel()
+		if locErr != nil || string(locResp.GetValue()) != "committed" {
+			t.Fatalf("expected node 0 local read to succeed post-restart, got val=%q err=%v", string(locResp.GetValue()), locErr)
+		}
+
+		wCtx, wCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		wResp, wErr := c.UserClient[0].CompareAndWrite(wCtx, &paxosv1.CompareAndWriteRequest{
+			Key:      "/jepsen/missing-ep",
+			OldValue: nil,
+			NewValue: []byte("minority-2-of-5"),
+			Quorum:   paxosv1.WriteQuorum_WRITE_QUORUM_MAJORITY,
+		})
+		wCancel()
+		if wErr == nil && wResp.GetSuccess() {
+			t.Fatalf("SPLIT-BRAIN: 2-of-5 minority with missing-endpoint peers committed majority write!")
+		}
+
+		rCtx, rCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, rErr := c.UserClient[0].Read(rCtx, &paxosv1.ReadRequest{
+			Key:    "/jepsen/missing-ep-read",
+			Quorum: paxosv1.ReadQuorum_READ_QUORUM_MAJORITY,
+		})
+		rCancel()
+		if rErr == nil {
+			t.Fatalf("SPLIT-BRAIN: 2-of-5 minority with missing-endpoint peers succeeded READ_QUORUM_MAJORITY!")
+		}
+	})
+
+	t.Run("AgentSubprocessRestartWithoutPeerCannotSplitBrain", func(t *testing.T) {
+		agentBin := resolveAgentBinary(t)
+		c := NewJepsenCluster(t, ClusterOptions{
+			NumNodes:     3,
+			EnableMTLS:   false,
+			SyncInterval: 0,
+		})
+		stateDir := c.Nodes[2].StateDir
+		grpcAddr := c.Nodes[2].RealGRPCAddr
+		// Stop all 3 in-process nodes so the restarted subprocess holds an isolated
+		// 3-node persisted state_dir with the other 2 peers unreachable.
+		c.Nodes[2].Stop()
+		c.Nodes[1].Stop()
+		c.Nodes[0].Stop()
+
+		hLis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("pick HTTP port: %v", err)
+		}
+		hAddr := hLis.Addr().String()
+		_ = hLis.Close()
+
+		procCtx, procCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer procCancel()
+		cmd := exec.CommandContext(procCtx, agentBin,
+			"--logtostderr",
+			"--state_dir="+stateDir,
+			"--grpc_addr="+grpcAddr,
+			"--http_addr="+hAddr,
+		)
+		var out syncBuffer
+		cmd.Stdout, cmd.Stderr = &out, &out
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start restarted agent subprocess: %v", err)
+		}
+		defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+
+		conn, err := grpc.NewClient(grpcAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			t.Fatalf("dial restarted agent: %v", err)
+		}
+		defer conn.Close()
+		uCli := paxosv1.NewUserServiceClient(conn)
+
+		up := false
+		for i := 0; i < 50; i++ {
+			rCtx, rCancel := context.WithTimeout(procCtx, 300*time.Millisecond)
+			_, rErr := uCli.Read(rCtx, &paxosv1.ReadRequest{
+				Key:    constants.PeersKey,
+				Quorum: paxosv1.ReadQuorum_READ_QUORUM_LOCAL,
+			})
+			rCancel()
+			if rErr == nil {
+				up = true
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if !up {
+			t.Fatalf("restarted agent subprocess did not serve local reads without --peer:\n%s", out.String())
+		}
+
+		wCtx, wCancel := context.WithTimeout(procCtx, 2*time.Second)
+		wResp, wErr := uCli.CompareAndWrite(wCtx, &paxosv1.CompareAndWriteRequest{
+			Key:      "/jepsen/subproc-split",
+			OldValue: nil,
+			NewValue: []byte("isolated-subproc"),
+			Quorum:   paxosv1.WriteQuorum_WRITE_QUORUM_MAJORITY,
+		})
+		wCancel()
+		if wErr == nil && wResp.GetSuccess() {
+			t.Fatalf("SPLIT-BRAIN: isolated restarted cmd/agent committed majority write without --peer:\n%s", out.String())
+		}
+	})
 }

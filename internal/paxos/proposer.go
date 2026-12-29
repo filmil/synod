@@ -18,22 +18,25 @@ import (
 
 // Proposer coordinates the proposal process for the Paxos protocol across the cluster.
 type Proposer struct {
-	agentID  string
-	ident    *identity.Identity
-	peers    []PeerClient
-	acceptor *Acceptor
-	mu       sync.Mutex
-	nextNum  uint64
+	agentID        string
+	ident          *identity.Identity
+	peers          []PeerClient
+	electorateSize int
+	selfExcluded   bool
+	acceptor       *Acceptor
+	mu             sync.Mutex
+	nextNum        uint64
 }
 
 // NewProposer constructs a new Proposer.
 func NewProposer(agentID string, ident *identity.Identity, peers []PeerClient, acceptor *Acceptor) *Proposer {
 	return &Proposer{
-		agentID:  agentID,
-		ident:    ident,
-		peers:    peers,
-		acceptor: acceptor,
-		nextNum:  1,
+		agentID:        agentID,
+		ident:          ident,
+		peers:          peers,
+		electorateSize: len(peers) + 1,
+		acceptor:       acceptor,
+		nextNum:        1,
 	}
 }
 
@@ -48,11 +51,46 @@ const (
 )
 
 // SetPeers atomically replaces the proposer's peer slice without resetting its
-// monotonically increasing proposal counter.
+// monotonically increasing proposal counter, sizing the electorate to
+// len(peers)+1.
 func (p *Proposer) SetPeers(peers []PeerClient) {
+	p.SetElectorate(peers, len(peers)+1)
+}
+
+func (p *Proposer) setSelfExcluded(excluded bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.selfExcluded = excluded
+}
+
+// SetElectorate atomically replaces the proposer's connected peer slice and
+// voting electorate size without resetting its monotonically increasing
+// proposal counter. When self participates in voting, electorateSize is clamped
+// to at least len(peers)+1; when self is excluded (evicted), it is clamped to
+// at least len(peers).
+func (p *Proposer) SetElectorate(peers []PeerClient, electorateSize int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.peers = append([]PeerClient(nil), peers...)
+	minTotal := len(peers) + 1
+	if p.selfExcluded {
+		minTotal = len(peers)
+	}
+	if electorateSize > minTotal {
+		minTotal = electorateSize
+	}
+	p.electorateSize = minTotal
+}
+
+func (p *Proposer) totalLocked(peers []PeerClient) int {
+	total := len(peers) + 1
+	if p.selfExcluded {
+		total = len(peers)
+	}
+	if p.electorateSize > total {
+		return p.electorateSize
+	}
+	return total
 }
 
 // Propose executes the full Paxos protocol (Phase 1 and Phase 2) to establish consensus on a value for a key.
@@ -69,13 +107,14 @@ func (p *Proposer) proposeTracked(ctx context.Context, key string, proposed []by
 	}
 	p.nextNum++
 	peers := append([]PeerClient(nil), p.peers...)
+	total := p.totalLocked(peers)
 	p.mu.Unlock()
 
 	nonce := uuid.New().String()
 	glog.Infof("Proposer(%s): Starting proposal for key %s, proposal %v, nonce %s, quorum %v",
 		p.agentID, key, proposalID, nonce, qt)
 
-	required := requiredWithPeers(peers, qt)
+	required := requiredForTotal(total, qt)
 
 	// Phase 1: Prepare
 	promises, rejections, _ := p.sendPrepare(ctx, peers, key, proposalID, nonce, required)
@@ -168,10 +207,16 @@ func (p *Proposer) resolveSlot(ctx context.Context, key string, qt QuorumType) (
 		}
 		p.nextNum++
 		peers := append([]PeerClient(nil), p.peers...)
+		total := p.totalLocked(peers)
+		selfExcluded := p.selfExcluded
 		p.mu.Unlock()
 
 		nonce := uuid.New().String()
-		required := requiredWithPeers(peers, qt)
+		required := requiredForTotal(total, qt)
+		connectedVotes := len(peers) + 1
+		if selfExcluded {
+			connectedVotes = len(peers)
+		}
 
 		promises, rejections, errCount := p.sendPrepare(ctx, peers, key, proposalID, nonce, required)
 		var highestPromised uint64
@@ -191,7 +236,8 @@ func (p *Proposer) resolveSlot(ctx context.Context, key string, qt QuorumType) (
 			if ctx.Err() != nil {
 				return false, nil, ctx.Err()
 			}
-			if len(rejections) > 0 && len(peers)+1-errCount >= required && attempt < maxAttempts-1 {
+			// Only count connected voters (not undialed/missing members, which never increment errCount).
+			if len(rejections) > 0 && connectedVotes-errCount >= required && attempt < maxAttempts-1 {
 				if err := sleepJitter(); err != nil {
 					return false, nil, err
 				}
@@ -230,7 +276,7 @@ func (p *Proposer) resolveSlot(ctx context.Context, key string, qt QuorumType) (
 			if ctx.Err() != nil {
 				return false, nil, ctx.Err()
 			}
-			if len(acceptRejections) > 0 && len(peers)+1-accErrCount >= required && attempt < maxAttempts-1 {
+			if len(acceptRejections) > 0 && connectedVotes-accErrCount >= required && attempt < maxAttempts-1 {
 				if err := sleepJitter(); err != nil {
 					return false, nil, err
 				}
@@ -258,19 +304,22 @@ func (p *Proposer) fastForwardNextNum(highestPromised uint64, phase string) {
 	}
 }
 
-func requiredWithPeers(peers []PeerClient, qt QuorumType) int {
-	total := len(peers) + 1
+func requiredForTotal(total int, qt QuorumType) int {
 	if qt == QuorumAll {
 		return total
 	}
 	return total/2 + 1
 }
 
+func requiredWithPeers(peers []PeerClient, qt QuorumType) int {
+	return requiredForTotal(len(peers)+1, qt)
+}
+
 func (p *Proposer) required(qt QuorumType) int {
 	p.mu.Lock()
-	peers := p.peers
+	total := p.totalLocked(p.peers)
 	p.mu.Unlock()
-	return requiredWithPeers(peers, qt)
+	return requiredForTotal(total, qt)
 }
 
 func (p *Proposer) quorum() int {
@@ -296,16 +345,22 @@ func (p *Proposer) sendPrepare(ctx context.Context, peers []PeerClient, key stri
 
 	p.ident.Authenticate(req)
 
-	// Prepare self
-	resp, err := p.acceptor.Prepare(ctx, req)
-	if err == nil && resp != nil {
-		if resp.Promised {
-			promises = append(promises, resp)
+	p.mu.Lock()
+	selfExcluded := p.selfExcluded
+	p.mu.Unlock()
+
+	// Prepare self only when self is a voting member of the committed electorate.
+	if !selfExcluded {
+		resp, err := p.acceptor.Prepare(ctx, req)
+		if err == nil && resp != nil {
+			if resp.Promised {
+				promises = append(promises, resp)
+			} else {
+				rejections = append(rejections, resp)
+			}
 		} else {
-			rejections = append(rejections, resp)
+			errCount++
 		}
-	} else {
-		errCount++
 	}
 	if len(promises) >= required || len(peers) == 0 {
 		return promises, rejections, errCount
@@ -375,16 +430,22 @@ func (p *Proposer) sendAccept(ctx context.Context, peers []PeerClient, key strin
 
 	p.ident.Authenticate(req)
 
-	// Accept self
-	resp, err := p.acceptor.Accept(ctx, req)
-	if err == nil && resp != nil {
-		if resp.Accepted {
-			accepts = append(accepts, resp)
+	p.mu.Lock()
+	selfExcluded := p.selfExcluded
+	p.mu.Unlock()
+
+	// Accept self only when self is a voting member of the committed electorate.
+	if !selfExcluded {
+		resp, err := p.acceptor.Accept(ctx, req)
+		if err == nil && resp != nil {
+			if resp.Accepted {
+				accepts = append(accepts, resp)
+			} else {
+				rejections = append(rejections, resp)
+			}
 		} else {
-			rejections = append(rejections, resp)
+			errCount++
 		}
-	} else {
-		errCount++
 	}
 	if len(accepts) >= required || len(peers) == 0 {
 		return accepts, rejections, errCount

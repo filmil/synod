@@ -71,8 +71,10 @@ func (a *UserAPI) Read(ctx context.Context, key string, quorum paxosv1.ReadQuoru
 		return nil, fmt.Errorf("failed to read key %s: %w", key, err)
 	}
 
-	peers := a.cell.GetActivePeers()
-	totalNodes := len(peers) + 1 // including self
+	peers, totalNodes, selfVoter, snapErr := a.cell.ActivePeersSnapshot(ctx)
+	if snapErr != nil {
+		return nil, fmt.Errorf("failed to read cluster electorate for %s: %w", key, snapErr)
+	}
 
 	var required int
 	if quorum == paxosv1.ReadQuorum_READ_QUORUM_MAJORITY {
@@ -82,6 +84,9 @@ func (a *UserAPI) Read(ctx context.Context, key string, quorum paxosv1.ReadQuoru
 	}
 
 	matchCount := 1 // self matches
+	if !selfVoter {
+		matchCount = 0
+	}
 	laggingCount := 0
 	conflictCount := 0
 	if matchCount < required {
