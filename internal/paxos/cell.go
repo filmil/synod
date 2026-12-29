@@ -522,7 +522,7 @@ func (c *Cell) Propose(ctx context.Context, key string, value []byte, qt QuorumT
 	opID := uuid.New().String()
 	var pendingSlot uint64
 
-	bo := backoff.New()
+	bo := backoff.NewContention()
 	bo.MaxElapsedTime = 2 * time.Minute
 
 	return bo.Retry(ctx, "Propose", func() error {
@@ -562,7 +562,7 @@ func (c *Cell) Propose(ctx context.Context, key string, value []byte, qt QuorumT
 
 func (c *Cell) updateMembership(ctx context.Context, opName string, mutate func(peers map[string]state.PeerInfo) (changed bool, err error)) error {
 	key := constants.PeersKey
-	bo := backoff.New()
+	bo := backoff.NewContention()
 	bo.MaxElapsedTime = 2 * time.Minute
 
 	return bo.Retry(ctx, opName, func() error {
@@ -781,10 +781,11 @@ func (c *Cell) SyncWithPeers(ctx context.Context) {
 }
 
 // SyncQuorum exchanges key version maps with all active peers concurrently
-// and catches up any keys where a responding peer holds a newer version. All
-// responsive peers are polled up to the 400ms per-peer timeout so the highest
-// available versions are observed, exiting early only when quorum becomes
-// unreachable.
+// and catches up any keys where a responding peer holds a newer version.
+// All Sync RPCs share a single maxPaxosRoundTimeout (1500ms) context; once qt
+// quorum is reached, remaining stragglers are awaited for at most an additional
+// 250ms (still bounded by the shared 1500ms context) before canceling lingering
+// RPCs so blackholed minority peers do not stall callers.
 //
 // Parameters:
 //   - ctx: context bounding peer Sync and CatchUp RPCs.
@@ -799,9 +800,11 @@ func (c *Cell) SyncQuorum(ctx context.Context, qt QuorumType) error {
 
 // SyncKeyQuorum exchanges key version maps with all active peers concurrently
 // and catches up only key when a responding peer holds a newer version, so
-// transient failures syncing unrelated keys cannot drop a healthy peer. All
-// responsive peers are polled up to the 400ms per-peer timeout, exiting early
-// only when quorum becomes unreachable.
+// transient failures syncing unrelated keys cannot drop a healthy peer.
+// All Sync RPCs share a single maxPaxosRoundTimeout (1500ms) context; once qt
+// quorum is reached, remaining stragglers are awaited for at most an additional
+// 250ms (still bounded by the shared 1500ms context) before returning nil, and
+// sync exits early if quorum becomes unreachable.
 //
 // Parameters:
 //   - ctx: context bounding peer Sync and CatchUp RPCs.
@@ -817,6 +820,8 @@ func (c *Cell) SyncKeyQuorum(ctx context.Context, key string, qt QuorumType) err
 	}
 	return c.syncQuorum(ctx, key, qt)
 }
+
+const syncStragglerGraceTimeout = 250 * time.Millisecond
 
 func (c *Cell) syncQuorum(ctx context.Context, targetKey string, qt QuorumType) error {
 	c.refreshPeers(ctx)
@@ -845,9 +850,11 @@ func (c *Cell) syncQuorum(ctx context.Context, targetKey string, qt QuorumType) 
 	}
 	selfGRPCAddr, selfHTTPURL := c.selfEndpoints()
 
-	// Fan out Sync concurrently with a bounded per-peer timeout so one
-	// blackholed peer cannot stall sync with healthy peers. Each peer gets
-	// its own authenticated SyncRequest.
+	// Fan out Sync concurrently with a shared cancelable timeout so returning
+	// after quorum + straggler grace immediately cancels blackholed RPCs.
+	syncRPCsCtx, cancelSyncRPCs := context.WithTimeout(ctx, maxPaxosRoundTimeout)
+	defer cancelSyncRPCs()
+
 	syncCh := make(chan syncResult, len(peers))
 	for _, p := range peers {
 		go func(pc PeerClient) {
@@ -857,9 +864,7 @@ func (c *Cell) syncQuorum(ctx context.Context, targetKey string, qt QuorumType) 
 				HttpUrl:  selfHTTPURL,
 			}
 			c.ident.Authenticate(req)
-			peerCtx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
-			resp, err := pc.Sync(peerCtx, req)
-			cancel()
+			resp, err := pc.Sync(syncRPCsCtx, req)
 			if err != nil || resp == nil {
 				syncCh <- syncResult{peer: pc}
 				return
@@ -868,16 +873,40 @@ func (c *Cell) syncQuorum(ctx context.Context, targetKey string, qt QuorumType) 
 		}(p)
 	}
 
+	var graceTimer *time.Timer
+	var graceC <-chan time.Time
+	defer func() {
+		if graceTimer != nil {
+			graceTimer.Stop()
+		}
+	}()
+
 	syncedNodes := 1 // self
 	for remaining := len(peers); remaining > 0; remaining-- {
 		var res syncResult
-		select {
-		case res = <-syncCh:
-		case <-ctx.Done():
+		// Check ctx.Err() first so canceled peers returning resp==nil do not
+		// mask context errors via syncedNodes+remaining-1 < required.
+		if err := ctx.Err(); err != nil {
 			if syncedNodes >= required {
 				return nil
 			}
-			return fmt.Errorf("failed to sync with quorum: got %d, need %d: %w", syncedNodes, required, ctx.Err())
+			return fmt.Errorf("failed to sync with quorum: got %d, need %d: %w", syncedNodes, required, err)
+		}
+		// Prefer already-buffered straggler responses before honoring graceC so
+		// responses that arrived during catchUp are never randomly dropped.
+		select {
+		case res = <-syncCh:
+		default:
+			select {
+			case res = <-syncCh:
+			case <-graceC:
+				return nil
+			case <-ctx.Done():
+				if syncedNodes >= required {
+					return nil
+				}
+				return fmt.Errorf("failed to sync with quorum: got %d, need %d: %w", syncedNodes, required, ctx.Err())
+			}
 		}
 		if res.resp != nil {
 			peerOK := true
@@ -889,7 +918,7 @@ func (c *Cell) syncQuorum(ctx context.Context, targetKey string, qt QuorumType) 
 				if !exists || peerPropNum > localPropNum {
 					glog.Infof("Cell(%s): Peer %s has newer state for key %s (%d > %d), catching up...",
 						c.agentID, res.peer.AgentID(), key, peerPropNum, localPropNum)
-					catchCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+					catchCtx, cancel := context.WithTimeout(ctx, maxPaxosRoundTimeout)
 					cErr := c.catchUp(catchCtx, res.peer, key)
 					cancel()
 					if cErr != nil {
@@ -930,6 +959,10 @@ func (c *Cell) syncQuorum(ctx context.Context, targetKey string, qt QuorumType) 
 			if peerOK {
 				syncedNodes++
 			}
+		}
+		if syncedNodes >= required && graceTimer == nil && remaining > 1 {
+			graceTimer = time.NewTimer(syncStragglerGraceTimeout)
+			graceC = graceTimer.C
 		}
 		if syncedNodes+remaining-1 < required {
 			return fmt.Errorf("failed to sync with quorum: got %d, need %d", syncedNodes, required)

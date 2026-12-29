@@ -19,6 +19,10 @@ type Backoff struct {
 	MaxInterval time.Duration
 	// Multiplier is the factor by which the backoff interval increases after each failure.
 	Multiplier float64
+	// Jitter is the fractional half-width in (0, 1] used to randomize each wait
+	// around currentInterval (for example 0.5 waits within [0.5x, 1.5x]). Values
+	// <= 0 or NaN default to 0.1; values > 1 are clamped to 1.0.
+	Jitter float64
 	// MaxElapsedTime is the maximum total time to spend retrying. If 0, retries indefinitely.
 	MaxElapsedTime time.Duration
 }
@@ -29,8 +33,36 @@ func New() *Backoff {
 		InitialInterval: 100 * time.Millisecond,
 		MaxInterval:     60 * time.Second,
 		Multiplier:      2.0,
+		Jitter:          0.1,
 		MaxElapsedTime:  0, // 0 means no limit
 	}
+}
+
+// NewContention returns a Backoff tuned for concurrent consensus and CAS
+// retries. It starts at 50ms, grows currentInterval by 1.6x up to a 1500ms cap,
+// applies +/-50% jitter after capping (so individual waits can reach 2250ms)
+// to desynchronize contending proposers, and stops retrying after 2m unless
+// the caller overrides MaxElapsedTime (0 delegates bounds to ctx).
+func NewContention() *Backoff {
+	return &Backoff{
+		InitialInterval: 50 * time.Millisecond,
+		MaxInterval:     1500 * time.Millisecond,
+		Multiplier:      1.6,
+		Jitter:          0.5,
+		MaxElapsedTime:  2 * time.Minute,
+	}
+}
+
+func (b *Backoff) sleepDuration(currentInterval time.Duration) time.Duration {
+	// Calculate next interval with jitter; !(jitterWidth > 0) catches <= 0 and NaN.
+	jitterWidth := b.Jitter
+	if !(jitterWidth > 0) {
+		jitterWidth = 0.1
+	} else if jitterWidth > 1 {
+		jitterWidth = 1
+	}
+	jitter := (rand.Float64() * 2 * jitterWidth) - jitterWidth
+	return time.Duration(float64(currentInterval) * (1.0 + jitter))
 }
 
 // Retry executes the given operation fn. If fn returns an error, it waits according
@@ -60,9 +92,7 @@ func (b *Backoff) Retry(ctx context.Context, name string, fn func() error) error
 			return err
 		}
 
-		// Calculate next interval with jitter
-		jitter := (rand.Float64() * 0.2) - 0.1 // +/- 10% jitter
-		sleepDuration := time.Duration(float64(currentInterval) * (1.0 + jitter))
+		sleepDuration := b.sleepDuration(currentInterval)
 
 		glog.Infof("backoff [%s]: waiting %v before next attempt", name, sleepDuration)
 

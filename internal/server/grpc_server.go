@@ -4,7 +4,9 @@ package server
 
 import (
 	"context"
+	"errors"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/filmil/synod/internal/identity"
@@ -15,6 +17,8 @@ import (
 	"github.com/golang/glog"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/channelz/service"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -275,10 +279,44 @@ func RunGRPCServer(ctx context.Context, lis net.Listener, srv *PaxosServer) erro
 }
 
 // RunGRPCServerWithOptions starts the gRPC server with additional grpc.ServerOption
-// values (for example TLS 1.3 mTLS credentials).
+// values (for example TLS 1.3 mTLS credentials). Because this function installs
+// chained unary and stream interceptors, extraOpts must not pass
+// grpc.UnaryInterceptor or grpc.StreamInterceptor. When ctx is canceled or lis
+// closes, it rejects new handler entries with codes.Unavailable, stops the
+// server, and waits up to 5 seconds for in-flight unary and streaming RPC
+// handlers to return (returning an error if the drain times out).
 func RunGRPCServerWithOptions(ctx context.Context, lis net.Listener, srv *PaxosServer, extraOpts ...grpc.ServerOption) error {
+	var (
+		drainMu  sync.Mutex
+		draining bool
+		inFlight sync.WaitGroup
+	)
+	enterHandler := func() bool {
+		drainMu.Lock()
+		defer drainMu.Unlock()
+		if draining {
+			return false
+		}
+		inFlight.Add(1)
+		return true
+	}
+	unaryDrain := func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		if !enterHandler() {
+			return nil, status.Error(codes.Unavailable, "server shutting down")
+		}
+		defer inFlight.Done()
+		return handler(ctx, req)
+	}
+	streamDrain := func(s any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		if !enterHandler() {
+			return status.Error(codes.Unavailable, "server shutting down")
+		}
+		defer inFlight.Done()
+		return handler(s, ss)
+	}
 	opts := append([]grpc.ServerOption{
-		grpc.ChainUnaryInterceptor(timeoutInterceptor, srv.authInterceptor),
+		grpc.ChainUnaryInterceptor(unaryDrain, timeoutInterceptor, srv.authInterceptor),
+		grpc.ChainStreamInterceptor(streamDrain),
 	}, extraOpts...)
 	s := grpc.NewServer(opts...)
 
@@ -286,11 +324,45 @@ func RunGRPCServerWithOptions(ctx context.Context, lis net.Listener, srv *PaxosS
 	paxosv1.RegisterUserServiceServer(s, srv)
 	service.RegisterChannelzServiceToServer(s)
 
+	var stopOnce sync.Once
+	stopServer := func() {
+		stopOnce.Do(func() {
+			drainMu.Lock()
+			draining = true
+			drainMu.Unlock()
+			glog.Infof("gRPC server: shutting down")
+			s.Stop()
+		})
+	}
+	serveDone := make(chan struct{})
+	watchDone := make(chan struct{})
 	go func() {
-		<-ctx.Done()
-		glog.Infof("gRPC server: shutting down")
-		s.Stop()
+		defer close(watchDone)
+		select {
+		case <-ctx.Done():
+			stopServer()
+		case <-serveDone:
+		}
 	}()
 
-	return s.Serve(lis)
+	err := s.Serve(lis)
+	close(serveDone)
+	<-watchDone
+	stopServer()
+
+	drainDone := make(chan struct{})
+	go func() {
+		inFlight.Wait()
+		close(drainDone)
+	}()
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-drainDone:
+		return err
+	case <-timer.C:
+		drainErr := errors.New("gRPC server: timed out waiting for in-flight RPC handlers to drain")
+		glog.Warning(drainErr)
+		return errors.Join(err, drainErr)
+	}
 }

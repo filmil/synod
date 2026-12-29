@@ -867,3 +867,162 @@ func TestCell_ReadRepairAndVerifyAcceptedSlotQuorum(t *testing.T) {
 		t.Fatalf("expected (false, err) when quorum unreachable, got (%v, %v)", ok, err)
 	}
 }
+
+func TestCell_SyncQuorum_GraceCutoffAndStragglerDrain(t *testing.T) {
+	t.Run("CancelsBlackholeAfterGrace", func(t *testing.T) {
+		store, err := state.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		defer store.Close()
+
+		cell := NewCell("agent-a", store, nil, NewAcceptor("agent-a", nil, store), nil, "localhost:1", "http://localhost:2")
+		_ = store.AddMember("p1", state.PeerInfo{ShortName: "P1", GRPCAddr: "localhost:1"})
+		_ = store.AddMember("p2-bh", state.PeerInfo{ShortName: "P2", GRPCAddr: "localhost:2"})
+		p1 := &syncHookPeer{
+			mockPeer: mockPeer{agentID: "p1"},
+			syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+				return &paxosv1.SyncResponse{AgentId: "p1"}, nil
+			},
+		}
+		bhCanceled := make(chan struct{})
+		p2 := &syncHookPeer{
+			mockPeer: mockPeer{agentID: "p2-bh"},
+			syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+				<-ctx.Done()
+				close(bhCanceled)
+				return nil, ctx.Err()
+			},
+		}
+		cell.SetPeers([]PeerClient{p1, p2})
+
+		start := time.Now()
+		if err := cell.SyncQuorum(context.Background(), QuorumMajority); err != nil {
+			t.Fatalf("SyncQuorum failed with healthy majority: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 1000*time.Millisecond {
+			t.Fatalf("SyncQuorum waited %v instead of honoring 250ms post-quorum grace", elapsed)
+		}
+		select {
+		case <-bhCanceled:
+		case <-time.After(time.Second):
+			t.Fatalf("blackholed Sync RPC was not canceled on grace expiry")
+		}
+	})
+
+	t.Run("DrainsBufferedStragglerAfterCatchUp", func(t *testing.T) {
+		for round := 0; round < 5; round++ {
+			store, err := state.NewStore(t.TempDir())
+			if err != nil {
+				t.Fatalf("NewStore: %v", err)
+			}
+			cell := NewCell("agent-a", store, nil, NewAcceptor("agent-a", nil, store), nil, "localhost:1", "http://localhost:2")
+			for _, id := range []string{"p1", "p2", "p3-slow-catchup", "p4-buffered"} {
+				_ = store.AddMember(id, state.PeerInfo{ShortName: id, GRPCAddr: "localhost:1"})
+			}
+			fast := func(id string) *syncHookPeer {
+				return &syncHookPeer{
+					mockPeer: mockPeer{agentID: id},
+					syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+						return &paxosv1.SyncResponse{AgentId: id}, nil
+					},
+				}
+			}
+			p3CatchUpStarted := make(chan struct{})
+			p3 := &syncHookPeer{
+				mockPeer: mockPeer{agentID: "p3-slow-catchup"},
+				syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+					return &paxosv1.SyncResponse{AgentId: "p3-slow-catchup", Keys: map[string]uint64{"/slow": 1}}, nil
+				},
+				getFn: func(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
+					close(p3CatchUpStarted)
+					time.Sleep(320 * time.Millisecond)
+					return &paxosv1.GetKVEntryResponse{Key: "/slow", Value: []byte("slow"), Type: "data", Version: 1}, nil
+				},
+			}
+			p4 := &syncHookPeer{
+				mockPeer: mockPeer{agentID: "p4-buffered"},
+				syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+					select {
+					case <-p3CatchUpStarted:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+					return &paxosv1.SyncResponse{AgentId: "p4-buffered", Keys: map[string]uint64{"/buffered": 1}}, nil
+				},
+				getFn: func(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
+					return &paxosv1.GetKVEntryResponse{Key: "/buffered", Value: []byte("ok"), Type: "data", Version: 1}, nil
+				},
+			}
+			cell.SetPeers([]PeerClient{fast("p1"), fast("p2"), p3, p4})
+			if err := cell.SyncQuorum(context.Background(), QuorumMajority); err != nil {
+				store.Close()
+				t.Fatalf("round %d SyncQuorum failed: %v", round, err)
+			}
+			got, _, ver, _, err := store.GetKVEntry("/buffered")
+			store.Close()
+			if err != nil || string(got) != "ok" || ver != 1 {
+				t.Fatalf("round %d dropped buffered straggler /buffered: val=%q ver=%d err=%v", round, string(got), ver, err)
+			}
+		}
+	})
+
+	t.Run("PreservesContextErrorBeforeQuorum", func(t *testing.T) {
+		store, err := state.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		defer store.Close()
+
+		cell := NewCell("agent-a", store, nil, NewAcceptor("agent-a", nil, store), nil, "localhost:1", "http://localhost:2")
+		_ = store.AddMember("p1", state.PeerInfo{ShortName: "P1", GRPCAddr: "localhost:1"})
+		_ = store.AddMember("p2", state.PeerInfo{ShortName: "P2", GRPCAddr: "localhost:2"})
+		ctx, cancel := context.WithCancel(context.Background())
+		waitPeer := func(id string) *syncHookPeer {
+			return &syncHookPeer{
+				mockPeer: mockPeer{agentID: id},
+				syncFn: func(rpcCtx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+					cancel()
+					<-rpcCtx.Done()
+					return nil, rpcCtx.Err()
+				},
+			}
+		}
+		cell.SetPeers([]PeerClient{waitPeer("p1"), waitPeer("p2")})
+		if err := cell.SyncQuorum(ctx, QuorumMajority); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected wrapped context.Canceled error, got %v", err)
+		}
+	})
+
+	t.Run("AllowsCatchUpAbove500ms", func(t *testing.T) {
+		store, err := state.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		defer store.Close()
+
+		cell := NewCell("agent-a", store, nil, NewAcceptor("agent-a", nil, store), nil, "localhost:1", "http://localhost:2")
+		_ = store.AddMember("p1", state.PeerInfo{ShortName: "P1", GRPCAddr: "localhost:1"})
+		p1 := &syncHookPeer{
+			mockPeer: mockPeer{agentID: "p1"},
+			syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+				return &paxosv1.SyncResponse{AgentId: "p1", Keys: map[string]uint64{"/slow650": 1}}, nil
+			},
+			getFn: func(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
+				select {
+				case <-time.After(650 * time.Millisecond):
+					return &paxosv1.GetKVEntryResponse{Key: "/slow650", Value: []byte("ok"), Type: "data", Version: 1}, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			},
+		}
+		cell.SetPeers([]PeerClient{p1})
+		if err := cell.SyncKeyQuorum(context.Background(), "/slow650", QuorumMajority); err != nil {
+			t.Fatalf("expected 650ms catchUp to succeed under 1500ms timeout, got %v", err)
+		}
+		if got, _, ver, _, err := store.GetKVEntry("/slow650"); err != nil || string(got) != "ok" || ver != 1 {
+			t.Fatalf("expected /slow650=ok v1, got val=%q ver=%d err=%v", string(got), ver, err)
+		}
+	})
+}

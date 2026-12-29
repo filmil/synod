@@ -188,7 +188,8 @@ func (a *UserAPI) CompareAndWrite(ctx context.Context, key string, oldValue, new
 		}, nil
 	}
 
-	bo := backoff.New()
+	bo := backoff.NewContention()
+	bo.MaxElapsedTime = 0
 	opID := uuid.New().String()
 
 	var success bool

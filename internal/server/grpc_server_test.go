@@ -375,3 +375,101 @@ func TestNewPaxosClient_BoundedReconnectBackoff(t *testing.T) {
 	}
 	t.Fatalf("PaxosClient failed to reconnect within 3.5s after 4s outage (last err: %v)", lastErr)
 }
+
+func TestRunGRPCServer_DrainsInFlightHandlerBeforeReturn(t *testing.T) {
+	agentID, store, acceptor, cell, cleanup := setupTestGRPCServer(t)
+	defer cleanup()
+
+	ident, err := store.GetIdentity("")
+	if err != nil {
+		t.Fatalf("GetIdentity: %v", err)
+	}
+
+	started := make(chan struct{})
+	var finished atomic.Bool
+	acceptor.SetValidator(func(ctx context.Context, req *paxosv1.AcceptRequest) error {
+		close(started)
+		time.Sleep(150 * time.Millisecond)
+		finished.Store(true)
+		return nil
+	})
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer lis.Close()
+
+	srv := NewPaxosServer(agentID, ident, store, acceptor, cell)
+	ctx, cancel := context.WithCancel(context.Background())
+	srvErrCh := make(chan error, 1)
+	go func() {
+		srvErrCh <- RunGRPCServer(ctx, lis, srv)
+	}()
+
+	pc, err := NewPaxosClient("peer", lis.Addr().String())
+	if err != nil {
+		cancel()
+		<-srvErrCh
+		t.Fatalf("NewPaxosClient: %v", err)
+	}
+	defer pc.Close()
+
+	rpcErrCh := make(chan error, 1)
+	go func() {
+		req := &paxosv1.AcceptRequest{
+			AgentId:    agentID,
+			Key:        "/drain/test@1",
+			ProposalId: &paxosv1.ProposalID{Number: 1, AgentId: agentID},
+			Value:      []byte("v"),
+			Nonce:      "drain-1",
+		}
+		ident.Authenticate(req)
+		_, err := pc.Accept(context.Background(), req)
+		rpcErrCh <- err
+	}()
+
+	select {
+	case <-started:
+	case err := <-rpcErrCh:
+		cancel()
+		<-srvErrCh
+		t.Fatalf("Accept exited before entering validator: %v", err)
+	}
+	cancel()
+	if err := <-srvErrCh; err != nil {
+		t.Fatalf("RunGRPCServer returned unexpected error on shutdown: %v", err)
+	}
+	if !finished.Load() {
+		t.Fatalf("RunGRPCServer returned before in-flight RPC handler completed")
+	}
+	<-rpcErrCh
+}
+
+func TestRunGRPCServer_ListenerCloseDrainsCleanly(t *testing.T) {
+	agentID, store, acceptor, cell, cleanup := setupTestGRPCServer(t)
+	defer cleanup()
+
+	ident, err := store.GetIdentity("")
+	if err != nil {
+		t.Fatalf("GetIdentity: %v", err)
+	}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := NewPaxosServer(agentID, ident, store, acceptor, cell)
+	srvErrCh := make(chan error, 1)
+	go func() {
+		srvErrCh <- RunGRPCServer(context.Background(), lis, srv)
+	}()
+	_ = lis.Close()
+	select {
+	case err := <-srvErrCh:
+		if err != nil && !strings.Contains(err.Error(), "closed network connection") {
+			t.Fatalf("RunGRPCServer returned unexpected error after listener close: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("RunGRPCServer did not exit promptly after listener closed")
+	}
+}
