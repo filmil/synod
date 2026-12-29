@@ -44,10 +44,12 @@ func TestIntegration_5Agents(t *testing.T) {
 	time.Sleep(500 * time.Millisecond)
 	addr0 = agents[0].grpcAddr
 
+	ident0, _ := agents[0].store.GetIdentity("")
 	info0 := state.PeerInfo{
-		ShortName: "agent-0-name",
-		GRPCAddr:  addr0,
-		HTTPURL:   agents[0].httpURL,
+		ShortName:   "agent-0-name",
+		GRPCAddr:    addr0,
+		HTTPURL:     agents[0].httpURL,
+		Certificate: ident0.Certificate.Raw,
 	}
 
 	// Ensure self is in membership for agent-0
@@ -73,10 +75,12 @@ func TestIntegration_5Agents(t *testing.T) {
 		go agents[i].run()
 		time.Sleep(500 * time.Millisecond) // Wait for server to be up
 
+		identI, _ := agents[i].store.GetIdentity("")
 		infoI := state.PeerInfo{
-			ShortName: fmt.Sprintf("agent-%d-name", i),
-			GRPCAddr:  agents[i].grpcAddr,
-			HTTPURL:   agents[i].httpURL,
+			ShortName:   fmt.Sprintf("agent-%d-name", i),
+			GRPCAddr:    agents[i].grpcAddr,
+			HTTPURL:     agents[i].httpURL,
+			Certificate: identI.Certificate.Raw,
 		}
 
 		// Ensure self is in membership
@@ -85,17 +89,19 @@ func TestIntegration_5Agents(t *testing.T) {
 		}
 
 		// Join agent-0
-		client, err := server.NewPaxosClient("temp-joiner", addr0)
+		client, err := server.NewBootstrapPaxosClient(addr0)
 		if err != nil {
 			t.Fatalf("failed to create join client: %v", err)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		resp, err := client.JoinCluster(ctx, &paxosv1.JoinClusterRequest{
+		joinReq := &paxosv1.JoinClusterRequest{
 			AgentId:   agents[i].id,
 			HostPort:  agents[i].grpcAddr,
 			ShortName: infoI.ShortName,
 			HttpUrl:   agents[i].httpURL,
-		})
+		}
+		identI.Authenticate(joinReq)
+		resp, err := client.JoinCluster(ctx, joinReq)
 		cancel()
 		if err != nil {
 			t.Fatalf("JoinCluster failed for agent-%d: %v", i, err)

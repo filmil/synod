@@ -3,12 +3,15 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/filmil/synod/internal/constants"
 	"github.com/filmil/synod/internal/identity"
 	"github.com/filmil/synod/internal/paxos"
 	"github.com/filmil/synod/internal/state"
@@ -20,18 +23,35 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
+
+type verifiedAuthContextKey struct{}
+
+type verifiedPeerAuth struct {
+	verified bool
+	signerID string
+	certDER  []byte
+}
+
+func (s *PaxosServer) requestAuth(ctx context.Context, msg proto.Message) (verified bool, signerID string, certDER []byte, err error) {
+	if cached, ok := ctx.Value(verifiedAuthContextKey{}).(verifiedPeerAuth); ok {
+		return cached.verified, cached.signerID, cached.certDER, nil
+	}
+	return identity.VerifyAuthenticatedSender(msg)
+}
 
 // PaxosServer implements both the internal PaxosService and the client-facing UserService over gRPC.
 type PaxosServer struct {
 	paxosv1.UnimplementedPaxosServiceServer
 	paxosv1.UnimplementedUserServiceServer
-	agentID  string
-	ident    *identity.Identity
-	acceptor *paxos.Acceptor
-	store    *state.Store
-	cell     *paxos.Cell
-	userAPI  *userapi.UserAPI
+	agentID          string
+	ident            *identity.Identity
+	acceptor         *paxos.Acceptor
+	store            *state.Store
+	cell             *paxos.Cell
+	userAPI          *userapi.UserAPI
+	lastMemberSyncNs atomic.Int64
 }
 
 // NewPaxosServer initializes a new PaxosServer.
@@ -56,13 +76,21 @@ func (s *PaxosServer) Accept(ctx context.Context, req *paxosv1.AcceptRequest) (*
 	return s.acceptor.Accept(ctx, req)
 }
 
-// JoinCluster processes a request from a new node attempting to join the cluster.
+// JoinCluster processes a request from a new node attempting to join the
+// cluster. When server identity is configured, the gRPC interceptor requires
+// cryptographic authentication with matching agent_id. Verified callers have
+// their canonical DER-encoded X.509 certificate stored; unverified certificate
+// bytes are never persisted.
 func (s *PaxosServer) JoinCluster(ctx context.Context, req *paxosv1.JoinClusterRequest) (*paxosv1.JoinClusterResponse, error) {
 	glog.Infof("gRPC: Received JoinCluster from %s at %s", req.AgentId, req.HostPort)
 
 	var cert []byte
-	if req.Auth != nil {
-		cert = req.Auth.Certificate
+	if req.Auth != nil || s.ident != nil {
+		verified, signerID, certDER, err := s.requestAuth(ctx, req)
+		if err != nil || !verified || req.GetAgentId() == "" || req.GetAgentId() != signerID {
+			return nil, status.Errorf(codes.Unauthenticated, "invalid JoinCluster authentication")
+		}
+		cert = certDER
 	}
 
 	info := state.PeerInfo{
@@ -87,9 +115,55 @@ func (s *PaxosServer) JoinCluster(ctx context.Context, req *paxosv1.JoinClusterR
 	return resp, nil
 }
 
-// Sync returns the highest known version numbers for all keys in the local store.
+func (s *PaxosServer) verifiedEndpointSender(ctx context.Context, msg proto.Message, claimedAgentID string) bool {
+	if claimedAgentID == "" {
+		return false
+	}
+	verified, signerID, certDER, err := s.requestAuth(ctx, msg)
+	if err != nil {
+		return false
+	}
+	if verified {
+		if signerID != claimedAgentID {
+			return false
+		}
+		if signerID == s.agentID && s.ident != nil && s.ident.Certificate != nil && !bytes.Equal(s.ident.Certificate.Raw, certDER) {
+			return false
+		}
+		if s.store == nil {
+			return signerID == s.agentID
+		}
+		members, mErr := s.store.GetMembers()
+		if mErr != nil {
+			return false
+		}
+		known, isMember := members[signerID]
+		if !isMember && signerID != s.agentID {
+			return false
+		}
+		if isMember && len(known.Certificate) > 0 {
+			knownDER := known.Certificate
+			if parsed, pErr := identity.UnmarshalCertificate(knownDER); pErr == nil {
+				knownDER = parsed.Raw
+			}
+			if !bytes.Equal(knownDER, certDER) {
+				return false
+			}
+		}
+		return true
+	}
+	return s.ident == nil
+}
+
+// Sync returns the highest known version numbers for all keys in the local
+// store. When server identity is configured, peer endpoint updates are skipped
+// for unsigned requests (signed requests with invalid, mismatched, or
+// non-matching certificate auth are rejected earlier by the gRPC interceptor;
+// direct calls also enforce member and certificate verification).
 func (s *PaxosServer) Sync(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
-	s.cell.UpdatePeerEndpoint(req.AgentId, req.HostPort, req.HttpUrl)
+	if s.verifiedEndpointSender(ctx, req, req.GetAgentId()) {
+		s.cell.UpdatePeerEndpoint(req.AgentId, req.HostPort, req.HttpUrl)
+	}
 
 	keys, err := s.cell.GetSyncState()
 	if err != nil {
@@ -115,9 +189,15 @@ func (s *PaxosServer) GetKVEntry(ctx context.Context, req *paxosv1.GetKVEntryReq
 	}, nil
 }
 
-// Ping responds to a liveness check and exchanges endpoint information.
+// Ping responds to a liveness check and exchanges endpoint information. When
+// server identity is configured, peer endpoint updates are skipped for unsigned
+// requests (signed requests with invalid, mismatched, or non-matching
+// certificate auth are rejected earlier by the gRPC interceptor; direct calls
+// also enforce member and certificate verification).
 func (s *PaxosServer) Ping(ctx context.Context, req *paxosv1.PingRequest) (*paxosv1.PingResponse, error) {
-	s.cell.UpdatePeerEndpoint(req.AgentId, req.HostPort, req.HttpUrl)
+	if s.verifiedEndpointSender(ctx, req, req.GetAgentId()) {
+		s.cell.UpdatePeerEndpoint(req.AgentId, req.HostPort, req.HttpUrl)
+	}
 
 	var grpcAddr, httpUrl string
 	if members, err := s.store.GetMembers(); err == nil {
@@ -274,14 +354,178 @@ func timeoutInterceptor(ctx context.Context, req any, info *grpc.UnaryServerInfo
 	return handler(ctx, req)
 }
 
+const (
+	memberSyncThrottle    = 500 * time.Millisecond
+	minMemberSyncDeadline = 200 * time.Millisecond
+)
+
+func (s *PaxosServer) maybeSyncMembers(ctx context.Context) {
+	if s.cell == nil || ctx.Err() != nil {
+		return
+	}
+	if dl, ok := ctx.Deadline(); ok && time.Until(dl) < minMemberSyncDeadline {
+		return
+	}
+	now := time.Now().UnixNano()
+	prev := s.lastMemberSyncNs.Load()
+	if prev != 0 && now-prev < int64(memberSyncThrottle) {
+		return
+	}
+	if !s.lastMemberSyncNs.CompareAndSwap(prev, now) {
+		return
+	}
+	syncCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	if err := s.cell.SyncKeyQuorum(syncCtx, constants.PeersKey, paxos.QuorumMajority); err != nil && ctx.Err() != nil {
+		s.lastMemberSyncNs.CompareAndSwap(now, prev)
+	}
+}
+
+func (s *PaxosServer) verifyIncomingMessage(ctx context.Context, fullMethod string, msg proto.Message) (verifiedPeerAuth, error) {
+	verified, signerID, certDER, err := identity.VerifyAuthenticatedSender(msg)
+	if err != nil {
+		glog.Warningf("gRPC: %s: signature verification failed: %v", fullMethod, err)
+		return verifiedPeerAuth{}, status.Errorf(codes.Unauthenticated, "authentication verification failed for %s: %v", fullMethod, err)
+	}
+	authInfo := verifiedPeerAuth{
+		verified: verified,
+		signerID: signerID,
+		certDER:  certDER,
+	}
+
+	var members map[string]state.PeerInfo
+	if s.store != nil {
+		var mErr error
+		members, mErr = s.store.GetMembers()
+		if mErr != nil {
+			glog.Errorf("gRPC: %s: failed to read cluster membership for auth check: %v", fullMethod, mErr)
+			return verifiedPeerAuth{}, status.Errorf(codes.Internal, "failed to read cluster membership: %v", mErr)
+		}
+	}
+
+	if fullMethod == "/paxos.v1.PaxosService/JoinCluster" {
+		jReq, ok := msg.(*paxosv1.JoinClusterRequest)
+		if !ok {
+			return verifiedPeerAuth{}, status.Errorf(codes.Unauthenticated, "unexpected request type for %s", fullMethod)
+		}
+		if s.ident != nil {
+			if s.store == nil {
+				return verifiedPeerAuth{}, status.Error(codes.Internal, "membership store unavailable")
+			}
+			if !verified {
+				return verifiedPeerAuth{}, status.Errorf(codes.Unauthenticated, "%s requires cryptographic authentication", fullMethod)
+			}
+		}
+		if verified {
+			if jReq.GetAgentId() == "" || jReq.GetAgentId() != signerID {
+				return verifiedPeerAuth{}, status.Errorf(codes.Unauthenticated, "%s agent_id must match authenticated signer", fullMethod)
+			}
+			if s.store != nil && signerID != s.agentID {
+				if _, exists := members[signerID]; !exists {
+					s.maybeSyncMembers(ctx)
+					var mErr error
+					members, mErr = s.store.GetMembers()
+					if mErr != nil {
+						return verifiedPeerAuth{}, status.Errorf(codes.Internal, "failed to read cluster membership: %v", mErr)
+					}
+				}
+			}
+		} else {
+			if jReq.GetAgentId() == "" {
+				return verifiedPeerAuth{}, status.Errorf(codes.InvalidArgument, "%s requires non-empty agent_id", fullMethod)
+			}
+			if s.agentID != "" && jReq.GetAgentId() == s.agentID {
+				return verifiedPeerAuth{}, status.Errorf(codes.Unauthenticated, "%s for local member %s requires cryptographic authentication", fullMethod, s.agentID)
+			}
+			if _, exists := members[jReq.GetAgentId()]; exists {
+				return verifiedPeerAuth{}, status.Errorf(codes.Unauthenticated, "%s for existing member %s requires cryptographic authentication", fullMethod, jReq.GetAgentId())
+			}
+		}
+	}
+
+	if verified {
+		switch fullMethod {
+		case "/paxos.v1.PaxosService/Prepare":
+			pReq, ok := msg.(*paxosv1.PrepareRequest)
+			if !ok || pReq.GetAgentId() != signerID || pReq.GetProposalId() == nil || pReq.GetProposalId().GetAgentId() != signerID {
+				return verifiedPeerAuth{}, status.Errorf(codes.Unauthenticated, "%s agent_id and proposal_id.agent_id must match authenticated signer", fullMethod)
+			}
+		case "/paxos.v1.PaxosService/Accept":
+			aReq, ok := msg.(*paxosv1.AcceptRequest)
+			if !ok || aReq.GetAgentId() != signerID || aReq.GetProposalId() == nil || aReq.GetProposalId().GetAgentId() != signerID {
+				return verifiedPeerAuth{}, status.Errorf(codes.Unauthenticated, "%s agent_id and proposal_id.agent_id must match authenticated signer", fullMethod)
+			}
+		case "/paxos.v1.PaxosService/Sync":
+			sReq, ok := msg.(*paxosv1.SyncRequest)
+			if !ok || sReq.GetAgentId() != signerID {
+				return verifiedPeerAuth{}, status.Errorf(codes.Unauthenticated, "%s agent_id must match authenticated signer", fullMethod)
+			}
+		case "/paxos.v1.PaxosService/Ping":
+			pReq, ok := msg.(*paxosv1.PingRequest)
+			if !ok || pReq.GetAgentId() != signerID {
+				return verifiedPeerAuth{}, status.Errorf(codes.Unauthenticated, "%s agent_id must match authenticated signer", fullMethod)
+			}
+		case "/paxos.v1.PaxosService/GetPeerEndpoints":
+			eReq, ok := msg.(*paxosv1.GetPeerEndpointsRequest)
+			if !ok || eReq.GetAgentId() != signerID {
+				return verifiedPeerAuth{}, status.Errorf(codes.Unauthenticated, "%s agent_id must match authenticated signer", fullMethod)
+			}
+		}
+	}
+
+	if s.ident != nil {
+		isConsensusRPC := fullMethod == "/paxos.v1.PaxosService/Prepare" || fullMethod == "/paxos.v1.PaxosService/Accept"
+		if isConsensusRPC {
+			if !verified {
+				return verifiedPeerAuth{}, status.Errorf(codes.Unauthenticated, "%s requires cryptographic authentication", fullMethod)
+			}
+			if s.store == nil {
+				return verifiedPeerAuth{}, status.Error(codes.Internal, "membership store unavailable")
+			}
+			if signerID != s.agentID {
+				if _, isMember := members[signerID]; !isMember {
+					s.maybeSyncMembers(ctx)
+					var mErr error
+					members, mErr = s.store.GetMembers()
+					if mErr != nil {
+						glog.Errorf("gRPC: %s: failed to re-read cluster membership: %v", fullMethod, mErr)
+						return verifiedPeerAuth{}, status.Errorf(codes.Internal, "failed to read cluster membership: %v", mErr)
+					}
+					if _, isMember = members[signerID]; !isMember {
+						return verifiedPeerAuth{}, status.Errorf(codes.PermissionDenied, "%s sender %s is not a cluster member", fullMethod, signerID)
+					}
+				}
+			}
+		}
+	}
+
+	if verified {
+		if signerID == s.agentID && s.ident != nil && s.ident.Certificate != nil && !bytes.Equal(s.ident.Certificate.Raw, certDER) {
+			return verifiedPeerAuth{}, status.Errorf(codes.PermissionDenied, "certificate mismatch for local member %s", signerID)
+		}
+		if s.store != nil {
+			if known, ok := members[signerID]; ok && len(known.Certificate) > 0 {
+				knownDER := known.Certificate
+				if parsed, pErr := identity.UnmarshalCertificate(knownDER); pErr == nil {
+					knownDER = parsed.Raw
+				}
+				if !bytes.Equal(knownDER, certDER) {
+					return verifiedPeerAuth{}, status.Errorf(codes.PermissionDenied, "certificate mismatch for known member %s", signerID)
+				}
+			}
+		}
+		glog.V(2).Infof("gRPC: %s: signature verified", fullMethod)
+	}
+	return authInfo, nil
+}
+
 func (s *PaxosServer) authInterceptor(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 	if msg, ok := req.(proto.Message); ok {
-		verified, err := identity.VerifyAuthenticated(msg)
+		authInfo, err := s.verifyIncomingMessage(ctx, info.FullMethod, msg)
 		if err != nil {
-			glog.Warningf("gRPC: %s: signature verification failed: %v", info.FullMethod, err)
-		} else if verified {
-			glog.V(2).Infof("gRPC: %s: signature verified", info.FullMethod)
+			return nil, err
 		}
+		ctx = context.WithValue(ctx, verifiedAuthContextKey{}, authInfo)
 	}
 
 	resp, err := handler(ctx, req)
@@ -291,6 +535,52 @@ func (s *PaxosServer) authInterceptor(ctx context.Context, req any, info *grpc.U
 		}
 	}
 	return resp, err
+}
+
+type authServerStream struct {
+	grpc.ServerStream
+	srv        *PaxosServer
+	fullMethod string
+}
+
+func (a *authServerStream) SendMsg(m any) error {
+	if a.srv.ident != nil {
+		if msg, ok := m.(proto.Message); ok && msg != nil {
+			rm := msg.ProtoReflect()
+			if rm.IsValid() {
+				if authField := rm.Descriptor().Fields().ByName("auth"); authField != nil &&
+					authField.Kind() == protoreflect.MessageKind && !authField.IsList() && !authField.IsMap() {
+					cloned := proto.Clone(msg)
+					a.srv.ident.Authenticate(cloned)
+					if verified, _, _, err := identity.VerifyAuthenticatedSender(cloned); err != nil || !verified {
+						return status.Errorf(codes.Internal, "failed to sign outgoing stream message: %v", err)
+					}
+					return a.ServerStream.SendMsg(cloned)
+				}
+			}
+		}
+	}
+	return a.ServerStream.SendMsg(m)
+}
+
+func (a *authServerStream) RecvMsg(m any) error {
+	if err := a.ServerStream.RecvMsg(m); err != nil {
+		return err
+	}
+	if msg, ok := m.(proto.Message); ok {
+		if _, err := a.srv.verifyIncomingMessage(a.Context(), a.fullMethod, msg); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *PaxosServer) streamAuthInterceptor(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+	return handler(srv, &authServerStream{
+		ServerStream: ss,
+		srv:          s,
+		fullMethod:   info.FullMethod,
+	})
 }
 
 // RunGRPCServer starts the gRPC server and registers the Paxos and User APIs.
@@ -336,7 +626,7 @@ func RunGRPCServerWithOptions(ctx context.Context, lis net.Listener, srv *PaxosS
 	}
 	opts := append([]grpc.ServerOption{
 		grpc.ChainUnaryInterceptor(unaryDrain, timeoutInterceptor, srv.authInterceptor),
-		grpc.ChainStreamInterceptor(streamDrain),
+		grpc.ChainStreamInterceptor(streamDrain, srv.streamAuthInterceptor),
 	}, extraOpts...)
 	s := grpc.NewServer(opts...)
 

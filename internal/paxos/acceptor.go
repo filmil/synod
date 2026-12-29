@@ -117,7 +117,7 @@ func (a *Acceptor) Accept(ctx context.Context, req *paxosv1.AcceptRequest) (*pax
 				Accepted:          false,
 				HighestPromisedId: promisedID,
 			}
-
+			a.ident.Authenticate(resp)
 			a.logMessage("Accept", req.AgentId, req, resp)
 			return resp, nil
 		}

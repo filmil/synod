@@ -281,6 +281,16 @@ func NewJepsenCluster(t *testing.T, opts ClusterOptions) *JepsenCluster {
 		if err := c.Nodes[0].Cell.ProposeMembership(ctx, n.ID, initialMembers[n.ID]); err != nil {
 			t.Fatalf("admit node %d membership: %v", i, err)
 		}
+		// Mirror cmd/agent's JoinCluster fetch so node i recognizes node 0's
+		// authenticated Prepare/Accept RPCs while admitting subsequent nodes.
+		curBlob, _, curVer, _, err := c.Nodes[0].Store.GetKVEntry(constants.PeersKey)
+		if err != nil || len(curBlob) == 0 {
+			t.Fatalf("read peers KV after admitting node %d: val=%d err=%v", i, len(curBlob), err)
+		}
+		if err := n.Store.CommitKV(constants.PeersKey, curBlob, "membership", curVer); err != nil {
+			t.Fatalf("seed peers KV on node %d after admit: %v", i, err)
+		}
+		n.Cell.ApplyMembershipChange(curBlob)
 	}
 
 	// Replicate initial `/_internal/peers` entry to nodes 1..N-1 and start loops.

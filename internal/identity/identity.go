@@ -191,30 +191,43 @@ func UnmarshalCertificate(data []byte) (*x509.Certificate, error) {
 	return x509.ParseCertificate(block.Bytes)
 }
 
-// SignMessage signs a protobuf message. It clears the 'auth' field before signing.
+// SignMessage signs a deterministic protobuf serialization of msg with its
+// singular message 'auth' field cleared on a cloned copy (leaving msg
+// unmodified so concurrent callers remain safe).
+//
+// Parameters:
+//   - msg: protobuf message to sign (must be non-nil and valid).
+//
+// Returns:
+//   - signature: ASN.1 DER-encoded ECDSA signature bytes over the deterministic
+//     wire encoding of msg with 'auth' cleared.
+//   - certificate: raw DER-encoded X.509 certificate bytes for i.
+//   - err: non-nil if i, i.Certificate, or msg is nil/invalid, marshaling fails,
+//     or signing fails.
 func (i *Identity) SignMessage(msg proto.Message) (signature []byte, certificate []byte, err error) {
+	if i == nil || i.Certificate == nil {
+		return nil, nil, fmt.Errorf("cannot sign with nil identity or certificate")
+	}
+	if msg == nil {
+		return nil, nil, fmt.Errorf("cannot sign nil message")
+	}
 	m := msg.ProtoReflect()
-	descriptor := m.Descriptor()
-	authField := descriptor.Fields().ByName("auth")
+	if !m.IsValid() {
+		return nil, nil, fmt.Errorf("cannot sign invalid or typed-nil message")
+	}
 
-	var originalAuth protoreflect.Value
-	var hasAuth bool
-	if authField != nil {
-		hasAuth = m.Has(authField)
-		if hasAuth {
-			originalAuth = m.Get(authField)
-			m.Clear(authField)
+	cloned := proto.Clone(msg)
+	cm := cloned.ProtoReflect()
+	authField := cm.Descriptor().Fields().ByName("auth")
+	if authField != nil && authField.Kind() == protoreflect.MessageKind && !authField.IsList() && !authField.IsMap() {
+		if cm.Has(authField) {
+			cm.Clear(authField)
 		}
 	}
 
-	data, err := proto.Marshal(msg)
+	data, err := proto.MarshalOptions{Deterministic: true}.Marshal(cloned)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to marshal message for signing: %w", err)
-	}
-
-	// Restore original auth if it existed
-	if hasAuth {
-		m.Set(authField, originalAuth)
 	}
 
 	sig, err := i.Sign(data)
@@ -225,30 +238,42 @@ func (i *Identity) SignMessage(msg proto.Message) (signature []byte, certificate
 	return sig, i.Certificate.Raw, nil
 }
 
-// VerifyMessage verifies a protobuf message's signature. It clears the 'auth' field before verifying.
+// VerifyMessage verifies signature against a deterministic protobuf
+// serialization of msg with its singular message 'auth' field cleared on a
+// cloned copy (leaving msg unmodified so concurrent verifiers remain safe).
+//
+// Parameters:
+//   - cert: X.509 certificate containing the expected signer public key.
+//   - msg: protobuf message carrying a singular message 'auth' field.
+//   - signature: ASN.1 DER-encoded ECDSA signature bytes to verify.
+//
+// Returns nil if signature is valid for cert and msg; otherwise returns an error.
 func VerifyMessage(cert *x509.Certificate, msg proto.Message, signature []byte) error {
+	if cert == nil {
+		return fmt.Errorf("cannot verify with nil certificate")
+	}
+	if msg == nil {
+		return fmt.Errorf("cannot verify nil message")
+	}
 	m := msg.ProtoReflect()
-	descriptor := m.Descriptor()
-	authField := descriptor.Fields().ByName("auth")
-
-	if authField == nil {
-		return fmt.Errorf("message does not have an 'auth' field")
+	if !m.IsValid() {
+		return fmt.Errorf("cannot verify invalid or typed-nil message")
+	}
+	authField := m.Descriptor().Fields().ByName("auth")
+	if authField == nil || authField.Kind() != protoreflect.MessageKind || authField.IsList() || authField.IsMap() {
+		return fmt.Errorf("message does not have a singular message 'auth' field")
 	}
 
-	var originalAuth protoreflect.Value
-	hasAuth := m.Has(authField)
-	if hasAuth {
-		originalAuth = m.Get(authField)
-		m.Clear(authField)
+	cloned := proto.Clone(msg)
+	cm := cloned.ProtoReflect()
+	clonedAuthField := cm.Descriptor().Fields().ByName("auth")
+	if clonedAuthField != nil && cm.Has(clonedAuthField) {
+		cm.Clear(clonedAuthField)
 	}
 
-	data, err := proto.Marshal(msg)
+	data, err := proto.MarshalOptions{Deterministic: true}.Marshal(cloned)
 	if err != nil {
 		return fmt.Errorf("failed to marshal message for verification: %w", err)
-	}
-
-	if hasAuth {
-		m.Set(authField, originalAuth)
 	}
 
 	return Verify(cert, data, signature)
@@ -256,7 +281,11 @@ func VerifyMessage(cert *x509.Certificate, msg proto.Message, signature []byte) 
 
 // Authenticate signs the given message and sets its 'auth' field if it exists.
 func (i *Identity) Authenticate(msg proto.Message) {
-	if i == nil {
+	if i == nil || msg == nil {
+		return
+	}
+	m := msg.ProtoReflect()
+	if !m.IsValid() {
 		return
 	}
 	sig, cert, err := i.SignMessage(msg)
@@ -264,10 +293,9 @@ func (i *Identity) Authenticate(msg proto.Message) {
 		return
 	}
 
-	m := msg.ProtoReflect()
 	descriptor := m.Descriptor()
 	authField := descriptor.Fields().ByName("auth")
-	if authField == nil || authField.Kind() != protoreflect.MessageKind {
+	if authField == nil || authField.Kind() != protoreflect.MessageKind || authField.IsList() || authField.IsMap() {
 		return
 	}
 
@@ -275,54 +303,107 @@ func (i *Identity) Authenticate(msg proto.Message) {
 	authDescriptor := authMsg.Descriptor()
 
 	sigField := authDescriptor.Fields().ByName("signature")
-	if sigField != nil {
+	if sigField != nil && sigField.Kind() == protoreflect.BytesKind && !sigField.IsList() {
 		authMsg.Set(sigField, protoreflect.ValueOfBytes(sig))
 	}
 
 	certField := authDescriptor.Fields().ByName("certificate")
-	if certField != nil {
+	if certField != nil && certField.Kind() == protoreflect.BytesKind && !certField.IsList() {
 		authMsg.Set(certField, protoreflect.ValueOfBytes(cert))
 	}
 }
 
-// VerifyAuthenticated inspects the 'auth' field of a protobuf message and, if
-// present, verifies the message signature against the attached X.509
-// certificate (accepting either DER or PEM encoding). It returns (false, nil)
-// when the message has no 'auth' field or the field is unset.
-func VerifyAuthenticated(msg proto.Message) (bool, error) {
+// VerifyAuthenticatedSender inspects the singular message 'auth' field of msg
+// and, when present, parses the attached DER- or PEM-encoded X.509 certificate,
+// verifies the non-empty ECDSA message signature over msg (with 'auth' cleared),
+// derives the signer's cryptographic AgentID, and rejects any non-empty top-level
+// singular string 'agent_id' field on msg that does not match that signer.
+//
+// Nested identity fields (such as proposal_id.agent_id) are NOT inspected, and
+// verified is still true when the top-level 'agent_id' field is absent or empty;
+// callers that require a bound sender identity must check msg.GetAgentId() ==
+// signerAgentID and any nested IDs explicitly.
+//
+// Parameters:
+//   - msg: protobuf message that may carry an 'auth' submessage.
+//
+// Returns:
+//   - verified: true when 'auth' was present and valid; false when msg is
+//     nil, invalid/typed-nil, lacks a singular message 'auth' field, leaves
+//     'auth' unset, or when err is non-nil.
+//   - signerAgentID: hex-encoded SHA-256 public-key ID of the verified
+//     certificate (empty when verified is false or err is non-nil).
+//   - certDER: canonical DER-encoded X.509 certificate bytes of the signer
+//     (nil when verified is false or err is non-nil).
+//   - err: non-nil when 'auth' is present but malformed, missing a certificate
+//     or signature, fails signature verification, fails AgentID derivation, or
+//     disagrees with a non-empty top-level 'agent_id' field on msg.
+func VerifyAuthenticatedSender(msg proto.Message) (verified bool, signerAgentID string, certDER []byte, err error) {
 	if msg == nil {
-		return false, nil
+		return false, "", nil, nil
 	}
 	m := msg.ProtoReflect()
+	if !m.IsValid() {
+		return false, "", nil, nil
+	}
 	authField := m.Descriptor().Fields().ByName("auth")
-	if authField == nil || authField.Kind() != protoreflect.MessageKind || !m.Has(authField) {
-		return false, nil
+	if authField == nil || authField.Kind() != protoreflect.MessageKind || authField.IsList() || authField.IsMap() || !m.Has(authField) {
+		return false, "", nil, nil
 	}
 
 	authMsg := m.Get(authField).Message()
 	authDesc := authMsg.Descriptor()
 	certField := authDesc.Fields().ByName("certificate")
 	sigField := authDesc.Fields().ByName("signature")
-	if certField == nil || sigField == nil {
-		return false, fmt.Errorf("auth message missing certificate or signature field")
+	if certField == nil || sigField == nil ||
+		certField.Kind() != protoreflect.BytesKind || certField.IsList() ||
+		sigField.Kind() != protoreflect.BytesKind || sigField.IsList() {
+		return false, "", nil, fmt.Errorf("auth message missing singular bytes certificate or signature field")
 	}
 
 	certBytes := authMsg.Get(certField).Bytes()
 	sigBytes := authMsg.Get(sigField).Bytes()
 	if len(certBytes) == 0 {
-		return false, fmt.Errorf("empty certificate in auth field")
+		return false, "", nil, fmt.Errorf("empty certificate in auth field")
+	}
+	if len(sigBytes) == 0 {
+		return false, "", nil, fmt.Errorf("empty signature in auth field")
 	}
 
 	cert, err := x509.ParseCertificate(certBytes)
 	if err != nil {
 		cert, err = UnmarshalCertificate(certBytes)
 		if err != nil {
-			return false, fmt.Errorf("failed to parse certificate: %w", err)
+			return false, "", nil, fmt.Errorf("failed to parse certificate: %w", err)
 		}
 	}
 
 	if err := VerifyMessage(cert, msg, sigBytes); err != nil {
-		return false, err
+		return false, "", nil, err
 	}
-	return true, nil
+
+	signerID := (&Identity{Certificate: cert}).AgentID()
+	if signerID == "" {
+		return false, "", nil, fmt.Errorf("failed to derive agent_id from certificate")
+	}
+	if idField := m.Descriptor().Fields().ByName("agent_id"); idField != nil && idField.Kind() == protoreflect.StringKind && !idField.IsList() && !idField.IsMap() {
+		if claimed := m.Get(idField).String(); claimed != "" && claimed != signerID {
+			return false, "", nil, fmt.Errorf("claimed agent_id %q does not match certificate signer %q", claimed, signerID)
+		}
+	}
+
+	der := append([]byte(nil), cert.Raw...)
+	return true, signerID, der, nil
+}
+
+// VerifyAuthenticated inspects the singular message 'auth' field of msg and,
+// if present, verifies the message signature against the attached X.509
+// certificate (accepting either DER or PEM encoding) and any non-empty
+// top-level singular string 'agent_id' field. Nested fields such as
+// proposal_id.agent_id are not checked, and (true, nil) is returned even when
+// 'agent_id' is absent or empty. It returns (false, nil) when msg is nil, has
+// no singular message 'auth' field, or leaves 'auth' unset.
+func VerifyAuthenticated(msg proto.Message) (bool, error) {
+	verified, _, _, err := VerifyAuthenticatedSender(msg)
+	return verified, err
 }

@@ -4,9 +4,11 @@ package paxos
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 
+	"github.com/filmil/synod/internal/identity"
 	"github.com/filmil/synod/internal/state"
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
 )
@@ -79,5 +81,40 @@ func TestAcceptor(t *testing.T) {
 	}
 	if resp3.AgentId != agentID {
 		t.Errorf("Expected AgentId=%s, got %s", agentID, resp3.AgentId)
+	}
+}
+
+func TestAcceptor_ValidatorRejectionSignsResponse(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	ident, err := identity.Generate("acceptor-node")
+	if err != nil {
+		t.Fatalf("identity.Generate: %v", err)
+	}
+	agentID := ident.AgentID()
+	a := NewAcceptor(agentID, ident, store)
+	a.SetValidator(func(ctx context.Context, req *paxosv1.AcceptRequest) error {
+		return errors.New("rejected by validator")
+	})
+
+	resp, err := a.Accept(context.Background(), &paxosv1.AcceptRequest{
+		AgentId:    "other-agent",
+		ProposalId: &paxosv1.ProposalID{Number: 1, AgentId: "other-agent"},
+		Key:        "/val/key@1",
+		Value:      []byte("v"),
+	})
+	if err != nil {
+		t.Fatalf("Accept returned error: %v", err)
+	}
+	if resp.GetAccepted() {
+		t.Fatalf("expected validator-rejected Accept to return Accepted=false")
+	}
+	verified, signerID, _, vErr := identity.VerifyAuthenticatedSender(resp)
+	if vErr != nil || !verified || signerID != agentID {
+		t.Fatalf("expected signed validator rejection from %s, got verified=%v signer=%q err=%v", agentID, verified, signerID, vErr)
 	}
 }
