@@ -1026,3 +1026,245 @@ func TestCell_SyncQuorum_GraceCutoffAndStragglerDrain(t *testing.T) {
 		}
 	})
 }
+
+func TestCell_ElectorateSizingAndMissingEndpoints(t *testing.T) {
+	t.Run("FreshBootstrapIgnoresUncommittedTrustedCerts", func(t *testing.T) {
+		store, err := state.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		defer store.Close()
+
+		// Simulate loadTrustedCerts adding uncommitted peers before initial bootstrap.
+		_ = store.AddMember("trusted-1", state.PeerInfo{ShortName: "Trusted1"})
+		_ = store.AddMember("trusted-2", state.PeerInfo{ShortName: "Trusted2"})
+		factory := func(id, addr string) (PeerClient, error) {
+			return &mockPeer{agentID: id, err: errors.New("unreachable")}, nil
+		}
+		cell := NewCell("self", store, nil, NewAcceptor("self", nil, store), factory, "127.0.0.1:1", "http://127.0.0.1:2")
+		if got := cell.VotingMemberCount(); got != 1 {
+			t.Fatalf("expected fresh uncommitted cluster VotingMemberCount=1, got %d", got)
+		}
+		if err := cell.ProposeMembership(context.Background(), "self", state.PeerInfo{ShortName: "Self", GRPCAddr: "127.0.0.1:1"}); err != nil {
+			t.Fatalf("expected fresh 1-node bootstrap to succeed, got %v", err)
+		}
+	})
+
+	t.Run("MissingEndpointsDoNotShrinkQuorum", func(t *testing.T) {
+		store, err := state.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		defer store.Close()
+
+		members := map[string]state.PeerInfo{
+			"self": {ShortName: "Self", GRPCAddr: "127.0.0.1:1"},
+			"p1":   {ShortName: "P1", GRPCAddr: "127.0.0.1:2"},
+			"p2":   {ShortName: "P2", GRPCAddr: "127.0.0.1:3"},
+			"p3":   {ShortName: "P3", GRPCAddr: ""},
+			"p4":   {ShortName: "P4", GRPCAddr: ""},
+		}
+		raw, _ := json.Marshal(members)
+		if err := store.CommitKV(constants.PeersKey, raw, "membership", 1); err != nil {
+			t.Fatalf("CommitKV peers: %v", err)
+		}
+		factoryCalls := 0
+		factory := func(id, addr string) (PeerClient, error) {
+			factoryCalls++
+			if id == "p1" {
+				return &mockPeer{agentID: id}, nil
+			}
+			return &mockPeer{agentID: id, err: errors.New("partitioned")}, nil
+		}
+		cell := NewCell("self", store, nil, NewAcceptor("self", nil, store), factory, "127.0.0.1:1", "http://127.0.0.1:2")
+		peers, total, selfVoter, err := cell.ActivePeersSnapshot(context.Background())
+		if err != nil || total != 5 || len(peers) != 2 || !selfVoter || factoryCalls != 2 {
+			t.Fatalf("expected total=5 len(peers)=2 selfVoter=true factoryCalls=2, got total=%d len=%d selfVoter=%v calls=%d err=%v",
+				total, len(peers), selfVoter, factoryCalls, err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+		if _, _, err := cell.ProposeSlot(ctx, "/k", 1, "op-1", []byte("minority"), QuorumMajority); err == nil {
+			t.Fatalf("expected 2-of-5 proposal to fail when quorum is 3")
+		}
+	})
+
+	t.Run("SyncQuorumFailsWithZeroPeersWhenElectorateGtOne", func(t *testing.T) {
+		store, err := state.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		defer store.Close()
+
+		members := map[string]state.PeerInfo{
+			"self": {ShortName: "Self", GRPCAddr: "127.0.0.1:1"},
+			"p1":   {ShortName: "P1", GRPCAddr: ""},
+			"p2":   {ShortName: "P2", GRPCAddr: ""},
+		}
+		raw, _ := json.Marshal(members)
+		if err := store.CommitKV(constants.PeersKey, raw, "membership", 1); err != nil {
+			t.Fatalf("CommitKV peers: %v", err)
+		}
+		factory := func(id, addr string) (PeerClient, error) {
+			return &mockPeer{agentID: id}, nil
+		}
+		cell := NewCell("self", store, nil, NewAcceptor("self", nil, store), factory, "127.0.0.1:1", "http://127.0.0.1:2")
+		if err := cell.SyncQuorum(context.Background(), QuorumMajority); err == nil {
+			t.Fatalf("expected SyncQuorum to fail with 0 connected peers in a 3-node committed electorate")
+		}
+	})
+
+	t.Run("FailedDialDoesNotShrinkQuorumAndQuorumAllEnforced", func(t *testing.T) {
+		store, err := state.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		defer store.Close()
+
+		members := map[string]state.PeerInfo{
+			"self": {ShortName: "Self", GRPCAddr: "127.0.0.1:1"},
+			"p1":   {ShortName: "P1", GRPCAddr: "127.0.0.1:2"},
+			"p2":   {ShortName: "P2", GRPCAddr: "127.0.0.1:3"},
+		}
+		raw, _ := json.Marshal(members)
+		if err := store.CommitKV(constants.PeersKey, raw, "membership", 1); err != nil {
+			t.Fatalf("CommitKV peers: %v", err)
+		}
+		dialedP2 := false
+		factory := func(id, addr string) (PeerClient, error) {
+			if id == "p2" {
+				dialedP2 = true
+				return nil, errors.New("dial failed")
+			}
+			return &mockPeer{agentID: id}, nil
+		}
+		cell := NewCell("self", store, nil, NewAcceptor("self", nil, store), factory, "127.0.0.1:1", "http://127.0.0.1:2")
+		if got := cell.VotingMemberCount(); got != 3 || !dialedP2 {
+			t.Fatalf("expected VotingMemberCount=3 and dialedP2=true, got %d, %v", got, dialedP2)
+		}
+		if _, _, err := cell.ProposeSlot(context.Background(), "/qa", 1, "op-all", []byte("v"), QuorumAll); err == nil {
+			t.Fatalf("expected QuorumAll to fail when p2 dial failed")
+		}
+	})
+
+	t.Run("ManualPeersUntouchedByRefreshPeers", func(t *testing.T) {
+		store, err := state.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		defer store.Close()
+
+		cell := NewCell("self", store, nil, NewAcceptor("self", nil, store), nil, "127.0.0.1:1", "http://127.0.0.1:2")
+		cell.SetPeers([]PeerClient{&mockPeer{agentID: "manual-1"}})
+		cell.refreshPeers(context.Background())
+		peers, total, selfVoter, err := cell.ActivePeersSnapshot(context.Background())
+		if err != nil || len(peers) != 1 || total != 2 || !selfVoter {
+			t.Fatalf("expected manualPeers to survive refreshPeers (len=1, total=2, selfVoter=true), got len=%d total=%d selfVoter=%v err=%v",
+				len(peers), total, selfVoter, err)
+		}
+	})
+
+	t.Run("SyncQuorumRefreshesPostNewCellMembershipExpansion", func(t *testing.T) {
+		store, err := state.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		defer store.Close()
+
+		factoryCalls := 0
+		factory := func(id, addr string) (PeerClient, error) {
+			factoryCalls++
+			return &mockPeer{agentID: id, err: errors.New("offline")}, nil
+		}
+		cell := NewCell("self", store, nil, NewAcceptor("self", nil, store), factory, "127.0.0.1:1", "http://127.0.0.1:2")
+		expanded := map[string]state.PeerInfo{
+			"self": {ShortName: "Self", GRPCAddr: "127.0.0.1:1"},
+			"p1":   {ShortName: "P1", GRPCAddr: "127.0.0.1:2"},
+			"p2":   {ShortName: "P2", GRPCAddr: "127.0.0.1:3"},
+		}
+		raw, _ := json.Marshal(expanded)
+		if err := store.CommitKV(constants.PeersKey, raw, "membership", 1); err != nil {
+			t.Fatalf("CommitKV expanded peers: %v", err)
+		}
+		if err := cell.SyncQuorum(context.Background(), QuorumMajority); err == nil {
+			t.Fatalf("expected SyncQuorum to fail after membership expanded to 3 offline nodes")
+		}
+		if factoryCalls != 2 {
+			t.Fatalf("expected SyncQuorum ensurePeers to dial 2 new peers, got %d", factoryCalls)
+		}
+	})
+
+	t.Run("EvictedSelfExcludedFromVoting", func(t *testing.T) {
+		// Case 1: evicted from 1-node {p1} where p1 is missing-endpoint -> cannot self-commit.
+		s1, err := state.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		defer s1.Close()
+		raw1, _ := json.Marshal(map[string]state.PeerInfo{"p1": {ShortName: "P1", GRPCAddr: ""}})
+		if err := s1.CommitKV(constants.PeersKey, raw1, "membership", 1); err != nil {
+			t.Fatalf("CommitKV: %v", err)
+		}
+		c1 := NewCell("evicted", s1, nil, NewAcceptor("evicted", nil, s1), func(id, addr string) (PeerClient, error) {
+			return &mockPeer{agentID: id}, nil
+		}, "127.0.0.1:1", "http://127.0.0.1:2")
+		if _, total, selfVoter, err := c1.ActivePeersSnapshot(context.Background()); err != nil || total != 1 || selfVoter {
+			t.Fatalf("expected evicted node snapshot (total=1, selfVoter=false), got total=%d selfVoter=%v err=%v", total, selfVoter, err)
+		}
+		if _, _, err := c1.ProposeSlot(context.Background(), "/ev1", 1, "op-1", []byte("v"), QuorumMajority); err == nil {
+			t.Fatalf("evicted node unexpectedly committed against 1-node electorate with 0 real peers")
+		}
+		if err := c1.SyncQuorum(context.Background(), QuorumMajority); err == nil {
+			t.Fatalf("evicted node unexpectedly passed SyncQuorum with 0 real peers")
+		}
+
+		// Case 2: evicted from 2-node {p1, p2} where only p1 responds -> 1/2 fails QuorumMajority and QuorumAll.
+		s2, err := state.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		defer s2.Close()
+		raw2, _ := json.Marshal(map[string]state.PeerInfo{
+			"p1": {ShortName: "P1", GRPCAddr: "127.0.0.1:2"},
+			"p2": {ShortName: "P2", GRPCAddr: ""},
+		})
+		if err := s2.CommitKV(constants.PeersKey, raw2, "membership", 1); err != nil {
+			t.Fatalf("CommitKV: %v", err)
+		}
+		c2 := NewCell("evicted", s2, nil, NewAcceptor("evicted", nil, s2), func(id, addr string) (PeerClient, error) {
+			return &mockPeer{agentID: id}, nil
+		}, "127.0.0.1:1", "http://127.0.0.1:2")
+		if _, _, err := c2.ProposeSlot(context.Background(), "/ev2", 1, "op-2", []byte("v"), QuorumMajority); err == nil {
+			t.Fatalf("evicted node + 1 of 2 real members unexpectedly committed QuorumMajority")
+		}
+		if _, _, err := c2.ProposeSlot(context.Background(), "/ev2", 1, "op-2", []byte("v"), QuorumAll); err == nil {
+			t.Fatalf("evicted node + 1 of 2 real members unexpectedly committed QuorumAll")
+		}
+	})
+
+	t.Run("ElectorateStoreErrorFailsClosedAndPreCanceledSyncErrors", func(t *testing.T) {
+		store, err := state.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		cell := NewCell("self", store, nil, NewAcceptor("self", nil, store), func(id, addr string) (PeerClient, error) {
+			return &mockPeer{agentID: id}, nil
+		}, "127.0.0.1:1", "http://127.0.0.1:2")
+
+		// Pre-canceled SyncQuorum must return context error instead of nil.
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := cell.SyncQuorum(canceledCtx, QuorumMajority); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected SyncQuorum on canceled ctx to wrap context.Canceled, got %v", err)
+		}
+
+		// Closed store makes committedElectorateSize fail closed rather than assuming 1-node quorum.
+		_ = store.Close()
+		if _, _, _, err := cell.ActivePeersSnapshot(context.Background()); err == nil {
+			t.Fatalf("expected ActivePeersSnapshot to fail closed when store read fails")
+		}
+		if got := cell.VotingMemberCount(); got != 0 {
+			t.Fatalf("expected VotingMemberCount=0 when electorate is unavailable, got %d", got)
+		}
+	})
+}

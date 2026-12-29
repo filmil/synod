@@ -1237,3 +1237,77 @@ func TestUserAPI_LockEdgeCases_FallbackCancelledDurationExpiredAndStaleLocal(t *
 		}
 	})
 }
+
+func TestUserAPI_Read_UsesCommittedElectorateSize(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	agentID, _, err := store.InitializeAgentID("")
+	if err != nil {
+		t.Fatalf("InitializeAgentID: %v", err)
+	}
+	ident, err := store.GetIdentity("")
+	if err != nil {
+		t.Fatalf("GetIdentity: %v", err)
+	}
+	peersJSON := []byte(fmt.Sprintf(`{
+		%q:{"short_name":"self","grpc_addr":"127.0.0.1:1"},
+		"p1":{"short_name":"p1","grpc_addr":"127.0.0.1:2"},
+		"p2":{"short_name":"p2","grpc_addr":"127.0.0.1:3"},
+		"p3":{"short_name":"p3","grpc_addr":""},
+		"p4":{"short_name":"p4","grpc_addr":""}
+	}`, agentID))
+	if err := store.CommitKV(constants.PeersKey, peersJSON, "membership", 1); err != nil {
+		t.Fatalf("CommitKV peers: %v", err)
+	}
+	if err := store.CommitKV("/electorate/k", []byte("val"), "data", 1); err != nil {
+		t.Fatalf("CommitKV key: %v", err)
+	}
+	factoryCalls := 0
+	factory := func(id, addr string) (paxos.PeerClient, error) {
+		factoryCalls++
+		if id == "p1" {
+			return &mockPeer{
+				agentID:   "p1",
+				kvEntries: map[string]*paxosv1.GetKVEntryResponse{"/electorate/k": {Key: "/electorate/k", Value: []byte("val"), Version: 1}},
+			}, nil
+		}
+		return &mockPeer{agentID: id, err: errors.New("partitioned")}, nil
+	}
+	cell := paxos.NewCell(agentID, store, ident, paxos.NewAcceptor(agentID, ident, store), factory, "127.0.0.1:1", "http://127.0.0.1:2")
+	if factoryCalls != 2 || len(cell.GetActivePeers()) != 2 {
+		t.Fatalf("expected CommitKV+NewCell to dial 2 peers (p1, p2), got calls=%d active=%d", factoryCalls, len(cell.GetActivePeers()))
+	}
+	api := New(cell)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := api.Read(ctx, "/electorate/k", paxosv1.ReadQuorum_READ_QUORUM_MAJORITY); err == nil {
+		t.Fatalf("expected READ_QUORUM_MAJORITY to fail when only 2 of 5 committed members respond")
+	}
+	if _, err := api.Read(ctx, "/electorate/k", paxosv1.ReadQuorum_READ_QUORUM_ALL); err == nil {
+		t.Fatalf("expected READ_QUORUM_ALL to fail with missing-endpoint committed members")
+	}
+
+	// Zero connected peers in a 3-node committed electorate must still fail READ_QUORUM_MAJORITY.
+	zeroStore, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer zeroStore.Close()
+	zID, _, _ := zeroStore.InitializeAgentID("")
+	zIdent, _ := zeroStore.GetIdentity("")
+	zPeers := []byte(fmt.Sprintf(`{%q:{"short_name":"s","grpc_addr":"127.0.0.1:1"},"a":{"short_name":"a"},"b":{"short_name":"b"}}`, zID))
+	_ = zeroStore.CommitKV(constants.PeersKey, zPeers, "membership", 1)
+	_ = zeroStore.CommitKV("/electorate/z", []byte("val"), "data", 1)
+	zCell := paxos.NewCell(zID, zeroStore, zIdent, paxos.NewAcceptor(zID, zIdent, zeroStore), func(id, addr string) (paxos.PeerClient, error) {
+		return nil, errors.New("unreachable")
+	}, "127.0.0.1:1", "http://127.0.0.1:2")
+	zAPI := New(zCell)
+	if _, err := zAPI.Read(ctx, "/electorate/z", paxosv1.ReadQuorum_READ_QUORUM_MAJORITY); err == nil {
+		t.Fatalf("expected READ_QUORUM_MAJORITY to fail with 0 connected peers in a 3-node committed electorate")
+	}
+}

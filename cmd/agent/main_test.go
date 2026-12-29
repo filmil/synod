@@ -248,3 +248,128 @@ func TestResolveShortName(t *testing.T) {
 		t.Fatalf("expected empty name to be resolved to a unique name, got %q", got)
 	}
 }
+
+func TestBootstrapOrResumeMembership(t *testing.T) {
+	t.Run("FreshBootstrapWithTrustedCerts", func(t *testing.T) {
+		store, err := state.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		defer store.Close()
+
+		agentID, _, err := store.InitializeAgentID("")
+		if err != nil {
+			t.Fatalf("InitializeAgentID: %v", err)
+		}
+		ident, err := store.GetIdentity("")
+		if err != nil {
+			t.Fatalf("GetIdentity: %v", err)
+		}
+		otherKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatalf("generate other key: %v", err)
+		}
+		otherTmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(99),
+			Subject:      pkix.Name{CommonName: "other-peer"},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(time.Hour),
+		}
+		otherDER, err := x509.CreateCertificate(rand.Reader, otherTmpl, otherTmpl, &otherKey.PublicKey, otherKey)
+		if err != nil {
+			t.Fatalf("create other cert: %v", err)
+		}
+		trustedDir := t.TempDir()
+		peerCert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: otherDER})
+		if err := os.WriteFile(filepath.Join(trustedDir, "other.pem"), peerCert, 0o600); err != nil {
+			t.Fatalf("write cert: %v", err)
+		}
+
+		acceptor := paxos.NewAcceptor(agentID, ident, store)
+		factory := func(id, addr string) (paxos.PeerClient, error) {
+			return server.NewPaxosClient(id, addr)
+		}
+		cell := paxos.NewCell(agentID, store, ident, acceptor, factory, "127.0.0.1:50001", "http://127.0.0.1:8081")
+		selfInfo := buildSelfInfo("Alpha", "127.0.0.1:50001", "http://127.0.0.1:8081", ident)
+		needsAsync, err := bootstrapOrResumeMembership(context.Background(), agentID, selfInfo, trustedDir, store, cell)
+		if err != nil || needsAsync {
+			t.Fatalf("expected fresh bootstrap (false, nil), got (%v, %v)", needsAsync, err)
+		}
+		if _, _, ver, _, err := store.GetKVEntry(constants.PeersKey); err != nil || ver != 1 {
+			t.Fatalf("expected committed PeersKey v1, got ver=%d err=%v", ver, err)
+		}
+		if got := cell.VotingMemberCount(); got != 1 {
+			t.Fatalf("expected VotingMemberCount=1 after fresh bootstrap with trusted non-self cert, got %d", got)
+		}
+	})
+
+	t.Run("ResumePersistedClusterWithoutBlocking", func(t *testing.T) {
+		store, err := state.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		defer store.Close()
+
+		agentID, _, err := store.InitializeAgentID("")
+		if err != nil {
+			t.Fatalf("InitializeAgentID: %v", err)
+		}
+		ident, err := store.GetIdentity("")
+		if err != nil {
+			t.Fatalf("GetIdentity: %v", err)
+		}
+		selfInfo := buildSelfInfo("Alpha", "127.0.0.1:50001", "http://127.0.0.1:8081", ident)
+		persisted := map[string]state.PeerInfo{
+			agentID:  selfInfo,
+			"peer-1": {ShortName: "Beta", GRPCAddr: "127.0.0.1:59991"},
+			"peer-2": {ShortName: "Gamma", GRPCAddr: "127.0.0.1:59992"},
+		}
+		raw, _ := json.Marshal(persisted)
+		if err := store.CommitKV(constants.PeersKey, raw, "membership", 3); err != nil {
+			t.Fatalf("CommitKV peers: %v", err)
+		}
+		acceptor := paxos.NewAcceptor(agentID, ident, store)
+		factory := func(id, addr string) (paxos.PeerClient, error) {
+			return server.NewPaxosClient(id, addr)
+		}
+		cell := paxos.NewCell(agentID, store, ident, acceptor, factory, selfInfo.GRPCAddr, selfInfo.HTTPURL)
+
+		// Matching selfInfo resumes with needsAsync == false and retains all 3 members.
+		needsAsync, err := bootstrapOrResumeMembership(context.Background(), agentID, selfInfo, "", store, cell)
+		if err != nil || needsAsync {
+			t.Fatalf("expected matching resume (false, nil), got (%v, %v)", needsAsync, err)
+		}
+		if members, err := store.GetMembers(); err != nil || len(members) != 3 {
+			t.Fatalf("expected 3 resumed members, got %d (err=%v)", len(members), err)
+		}
+		if got := cell.VotingMemberCount(); got != 3 {
+			t.Fatalf("expected resumed cell VotingMemberCount=3, got %d", got)
+		}
+
+		// Changed selfInfo (e.g. dynamic port) requests async self-update without blocking.
+		moved := buildSelfInfo("Alpha", "127.0.0.1:50099", "http://127.0.0.1:8099", ident)
+		needsAsync, err = bootstrapOrResumeMembership(context.Background(), agentID, moved, "", store, cell)
+		if err != nil || !needsAsync {
+			t.Fatalf("expected moved selfInfo resume (true, nil), got (%v, %v)", needsAsync, err)
+		}
+
+		// Evicted self (absent from persisted /_internal/peers) must not self-resurrect.
+		withoutSelf := map[string]state.PeerInfo{
+			"peer-1": {ShortName: "Beta", GRPCAddr: "127.0.0.1:59991"},
+			"peer-2": {ShortName: "Gamma", GRPCAddr: "127.0.0.1:59992"},
+		}
+		rawEvicted, _ := json.Marshal(withoutSelf)
+		if err := store.CommitKV(constants.PeersKey, rawEvicted, "membership", 4); err != nil {
+			t.Fatalf("CommitKV evicted peers: %v", err)
+		}
+		needsAsync, err = bootstrapOrResumeMembership(context.Background(), agentID, selfInfo, "", store, cell)
+		if err != nil || needsAsync {
+			t.Fatalf("expected evicted node resume not to self-resurrect (false, nil), got (%v, %v)", needsAsync, err)
+		}
+		if members, err := store.GetMembers(); err != nil {
+			t.Fatalf("GetMembers after evicted resume: %v", err)
+		} else if _, present := members[agentID]; present {
+			t.Fatalf("expected evicted agentID %s to remain absent from store.members", agentID)
+		}
+	})
+}
