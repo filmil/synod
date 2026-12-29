@@ -238,7 +238,7 @@ func joinCluster(
 	} else if kvResp.Value != nil {
 		if kvResp.Version > 0 {
 			slotKey := fmt.Sprintf("%s@%d", constants.PeersKey, kvResp.Version)
-			if err := store.SetAcceptedValue(slotKey, &paxosv1.ProposalID{Number: kvResp.Version, AgentId: joinedAgentID}, kvResp.Value); err != nil {
+			if err := store.SetAcceptedValue(slotKey, &paxosv1.ProposalID{Number: 0, AgentId: joinedAgentID}, kvResp.Value); err != nil {
 				glog.Errorf("Failed to set accepted value for peers: %v", err)
 			}
 		}

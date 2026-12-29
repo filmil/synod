@@ -112,6 +112,13 @@ func NewCell(agentID string, store *state.Store, ident *identity.Identity, accep
 		missedEndpointCount: make(map[string]int),
 	}
 	c.acceptor.SetValidator(c.validateAccept)
+	c.proposer.SetAdoptValidator(func(ctx context.Context, key string, val []byte) error {
+		return c.validateAccept(ctx, &paxosv1.AcceptRequest{
+			AgentId: c.agentID,
+			Key:     key,
+			Value:   val,
+		})
+	})
 	if factory != nil {
 		c.refreshPeers(context.Background())
 	}
@@ -124,8 +131,9 @@ func (c *Cell) validateAccept(ctx context.Context, req *paxosv1.AcceptRequest) e
 		return nil
 	}
 
+	_, payload := unwrapSlotValue(req.Value)
 	var newPeers map[string]state.PeerInfo
-	if err := json.Unmarshal(req.Value, &newPeers); err != nil {
+	if err := json.Unmarshal(payload, &newPeers); err != nil {
 		return fmt.Errorf("failed to unmarshal proposed peers: %w", err)
 	}
 
@@ -668,6 +676,15 @@ func (c *Cell) Propose(ctx context.Context, key string, value []byte, qt QuorumT
 
 func (c *Cell) updateMembership(ctx context.Context, opName string, mutate func(peers map[string]state.PeerInfo) (changed bool, err error)) error {
 	key := constants.PeersKey
+	opID := uuid.New().String()
+	var pendingSlot uint64
+	var pendingWrapped []byte
+
+	matchOp := func(raw []byte) bool {
+		gotOp, _ := unwrapSlotValue(raw)
+		return gotOp == opID
+	}
+
 	bo := backoff.NewContention()
 	bo.MaxElapsedTime = 2 * time.Minute
 
@@ -675,9 +692,45 @@ func (c *Cell) updateMembership(ctx context.Context, opName string, mutate func(
 		if err := c.ensurePeers(ctx); err != nil {
 			return err
 		}
+		if pendingSlot != 0 {
+			if _, _, curVer, _, err := c.store.GetKVEntry(key); err == nil && curVer > pendingSlot {
+				// Store already advanced past pendingSlot; avoid rolling back membership.
+				pendingSlot = 0
+				pendingWrapped = nil
+			} else {
+				chosenRaw, _, err := c.proposer.proposeTracked(
+					ctx,
+					fmt.Sprintf("%s@%d", key, pendingSlot),
+					pendingWrapped,
+					matchOp,
+					nil,
+					QuorumMajority,
+				)
+				if err != nil {
+					return err
+				}
+				chosenOpID, chosenPayload := unwrapSlotValue(chosenRaw)
+				// CommitKV atomically updates store.members only when pendingSlot > curVer.
+				if err := c.store.CommitKV(key, chosenPayload, "membership", pendingSlot); err != nil {
+					return fmt.Errorf("failed to commit kv: %w", err)
+				}
+				pendingSlot = 0
+				pendingWrapped = nil
+				if chosenOpID == opID {
+					return nil
+				}
+			}
+		}
+
+		_ = c.SyncKeyQuorum(ctx, key, QuorumMajority)
+		_, _ = c.ReadRepair(ctx, key, QuorumMajority)
+
 		val, _, version, _, err := c.store.GetKVEntry(key)
 		if err != nil {
 			return fmt.Errorf("failed to get KV entry for peers: %w", err)
+		}
+		if version == math.MaxUint64 {
+			return backoff.Permanent(fmt.Errorf("version overflow for key %s", key))
 		}
 		peers := make(map[string]state.PeerInfo)
 		if val != nil {
@@ -697,26 +750,42 @@ func (c *Cell) updateMembership(ctx context.Context, opName string, mutate func(
 
 		newVal, err := json.Marshal(peers)
 		if err != nil {
-			return fmt.Errorf("failed to marshal membership: %w", err)
+			return backoff.Permanent(fmt.Errorf("failed to marshal membership: %w", err))
 		}
 
 		nextVersion := version + 1
 		instanceKey := fmt.Sprintf("%s@%d", key, nextVersion)
+		wrapped := wrapSlotValue(opID, newVal)
 
-		glog.Infof("Cell(%s): %s for %s", c.agentID, opName, instanceKey)
+		glog.Infof("Cell(%s): %s for %s (op=%s)", c.agentID, opName, instanceKey, opID)
 
-		chosenValue, err := c.proposer.Propose(ctx, instanceKey, newVal, QuorumMajority)
+		chosenRaw, uncertain, err := c.proposer.proposeTracked(
+			ctx,
+			instanceKey,
+			wrapped,
+			matchOp,
+			nil,
+			QuorumMajority,
+		)
 		if err != nil {
+			if uncertain {
+				pendingSlot = nextVersion
+				pendingWrapped = wrapped
+			}
 			return err
 		}
 
-		if err := c.store.CommitKV(key, chosenValue, "membership", nextVersion); err != nil {
+		chosenOpID, chosenPayload := unwrapSlotValue(chosenRaw)
+		// CommitKV atomically updates store.members only when nextVersion > curVer.
+		if err := c.store.CommitKV(key, chosenPayload, "membership", nextVersion); err != nil {
+			if chosenOpID == opID {
+				pendingSlot = nextVersion
+				pendingWrapped = wrapped
+			}
 			return fmt.Errorf("failed to commit kv: %w", err)
 		}
 
-		c.ApplyMembershipChange(chosenValue)
-
-		if bytes.Equal(chosenValue, newVal) {
+		if chosenOpID == opID {
 			return nil
 		}
 		glog.Infof("Cell(%s): Membership at %s was updated concurrently, retrying via backoff...", c.agentID, instanceKey)
@@ -736,7 +805,7 @@ func (c *Cell) ProposeMembership(ctx context.Context, agentID string, info state
 		for id, peerInfo := range peers {
 			if id != agentID && peerInfo.ShortName == info.ShortName {
 				glog.V(2).Infof("Cell(%s): Enforce cell-unique short name: name rejected %q is already taken", c.agentID, info.ShortName)
-				return false, fmt.Errorf("name rejected: short name %q is already taken", info.ShortName)
+				return false, backoff.Permanent(fmt.Errorf("name rejected: short name %q is already taken", info.ShortName))
 			}
 		}
 
@@ -893,6 +962,9 @@ func (c *Cell) PingPeers(ctx context.Context) {
 
 	selfGRPCAddr, selfHTTPURL := c.selfEndpoints()
 	for _, p := range peers {
+		if ctx.Err() != nil {
+			return
+		}
 		nonce := uuid.New().String()
 		pingCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
 		glog.V(3).Infof("Cell(%s): Pinging peer %s", c.agentID, p.AgentID())
@@ -908,10 +980,15 @@ func (c *Cell) PingPeers(ctx context.Context) {
 		resp, err := p.Ping(pingCtx, req)
 		cancel()
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			glog.Warningf("Cell(%s): Peer %s is not responding: %v. Proposing removal.", c.agentID, p.AgentID(), err)
-			if err := c.ProposeRemoval(ctx, p.AgentID()); err != nil {
+			rmCtx, rmCancel := context.WithTimeout(ctx, 5*time.Second)
+			if err := c.ProposeRemoval(rmCtx, p.AgentID()); err != nil {
 				glog.Errorf("Cell(%s): Failed to propose removal of peer %s: %v", c.agentID, p.AgentID(), err)
 			}
+			rmCancel()
 		} else {
 			// Update membership with the latest address info from Ping response
 			c.UpdatePeerEndpoint(resp.AgentId, resp.HostPort, resp.HttpUrl)
