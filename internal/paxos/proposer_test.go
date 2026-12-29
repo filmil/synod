@@ -881,6 +881,9 @@ func TestProposer_ResolveSlot_UndecidedAndPreemptionRetry(t *testing.T) {
 		},
 	}
 	pFF := NewProposer("proposer-agent", nil, []PeerClient{ffPeer}, acceptor)
+	// Reset nextNum after construction to isolate per-slot promisedID fast-forward
+	// from store-wide MaxAcceptorProposalNumber seeding populated by earlier subtests.
+	pFF.nextNum = 1
 	if _, _, err := pFF.resolveSlot(context.Background(), "/res/ff", QuorumMajority); err != nil {
 		t.Fatalf("resolveSlot /res/ff failed: %v", err)
 	}
@@ -905,6 +908,7 @@ func TestProposer_ResolveSlot_UndecidedAndPreemptionRetry(t *testing.T) {
 		},
 	}
 	pEx := NewProposer("proposer-agent", nil, []PeerClient{exPeer}, acceptor)
+	pEx.nextNum = 1
 	pEx.setSelfExcluded(true)
 	pEx.SetElectorate([]PeerClient{exPeer}, 1)
 	if _, _, err := pEx.resolveSlot(context.Background(), "/res/ff", QuorumMajority); err != nil {
@@ -1093,6 +1097,9 @@ func TestProposer_SameSlotSerializationAndLocalFastForward(t *testing.T) {
 		},
 	}
 	pEx := NewProposer("proposer-agent", nil, []PeerClient{exPeer}, acceptor)
+	// Reset nextNum after construction to isolate the per-slot !selfExcluded guard
+	// from store-wide MaxAcceptorProposalNumber seeding.
+	pEx.nextNum = 1
 	pEx.setSelfExcluded(true)
 	pEx.SetElectorate([]PeerClient{exPeer}, 1)
 	if _, err := pEx.Propose(context.Background(), "/ser/ff", []byte("v"), QuorumMajority); err != nil {
@@ -1242,3 +1249,4 @@ func TestProposer_SameSlotSerializationAndLocalFastForward(t *testing.T) {
 		t.Fatalf("expected pSer.slotLocks to be empty after release, got %d", remainingLocks)
 	}
 }
+

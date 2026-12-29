@@ -443,6 +443,32 @@ func (s *Store) GetAcceptorState(key string) (promisedID *paxosv1.ProposalID, ac
 	return s.getAcceptorStateLocked(key)
 }
 
+// MaxAcceptorProposalNumber returns the largest proposal number persisted in
+// acceptor_state across both promised_id_num and accepted_id_num so a restarted
+// Proposer can seed its ballot counter monotonically without regressing to 1.
+// SetPromisedID and SetAcceptedValue enforce Number <= math.MaxInt64, and any
+// negative legacy SQLite value is clamped to 0.
+//
+// Returns 0 when acceptor_state is empty (or contains only non-positive
+// numbers), or an error if the SQLite query fails.
+func (s *Store) MaxAcceptorProposalNumber() (uint64, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var maxPromised, maxAccepted int64
+	if err := s.db.QueryRow(`
+		SELECT COALESCE(MAX(promised_id_num), 0), COALESCE(MAX(accepted_id_num), 0)
+		FROM acceptor_state`).Scan(&maxPromised, &maxAccepted); err != nil {
+		return 0, fmt.Errorf("failed to query max acceptor proposal number: %w", err)
+	}
+	if maxPromised < 0 {
+		maxPromised = 0
+	}
+	if maxAccepted < 0 {
+		maxAccepted = 0
+	}
+	return max(uint64(maxPromised), uint64(maxAccepted)), nil
+}
+
 // SetPromisedID records a promise not to accept proposals with a lower ID for a given key.
 // It never lowers an existing higher promise.
 func (s *Store) SetPromisedID(key string, id *paxosv1.ProposalID) error {
