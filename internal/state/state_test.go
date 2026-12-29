@@ -570,3 +570,104 @@ func TestGetKVEntriesByPrefix_TombstonesAndFFUpperBound(t *testing.T) {
 		t.Fatalf("expected prefixUpperBound of empty string to return ok=false")
 	}
 }
+
+func TestStoreWALAndAtomicAcceptorLogging(t *testing.T) {
+	s, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer s.Close()
+
+	var lockingMode string
+	if err := s.db.QueryRow("PRAGMA locking_mode;").Scan(&lockingMode); err != nil {
+		t.Fatalf("PRAGMA locking_mode: %v", err)
+	}
+	if strings.ToLower(lockingMode) != "exclusive" {
+		t.Fatalf("locking_mode = %q, want exclusive", lockingMode)
+	}
+	var journalMode string
+	if err := s.db.QueryRow("PRAGMA journal_mode;").Scan(&journalMode); err != nil {
+		t.Fatalf("PRAGMA journal_mode: %v", err)
+	}
+	if strings.ToLower(journalMode) != "wal" {
+		t.Fatalf("journal_mode = %q, want wal", journalMode)
+	}
+	var syncMode int
+	if err := s.db.QueryRow("PRAGMA synchronous;").Scan(&syncMode); err != nil {
+		t.Fatalf("PRAGMA synchronous: %v", err)
+	}
+	if syncMode != 2 {
+		t.Fatalf("synchronous = %d, want 2 (FULL)", syncMode)
+	}
+
+	// Validation errors fail cleanly without inserting message_log rows.
+	if err := s.SetPromisedIDAndLog("bad-key", &paxosv1.ProposalID{Number: 1}, "Prepare", "a", "b", []byte("req"), []byte("resp")); err == nil {
+		t.Fatalf("expected invalid key error from SetPromisedIDAndLog")
+	}
+	if err := s.SetPromisedIDAndLog("/wal/k@1", nil, "Prepare", "a", "b", []byte("req"), []byte("resp")); err == nil {
+		t.Fatalf("expected nil ProposalID error from SetPromisedIDAndLog")
+	}
+	if err := s.SetAcceptedValueAndLog("/wal/k@1", &paxosv1.ProposalID{Number: uint64(math.MaxInt64) + 1}, []byte("v"), "Accept", "a", "b", []byte("req"), []byte("resp")); err == nil {
+		t.Fatalf("expected overflow error from SetAcceptedValueAndLog")
+	}
+	if msgs, err := s.GetRecentMessages(10); err != nil || len(msgs) != 0 {
+		t.Fatalf("expected 0 message_log entries after validation errors, got %d (err=%v)", len(msgs), err)
+	}
+
+	// Inject a mid-transaction SQL failure on message_log and confirm
+	// acceptor_state writes roll back atomically for both helpers.
+	if _, err := s.db.Exec(`
+		CREATE TRIGGER fail_msg_log BEFORE INSERT ON message_log
+		BEGIN
+			SELECT RAISE(ABORT, 'injected log failure');
+		END;`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+	pRollback := &paxosv1.ProposalID{Number: 9, AgentId: "rb"}
+	if err := s.SetPromisedIDAndLog("/wal/rb@1", pRollback, "Prepare", "s", "r", []byte(`{}`), []byte(`{}`)); err == nil {
+		t.Fatalf("expected SetPromisedIDAndLog to fail under message_log trigger")
+	}
+	if err := s.SetAcceptedValueAndLog("/wal/rb@1", pRollback, []byte("lost"), "Accept", "s", "r", []byte(`{}`), []byte(`{}`)); err == nil {
+		t.Fatalf("expected SetAcceptedValueAndLog to fail under message_log trigger")
+	}
+	if gotP, gotA, gotVal, err := s.GetAcceptorState("/wal/rb@1"); err != nil || gotP != nil || gotA != nil || len(gotVal) != 0 {
+		t.Fatalf("expected acceptor_state rollback on message_log failure, got promised=%+v accepted=%+v val=%q err=%v",
+			gotP, gotA, string(gotVal), err)
+	}
+	if _, err := s.db.Exec("DROP TRIGGER fail_msg_log;"); err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+
+	p5 := &paxosv1.ProposalID{Number: 5, AgentId: "z"}
+	if err := s.SetPromisedIDAndLog("/wal/k@1", p5, "Prepare", "s1", "r1", []byte(`{"p":5}`), []byte(`{"ok":true}`)); err != nil {
+		t.Fatalf("SetPromisedIDAndLog p5: %v", err)
+	}
+	// Lower promise does not regress acceptor_state, but still records the log entry.
+	p2 := &paxosv1.ProposalID{Number: 2, AgentId: "a"}
+	if err := s.SetPromisedIDAndLog("/wal/k@1", p2, "Prepare", "s2", "r1", []byte(`{"p":2}`), []byte(`{"ok":false}`)); err != nil {
+		t.Fatalf("SetPromisedIDAndLog p2: %v", err)
+	}
+	// Lower accept is ignored for acceptor_state (P2b), but logged.
+	if err := s.SetAcceptedValueAndLog("/wal/k@1", p2, []byte("stale"), "Accept", "s2", "r1", []byte(`{"a":2}`), []byte(`{"ok":false}`)); err != nil {
+		t.Fatalf("SetAcceptedValueAndLog p2: %v", err)
+	}
+	// Equal-to-promised accept updates acceptor_state and logs; duplicate equal does not equivocate.
+	if err := s.SetAcceptedValueAndLog("/wal/k@1", p5, []byte("val-5"), "Accept", "s1", "r1", []byte(`{"a":5}`), []byte(`{"ok":true}`)); err != nil {
+		t.Fatalf("SetAcceptedValueAndLog p5: %v", err)
+	}
+	if err := s.SetAcceptedValueAndLog("/wal/k@1", p5, []byte("equiv"), "Accept", "s3", "r1", []byte(`{"a":5}`), []byte(`{"ok":false}`)); err != nil {
+		t.Fatalf("SetAcceptedValueAndLog dup p5: %v", err)
+	}
+
+	gotP, gotA, gotVal, err := s.GetAcceptorState("/wal/k@1")
+	if err != nil {
+		t.Fatalf("GetAcceptorState: %v", err)
+	}
+	if gotP == nil || gotP.Number != 5 || gotP.AgentId != "z" || gotA == nil || gotA.Number != 5 || string(gotVal) != "val-5" {
+		t.Fatalf("unexpected acceptor state: promised=%+v accepted=%+v val=%q", gotP, gotA, string(gotVal))
+	}
+	msgs, err := s.GetRecentMessages(10)
+	if err != nil || len(msgs) != 5 {
+		t.Fatalf("expected 5 message_log entries, got %d (err=%v)", len(msgs), err)
+	}
+}

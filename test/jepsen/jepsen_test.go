@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
+	mrand "math/rand"
 	"net"
 	"os"
 	"os/exec"
@@ -1834,4 +1835,661 @@ func TestJepsen_TamperedAndSpoofedAuthSignaturesRejected(t *testing.T) {
 			t.Fatalf("tampered Watch stream code=%v, want Unauthenticated (err=%v)", status.Code(err), err)
 		}
 	})
+}
+
+// TestJepsen_MultiNemesisCombinedChaosLinearizability runs a 5-node TLS 1.3
+// mTLS cell through 4 combined fault phases (asymmetric cuts + PingPeers,
+// mixed blackhole/RST + jitter, crash/restart + minority isolation, and a
+// 3-vs-2 mixed split) under concurrent CAS, majority reads, hierarchical locks,
+// and Watch/ReadPrefix workloads, then verifies linearizability, lock mutual
+// exclusion, 5-node convergence, and Watch deletion tombstones.
+func TestJepsen_MultiNemesisCombinedChaosLinearizability(t *testing.T) {
+	c := NewJepsenCluster(t, ClusterOptions{
+		NumNodes:     5,
+		EnableMTLS:   true,
+		SyncInterval: 500 * time.Millisecond,
+		PingInterval: 0,
+	})
+
+	rng := mrand.New(mrand.NewSource(20261229))
+	nodeIDs := make([]string, 5)
+	var clientMu sync.RWMutex
+	clients := make([]paxosv1.UserServiceClient, 5)
+	for i := 0; i < 5; i++ {
+		nodeIDs[i] = c.Nodes[i].ID
+		clients[i] = c.UserClient[i]
+	}
+	getClient := func(idx int) paxosv1.UserServiceClient {
+		clientMu.RLock()
+		defer clientMu.RUnlock()
+		return clients[idx]
+	}
+
+	t0 := time.Now()
+	nowNs := func() int64 { return time.Since(t0).Nanoseconds() }
+
+	const (
+		regKey        = "/jepsen/chaos/reg"
+		lockKey       = "/jepsen/chaos/_lockable"
+		lockPath      = "/jepsen/chaos/_lockable/item"
+		watchPrefix   = "/jepsen/chaos/watch/"
+		leaseDurMs    = 12_000
+		maxRegWorkers = 3
+		maxOpsBudget  = 240
+	)
+
+	type trackedLease struct {
+		interval LockLeaseInterval
+		released bool
+	}
+
+	var (
+		histMu       sync.Mutex
+		history      []HistoryOp
+		nextOpID     atomic.Int32
+		nextClientID atomic.Int32
+		regOKCAS     atomic.Int32
+		regOKRead    atomic.Int32
+		totalRegOp   atomic.Int32
+
+		leaseMu          sync.Mutex
+		leases           []*trackedLease
+		uncertainHolders = make(map[int]bool)
+		lockWins         atomic.Int32
+
+		lastCASErr  atomic.Value
+		lastLockErr atomic.Value
+		lockPhaseMu sync.RWMutex
+	)
+	nextClientID.Store(maxRegWorkers)
+
+	// releaseActiveLeasesUnlocked must be called with lockPhaseMu held for writing
+	// after c.Mesh.HealAll() so no lock worker races against phase transitions.
+	releaseActiveLeasesUnlocked := func() {
+		now := nowNs()
+		leaseMu.Lock()
+		byHolder := make(map[int][]*trackedLease)
+		needRelease := make(map[int]bool, len(uncertainHolders))
+		for idx := range uncertainHolders {
+			needRelease[idx] = true
+			delete(uncertainHolders, idx)
+		}
+		for _, l := range leases {
+			if l.released {
+				continue
+			}
+			if l.interval.ReleasedStartNs <= now {
+				l.released = true
+				continue
+			}
+			for i := 0; i < 5; i++ {
+				if nodeIDs[i] == l.interval.Holder {
+					byHolder[i] = append(byHolder[i], l)
+					needRelease[i] = true
+					break
+				}
+			}
+		}
+		leaseMu.Unlock()
+		for holderIdx := 0; holderIdx < 5; holderIdx++ {
+			if !needRelease[holderIdx] {
+				continue
+			}
+			holderLeases := byHolder[holderIdx]
+			relStart := nowNs()
+			var rResp *paxosv1.ReleaseLockResponse
+			var rErr error
+			deadline := time.Now().Add(10 * time.Second)
+			released := false
+			for attempt := 0; time.Now().Before(deadline); attempt++ {
+				if attempt > 0 {
+					time.Sleep(150 * time.Millisecond)
+					sCtx, sCancel := context.WithTimeout(context.Background(), 3*time.Second)
+					c.Nodes[holderIdx].Cell.SyncWithPeers(sCtx)
+					sCancel()
+				}
+				rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				rResp, rErr = getClient(holderIdx).ReleaseLock(rCtx, &paxosv1.ReleaseLockRequest{KeyPath: lockPath})
+				rCancel()
+				if rErr == nil && rResp.GetSuccess() {
+					released = true
+					break
+				}
+			}
+			if released {
+				leaseMu.Lock()
+				for _, l := range holderLeases {
+					l.released = true
+					if relStart < l.interval.ReleasedStartNs {
+						l.interval.ReleasedStartNs = relStart
+					}
+				}
+				leaseMu.Unlock()
+			} else if len(holderLeases) > 0 {
+				t.Fatalf("failed to release active lock lease for node %d after HealAll(): err=%v msg=%q",
+					holderIdx, rErr, rResp.GetMessage())
+			}
+		}
+	}
+
+	confirmWatchKey := func(nodes []int, key, want string) bool {
+		for _, idx := range nodes {
+			rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			rResp, rErr := getClient(idx).Read(rCtx, &paxosv1.ReadRequest{
+				Key:    key,
+				Quorum: paxosv1.ReadQuorum_READ_QUORUM_MAJORITY,
+			})
+			rCancel()
+			if rErr == nil && string(rResp.GetValue()) == want {
+				return true
+			}
+		}
+		return false
+	}
+	writeWatchKey := func(nodes []int, key, val string) {
+		var lastErr error
+		var lastMsg string
+		for _, idx := range nodes {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			resp, err := getClient(idx).CompareAndWrite(ctx, &paxosv1.CompareAndWriteRequest{
+				Key:      key,
+				OldValue: nil,
+				NewValue: []byte(val),
+				Quorum:   paxosv1.WriteQuorum_WRITE_QUORUM_MAJORITY,
+			})
+			cancel()
+			if err == nil && resp.GetSuccess() {
+				return
+			}
+			lastErr = err
+			lastMsg = resp.GetMessage()
+			if err == nil && strings.Contains(lastMsg, "old value mismatch") && confirmWatchKey(nodes, key, val) {
+				return
+			}
+		}
+		t.Fatalf("failed to write watch key %s via nodes %v (lastErr=%v lastMsg=%q)", key, nodes, lastErr, lastMsg)
+	}
+	deleteWatchKey := func(nodes []int, key, oldVal string) {
+		var lastErr error
+		var lastMsg string
+		for _, idx := range nodes {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			resp, err := getClient(idx).CompareAndWrite(ctx, &paxosv1.CompareAndWriteRequest{
+				Key:      key,
+				OldValue: []byte(oldVal),
+				NewValue: nil,
+				Quorum:   paxosv1.WriteQuorum_WRITE_QUORUM_MAJORITY,
+			})
+			cancel()
+			if err == nil && resp.GetSuccess() {
+				return
+			}
+			lastErr = err
+			lastMsg = resp.GetMessage()
+			if err == nil && strings.Contains(lastMsg, "old value mismatch") && confirmWatchKey(nodes, key, "") {
+				return
+			}
+		}
+		t.Fatalf("failed to delete watch key %s via nodes %v (lastErr=%v lastMsg=%q)", key, nodes, lastErr, lastMsg)
+	}
+
+	// Configure Phase 0 links and target majority before starting workers.
+	c.Mesh.SetGlobalDelay(5 * time.Millisecond)
+	c.Mesh.Link(0, 4).SetMode(ModeCutRST)
+	c.Mesh.Link(4, 0).SetMode(ModeCutRST)
+	c.Mesh.Link(1, 3).SetMode(ModeBlackhole)
+	c.Mesh.Link(3, 1).SetMode(ModeBlackhole)
+
+	var phaseMu sync.RWMutex
+	activeTargets := []int{0, 1, 2}
+	setTargets := func(targets []int) {
+		phaseMu.Lock()
+		activeTargets = append([]int(nil), targets...)
+		phaseMu.Unlock()
+	}
+	pickTarget := func(r *mrand.Rand) int {
+		phaseMu.RLock()
+		defer phaseMu.RUnlock()
+		return activeTargets[r.Intn(len(activeTargets))]
+	}
+
+	workCtx, stopWork := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	defer func() {
+		stopWork()
+		wg.Wait()
+	}()
+
+	// Concurrent register CAS + READ_QUORUM_MAJORITY workers.
+	for w := 0; w < maxRegWorkers; w++ {
+		workerSeed := rng.Int63()
+		wg.Add(1)
+		go func(cid int, seed int64) {
+			defer wg.Done()
+			wr := mrand.New(mrand.NewSource(seed))
+			lastKnown := ""
+			seq := 0
+			for {
+				if workCtx.Err() != nil || totalRegOp.Load() >= maxOpsBudget {
+					return
+				}
+				target := pickTarget(wr)
+				cli := getClient(target)
+
+				if totalRegOp.Add(1) > maxOpsBudget {
+					return
+				}
+				rInv := nowNs()
+				rCtx, rCancel := context.WithTimeout(workCtx, 5*time.Second)
+				rResp, rErr := cli.Read(rCtx, &paxosv1.ReadRequest{
+					Key:    regKey,
+					Quorum: paxosv1.ReadQuorum_READ_QUORUM_MAJORITY,
+				})
+				rCancel()
+				rDone := nowNs()
+				rOutcome := OpInfo
+				rVal := ""
+				if rErr == nil {
+					rOutcome = OpOk
+					rVal = string(rResp.GetValue())
+					lastKnown = rVal
+					regOKRead.Add(1)
+				}
+				histMu.Lock()
+				history = append(history, HistoryOp{
+					ID: int(nextOpID.Add(1)), Client: cid, Type: OpRead, Value: rVal,
+					Outcome: rOutcome, InvokeNs: rInv, CompleteNs: rDone,
+					Note: fmt.Sprintf("n%d", target),
+				})
+				histMu.Unlock()
+				if rOutcome == OpInfo {
+					// Jepsen/Knossos single-threaded process model: after :info,
+					// switch to a fresh logical client ID for subsequent ops.
+					cid = int(nextClientID.Add(1))
+				}
+
+				if workCtx.Err() != nil || totalRegOp.Load() >= maxOpsBudget {
+					return
+				}
+
+				seq++
+				nextVal := fmt.Sprintf("w%d-%d", cid, seq)
+				var oldBytes []byte
+				if lastKnown != "" {
+					oldBytes = []byte(lastKnown)
+				}
+				if totalRegOp.Add(1) > maxOpsBudget {
+					return
+				}
+				cInv := nowNs()
+				cCtx, cCancel := context.WithTimeout(workCtx, 8*time.Second)
+				cResp, cErr := cli.CompareAndWrite(cCtx, &paxosv1.CompareAndWriteRequest{
+					Key:      regKey,
+					OldValue: oldBytes,
+					NewValue: []byte(nextVal),
+					Quorum:   paxosv1.WriteQuorum_WRITE_QUORUM_MAJORITY,
+				})
+				cCancel()
+				cDone := nowNs()
+				cOutcome := OpInfo
+				if cErr == nil && cResp.GetSuccess() {
+					cOutcome = OpOk
+					lastKnown = nextVal
+					regOKCAS.Add(1)
+				} else if cErr == nil && strings.Contains(cResp.GetMessage(), "old value mismatch") {
+					cOutcome = OpFail
+				} else if workCtx.Err() == nil {
+					lastCASErr.Store(fmt.Sprintf("n%d err=%v msg=%q", target, cErr, cResp.GetMessage()))
+				}
+				histMu.Lock()
+				history = append(history, HistoryOp{
+					ID: int(nextOpID.Add(1)), Client: cid, Type: OpCAS, Expected: string(oldBytes),
+					Value: nextVal, Outcome: cOutcome, InvokeNs: cInv, CompleteNs: cDone,
+					Note: fmt.Sprintf("n%d", target),
+				})
+				histMu.Unlock()
+				if cOutcome == OpInfo {
+					cid = int(nextClientID.Add(1))
+				}
+				time.Sleep(120 * time.Millisecond)
+			}
+		}(w, workerSeed)
+	}
+
+	// Concurrent hierarchical lock Acquire/Renew workers. Active leases are
+	// released after HealAll() between phases instead of issuing doomed
+	// QuorumAll ReleaseLock RPCs during active partitions.
+	for l := 0; l < 2; l++ {
+		lockSeed := rng.Int63()
+		wg.Add(1)
+		go func(seed int64) {
+			defer wg.Done()
+			lr := mrand.New(mrand.NewSource(seed))
+			for {
+				lockPhaseMu.RLock()
+				if workCtx.Err() != nil {
+					lockPhaseMu.RUnlock()
+					return
+				}
+				target := pickTarget(lr)
+				cli := getClient(target)
+				holderID := nodeIDs[target]
+				acqInv := nowNs()
+				aCtx, aCancel := context.WithTimeout(workCtx, 8*time.Second)
+				aResp, aErr := cli.AcquireLock(aCtx, &paxosv1.AcquireLockRequest{
+					KeyPath:    lockPath,
+					DurationMs: leaseDurMs,
+				})
+				aCancel()
+				if (aErr != nil || !aResp.GetSuccess()) && workCtx.Err() == nil {
+					lastLockErr.Store(fmt.Sprintf("n%d err=%v msg=%q", target, aErr, aResp.GetMessage()))
+				}
+				if aErr != nil {
+					leaseMu.Lock()
+					uncertainHolders[target] = true
+					leaseMu.Unlock()
+					if workCtx.Err() == nil {
+						prCtx, prCancel := context.WithTimeout(workCtx, 2*time.Second)
+						prResp, prErr := cli.Read(prCtx, &paxosv1.ReadRequest{
+							Key:    lockKey,
+							Quorum: paxosv1.ReadQuorum_READ_QUORUM_MAJORITY,
+						})
+						prCancel()
+						if prErr == nil && len(prResp.GetValue()) > 0 {
+							var ld struct {
+								AgentID   string `json:"agent_id"`
+								ExpiresAt int64  `json:"expires_at"`
+							}
+							if json.Unmarshal(prResp.GetValue(), &ld) == nil && ld.AgentID == holderID && ld.ExpiresAt > time.Now().UnixNano() {
+								readDone := nowNs()
+								leaseMu.Lock()
+								leases = append(leases, &trackedLease{
+									interval: LockLeaseInterval{
+										Holder:          holderID,
+										KeyPath:         lockPath,
+										AcquiredDoneNs:  readDone,
+										ReleasedStartNs: acqInv + leaseDurMs*int64(time.Millisecond),
+									},
+								})
+								leaseMu.Unlock()
+							}
+						}
+					}
+				}
+				if aErr == nil && aResp.GetSuccess() {
+					acqDone := nowNs()
+					entry := &trackedLease{
+						interval: LockLeaseInterval{
+							Holder:          holderID,
+							KeyPath:         lockPath,
+							AcquiredDoneNs:  acqDone,
+							ReleasedStartNs: acqInv + leaseDurMs*int64(time.Millisecond),
+						},
+					}
+					leaseMu.Lock()
+					leases = append(leases, entry)
+					leaseMu.Unlock()
+					lockWins.Add(1)
+
+					time.Sleep(20 * time.Millisecond)
+					rnInv := nowNs()
+					rnCtx, rnCancel := context.WithTimeout(workCtx, 2*time.Second)
+					rnResp, rnErr := cli.RenewLock(rnCtx, &paxosv1.RenewLockRequest{
+						KeyPath:    lockPath,
+						DurationMs: leaseDurMs,
+					})
+					rnCancel()
+					if rnErr == nil && rnResp.GetSuccess() {
+						leaseMu.Lock()
+						if !entry.released {
+							entry.interval.ReleasedStartNs = rnInv + leaseDurMs*int64(time.Millisecond)
+						}
+						leaseMu.Unlock()
+					}
+				}
+				lockPhaseMu.RUnlock()
+				time.Sleep(180 * time.Millisecond)
+			}
+		}(lockSeed)
+	}
+
+	// Phase 0: Asymmetric cuts + 5ms delay + concurrent PingPeers (must keep all 5 members).
+	var pwg sync.WaitGroup
+	for _, idx := range []int{0, 1} {
+		pwg.Add(1)
+		go func(i int) {
+			defer pwg.Done()
+			pCtx, pCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer pCancel()
+			c.Nodes[i].Cell.PingPeers(pCtx)
+		}(idx)
+	}
+	pwg.Wait()
+	for _, idx := range []int{0, 1} {
+		if got := c.Nodes[idx].Cell.VotingMemberCount(); got != 5 {
+			t.Fatalf("Phase 0 asymmetric PingPeers evicted a reachable member on node %d: VotingMemberCount=%d, want 5", idx, got)
+		}
+	}
+	writeWatchKey([]int{0, 1, 2}, watchPrefix+"k0", "v0")
+	writeWatchKey([]int{0, 1, 2}, watchPrefix+"k1", "v1")
+	time.Sleep(1200 * time.Millisecond)
+
+	// Phase 1: Blackhole node 4 + RST node 3 + 5ms global delay (majority {0,1,2}).
+	c.Mesh.HealAll()
+	lockPhaseMu.Lock()
+	releaseActiveLeasesUnlocked()
+	c.Mesh.SetGlobalDelay(5 * time.Millisecond)
+	c.Mesh.Isolate(4, ModeBlackhole)
+	c.Mesh.Isolate(3, ModeCutRST)
+	setTargets([]int{0, 1, 2})
+	lockPhaseMu.Unlock()
+	writeWatchKey([]int{0, 1, 2}, watchPrefix+"k2", "v2")
+	writeWatchKey([]int{0, 1, 2}, watchPrefix+"k3", "v3")
+	time.Sleep(1200 * time.Millisecond)
+
+	// Phase 2: Heal, sync, RestartNode(1), then isolate node 0 + 5ms delay (majority {1,2,3,4}).
+	c.Mesh.HealAll()
+	lockPhaseMu.Lock()
+	releaseActiveLeasesUnlocked()
+	sCtx, sCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	for _, n := range c.Nodes {
+		n.Cell.SyncWithPeers(sCtx)
+	}
+	sCancel()
+	c.RestartNode(1)
+	clientMu.Lock()
+	clients[1] = c.UserClient[1]
+	clientMu.Unlock()
+	c.Mesh.SetGlobalDelay(5 * time.Millisecond)
+	c.Mesh.Isolate(0, ModeCutRST)
+	setTargets([]int{1, 2, 3, 4})
+	lockPhaseMu.Unlock()
+	deleteWatchKey([]int{1, 2, 3, 4}, watchPrefix+"k0", "v0")
+	time.Sleep(1200 * time.Millisecond)
+
+	// Phase 3: 3-vs-2 split with mixed RST + Blackhole (majority {0,2,4} vs minority {1,3}).
+	c.Mesh.HealAll()
+	lockPhaseMu.Lock()
+	releaseActiveLeasesUnlocked()
+	c.Mesh.Partition([]int{0, 2, 4}, ModeCutRST)
+	c.Mesh.Link(2, 1).SetMode(ModeBlackhole)
+	c.Mesh.Link(1, 2).SetMode(ModeBlackhole)
+	setTargets([]int{0, 2, 4})
+	lockPhaseMu.Unlock()
+	deleteWatchKey([]int{0, 2, 4}, watchPrefix+"k2", "v2")
+	time.Sleep(1200 * time.Millisecond)
+
+	// Stop background workers, heal cluster, and release active leases.
+	stopWork()
+	wg.Wait()
+	c.Mesh.HealAll()
+	lockPhaseMu.Lock()
+	releaseActiveLeasesUnlocked()
+	lockPhaseMu.Unlock()
+
+	// Wait until node 3's gRPC subchannels to all peers exit post-partition
+	// TRANSIENT_FAILURE without pre-syncing watchPrefix.
+	var lastPeerSyncErr error
+	peersReady := false
+	peerDeadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(peerDeadline) {
+		pCtx, pCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		lastPeerSyncErr = c.Nodes[3].Cell.SyncKeyQuorum(pCtx, constants.PeersKey, paxos.QuorumAll)
+		pCancel()
+		if lastPeerSyncErr == nil {
+			peersReady = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !peersReady {
+		t.Fatalf("node 3 failed to reach QuorumAll peers on %s after HealAll(): %v", constants.PeersKey, lastPeerSyncErr)
+	}
+
+	pfxCtx, pfxCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	pfxResp, err := getClient(3).ReadPrefix(pfxCtx, &paxosv1.ReadPrefixRequest{Prefix: watchPrefix})
+	pfxCancel()
+	if err != nil {
+		t.Fatalf("ReadPrefix on node 3 failed: %v", err)
+	}
+	liveKeys := make(map[string]string, len(pfxResp.GetEntries()))
+	for _, e := range pfxResp.GetEntries() {
+		liveKeys[e.GetKey()] = string(e.GetValue())
+	}
+	if len(liveKeys) != 2 || liveKeys[watchPrefix+"k1"] != "v1" || liveKeys[watchPrefix+"k3"] != "v3" {
+		t.Fatalf("unexpected live Watch prefix entries on node 3: %+v", liveKeys)
+	}
+
+	wCtx, wCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer wCancel()
+	stream, err := getClient(3).Watch(wCtx, &paxosv1.WatchRequest{
+		Prefix:       watchPrefix,
+		SinceVersion: 1,
+	})
+	if err != nil {
+		t.Fatalf("Watch reconnect on node 3 failed: %v", err)
+	}
+	seenTombstones := make(map[string]bool)
+	for len(seenTombstones) < 2 {
+		ev, rErr := stream.Recv()
+		if rErr != nil {
+			t.Fatalf("Watch(SinceVersion=1) missed deletion tombstones (saw %+v): %v", seenTombstones, rErr)
+		}
+		if ev.GetDeleted() && ev.GetVersion() == 2 {
+			seenTombstones[ev.GetKey()] = true
+		}
+	}
+	if !seenTombstones[watchPrefix+"k0"] || !seenTombstones[watchPrefix+"k2"] {
+		t.Fatalf("expected deletion tombstones for k0 and k2, got %+v", seenTombstones)
+	}
+
+	converged := false
+	deadline := time.Now().Add(20 * time.Second)
+	var refVal string
+	var refVer uint64
+	for time.Now().Before(deadline) {
+		hCtx, hCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		allSynced := true
+		for _, n := range c.Nodes {
+			if err := n.Cell.SyncQuorum(hCtx, paxos.QuorumAll); err != nil {
+				allSynced = false
+			}
+		}
+		hCancel()
+		if allSynced {
+			v0, _, ver0, _, err0 := c.Nodes[0].Store.GetKVEntry(regKey)
+			if err0 == nil {
+				allMatch := true
+				for i := 1; i < 5; i++ {
+					vi, _, veri, _, erri := c.Nodes[i].Store.GetKVEntry(regKey)
+					if erri != nil || veri != ver0 || !bytes.Equal(vi, v0) {
+						allMatch = false
+						break
+					}
+				}
+				if allMatch {
+					refVal = string(v0)
+					refVer = ver0
+					converged = true
+					break
+				}
+			}
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	if !converged {
+		t.Fatalf("5-node cluster failed to converge on %s after HealAll()", regKey)
+	}
+	if got := c.Nodes[3].Cell.VotingMemberCount(); got != 5 {
+		t.Fatalf("expected 5 voting members after chaos heal, got %d", got)
+	}
+	t.Logf("chaos summary: reg=%q@%d okCAS=%d okReads=%d histOps=%d lockWins=%d",
+		refVal, refVer, regOKCAS.Load(), regOKRead.Load(), len(history), lockWins.Load())
+
+	if regOKCAS.Load() == 0 || regOKRead.Load() == 0 {
+		t.Fatalf("expected at least 1 successful CAS and 1 majority Read during chaos, got okCAS=%d okReads=%d lastCASErr=%v",
+			regOKCAS.Load(), regOKRead.Load(), lastCASErr.Load())
+	}
+	if lockWins.Load() < 2 {
+		t.Fatalf("expected at least 2 lock acquisitions during chaos, got %d lastLockErr=%v", lockWins.Load(), lastLockErr.Load())
+	}
+
+	// Record the converged post-heal value as a final linearizable read so
+	// losing the last acknowledged CAS across all 5 nodes cannot pass silently.
+	finalInv := nowNs()
+	finalCtx, finalCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	finalResp, finalErr := getClient(3).Read(finalCtx, &paxosv1.ReadRequest{
+		Key:    regKey,
+		Quorum: paxosv1.ReadQuorum_READ_QUORUM_ALL,
+	})
+	finalCancel()
+	finalDone := nowNs()
+	if finalErr != nil {
+		t.Fatalf("final READ_QUORUM_ALL on node 3 failed: %v", finalErr)
+	}
+	if finalResp.GetVersion() < refVer || (finalResp.GetVersion() == refVer && string(finalResp.GetValue()) != refVal) {
+		t.Fatalf("final READ_QUORUM_ALL (%q@%d) regressed or disagrees with converged store (%q@%d)",
+			string(finalResp.GetValue()), finalResp.GetVersion(), refVal, refVer)
+	}
+	if finalResp.GetVersion() > refVer {
+		// ReadRepair may legitimately commit an accepted-but-uncommitted slot
+		// left behind by an OpInfo CAS canceled at stopWork().
+		t.Logf("final READ_QUORUM_ALL repaired in-flight slot: %q@%d (was %q@%d)",
+			string(finalResp.GetValue()), finalResp.GetVersion(), refVal, refVer)
+		rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		for i, n := range c.Nodes {
+			if err := n.Cell.SyncQuorum(rCtx, paxos.QuorumAll); err != nil {
+				rCancel()
+				t.Fatalf("post-repair SyncQuorum on node %d failed: %v", i, err)
+			}
+			vi, _, veri, _, erri := n.Store.GetKVEntry(regKey)
+			if erri != nil || veri != finalResp.GetVersion() || !bytes.Equal(vi, finalResp.GetValue()) {
+				rCancel()
+				t.Fatalf("node %d did not converge to repaired value %q@%d (got %q@%d err=%v)",
+					i, string(finalResp.GetValue()), finalResp.GetVersion(), string(vi), veri, erri)
+			}
+		}
+		rCancel()
+	}
+	histMu.Lock()
+	history = append(history, HistoryOp{
+		ID: int(nextOpID.Add(1)), Client: int(nextClientID.Add(1)), Type: OpRead,
+		Value: string(finalResp.GetValue()), Outcome: OpOk,
+		InvokeNs: finalInv, CompleteNs: finalDone, Note: "final-all",
+	})
+	histMu.Unlock()
+
+	_ = ExportJepsenEDN("multi_nemesis_chaos.edn", history)
+	if ok, witness := CheckLinearizableRegister("", history); !ok {
+		t.Fatalf("linearizability violation during multi-nemesis chaos:\n%s", witness)
+	}
+	leaseVals := make([]LockLeaseInterval, 0, len(leases))
+	leaseMu.Lock()
+	for _, l := range leases {
+		leaseVals = append(leaseVals, l.interval)
+	}
+	leaseMu.Unlock()
+	if ok, witness := CheckExclusiveLocks(leaseVals); !ok {
+		t.Fatalf("lock mutual-exclusion violation during multi-nemesis chaos:\n%s", witness)
+	}
 }
