@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/filmil/synod/internal/constants"
+	"github.com/filmil/synod/internal/identity"
 	"github.com/filmil/synod/internal/paxos"
 	"github.com/filmil/synod/internal/server"
 	"github.com/filmil/synod/internal/state"
@@ -1537,6 +1538,131 @@ func TestJepsen_WatchTombstonesAcrossPartitionReconnectAndReadPrefixSync(t *test
 		pfxAfter, err := c.UserClient[2].ReadPrefix(ctx, &paxosv1.ReadPrefixRequest{Prefix: "/jepsen/watch/"})
 		if err != nil || len(pfxAfter.GetEntries()) != 1 || pfxAfter.GetEntries()[0].GetKey() != "/jepsen/watch/k2" {
 			t.Fatalf("expected post-delete ReadPrefix to return only /jepsen/watch/k2, got %+v (err=%v)", pfxAfter, err)
+		}
+	})
+}
+
+// TestJepsen_ConcurrentDynamicMembershipAndAsymmetricPingSafety verifies that
+// asymmetric-partition PingPeers cannot poison /_internal/peers slots and
+// block subsequent joins after healing, and that concurrent admissions across
+// nodes do not lose newly joined members.
+func TestJepsen_ConcurrentDynamicMembershipAndAsymmetricPingSafety(t *testing.T) {
+	t.Run("AsymmetricPingDoesNotDeadlockJoin", func(t *testing.T) {
+		c := NewJepsenCluster(t, ClusterOptions{
+			NumNodes:     3,
+			EnableMTLS:   false,
+			SyncInterval: 0,
+		})
+		_, _, startVer, _, err := c.Nodes[0].Store.GetKVEntry(constants.PeersKey)
+		if err != nil {
+			t.Fatalf("read initial peers version: %v", err)
+		}
+
+		// Asymmetric bridge: node 0 <-> node 1 <-> node 2, while 0 <-> 2 is cut.
+		c.Mesh.Link(0, 2).SetMode(ModeCutRST)
+		c.Mesh.Link(2, 0).SetMode(ModeCutRST)
+
+		var wg sync.WaitGroup
+		for _, idx := range []int{0, 2} {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				pCtx, pCancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+				defer pCancel()
+				c.Nodes[i].Cell.PingPeers(pCtx)
+			}(idx)
+		}
+		wg.Wait()
+
+		nextSlot := fmt.Sprintf("%s@%d", constants.PeersKey, startVer+1)
+		for _, idx := range []int{0, 2} {
+			if _, accID, accVal, err := c.Nodes[idx].Store.GetAcceptorState(nextSlot); err != nil || accID != nil || len(accVal) != 0 {
+				t.Fatalf("node %d poisoned local acceptor_state on %s: accID=%+v val=%q err=%v",
+					idx, nextSlot, accID, string(accVal), err)
+			}
+		}
+
+		c.Mesh.HealAll()
+		newIdent, err := identity.Generate("node-3")
+		if err != nil {
+			t.Fatalf("generate node-3 identity: %v", err)
+		}
+		newInfo := state.PeerInfo{
+			ShortName:   "node-3",
+			GRPCAddr:    "127.0.0.1:59999",
+			HTTPURL:     "http://127.0.0.1:18099",
+			Certificate: newIdent.Certificate.Raw,
+		}
+		mCtx, mCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		mErr := c.Nodes[1].Cell.ProposeMembership(mCtx, newIdent.AgentID(), newInfo)
+		mCancel()
+		if mErr != nil {
+			t.Fatalf("membership deadlocked after asymmetric PingPeers + HealAll: %v", mErr)
+		}
+		members, err := c.Nodes[1].Store.GetMembers()
+		if err != nil || len(members) != 4 {
+			t.Fatalf("expected 4 members after admitting node-3, got %d (err=%v)", len(members), err)
+		}
+	})
+
+	t.Run("ConcurrentAdmissionsPreserveBothMembers", func(t *testing.T) {
+		c := NewJepsenCluster(t, ClusterOptions{
+			NumNodes:     3,
+			EnableMTLS:   false,
+			SyncInterval: 0,
+		})
+		idA, err := identity.Generate("join-a")
+		if err != nil {
+			t.Fatalf("generate join-a: %v", err)
+		}
+		idB, err := identity.Generate("join-b")
+		if err != nil {
+			t.Fatalf("generate join-b: %v", err)
+		}
+		infoA := state.PeerInfo{ShortName: "join-a", GRPCAddr: "", HTTPURL: "http://127.0.0.1:19001", Certificate: idA.Certificate.Raw}
+		infoB := state.PeerInfo{ShortName: "join-b", GRPCAddr: "", HTTPURL: "http://127.0.0.1:19002", Certificate: idB.Certificate.Raw}
+
+		var wg sync.WaitGroup
+		errCh := make(chan error, 2)
+		start := make(chan struct{})
+		for _, spec := range []struct {
+			node int
+			id   string
+			info state.PeerInfo
+		}{
+			{0, idA.AgentID(), infoA},
+			{2, idB.AgentID(), infoB},
+		} {
+			wg.Add(1)
+			go func(node int, id string, info state.PeerInfo) {
+				defer wg.Done()
+				<-start
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				if err := c.Nodes[node].Cell.ProposeMembership(ctx, id, info); err != nil {
+					errCh <- fmt.Errorf("node %d admit %s: %w", node, info.ShortName, err)
+				}
+			}(spec.node, spec.id, spec.info)
+		}
+		close(start)
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatalf("%v", err)
+		}
+
+		sCtx, sCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer sCancel()
+		c.Nodes[1].Cell.SyncWithPeers(sCtx)
+		members, err := c.Nodes[1].Store.GetMembers()
+		if err != nil || len(members) != 5 {
+			t.Fatalf("expected 5 members after concurrent admissions (no lost join), got %d (err=%v): %+v", len(members), err, members)
+		}
+		if _, ok := members[idA.AgentID()]; !ok {
+			t.Fatalf("concurrent admission lost join-a")
+		}
+		if _, ok := members[idB.AgentID()]; !ok {
+			t.Fatalf("concurrent admission lost join-b")
 		}
 	})
 }

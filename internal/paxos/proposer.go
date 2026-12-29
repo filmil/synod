@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/filmil/synod/internal/constants"
 	"github.com/filmil/synod/internal/identity"
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
 	"github.com/golang/glog"
@@ -24,8 +26,58 @@ type Proposer struct {
 	electorateSize int
 	selfExcluded   bool
 	acceptor       *Acceptor
+	adoptValidator func(ctx context.Context, key string, val []byte) error
 	mu             sync.Mutex
 	nextNum        uint64
+}
+
+// SetAdoptValidator configures an optional validation callback consulted for
+// membership slots in both proposeTracked and resolveSlot before adopting a
+// value returned by Phase 1. Returning a non-nil error does not unconditionally
+// block adoption; the value is discarded only if Phase 1 promises also form a
+// Paxos Quorum Unchosen Certificate (fewer than majority acceptors could have
+// accepted any ballot prior to this round).
+// Parameters:
+//   - v: validation callback returning non-nil if val fails membership validation.
+func (p *Proposer) SetAdoptValidator(v func(ctx context.Context, key string, val []byte) error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.adoptValidator = v
+}
+
+func isMembershipSlot(key string) bool {
+	return strings.HasPrefix(key, constants.PeersKey+"@")
+}
+
+func (p *Proposer) isProvablyUnchosenRejectedMembership(ctx context.Context, key string, val []byte, promises []*paxosv1.PromiseResponse, total int) bool {
+	if !isMembershipSlot(key) || total <= 0 || ctx.Err() != nil {
+		return false
+	}
+	// Check the unchosen certificate against majority (the smallest quorum that
+	// could have committed a membership slot) BEFORE calling adoptValidator to
+	// avoid needless network Pings on committed slots and prevent QuorumAll
+	// callers from falsely discarding majority-committed values.
+	majority := total/2 + 1
+	emptyPromises := 0
+	for _, pr := range promises {
+		if pr.HighestAcceptedId == nil {
+			emptyPromises++
+		}
+	}
+	if total-emptyPromises >= majority {
+		return false
+	}
+	p.mu.Lock()
+	av := p.adoptValidator
+	p.mu.Unlock()
+	if av == nil {
+		return false
+	}
+	err := av(ctx, key, val)
+	if ctx.Err() != nil {
+		return false
+	}
+	return err != nil
 }
 
 // NewProposer constructs a new Proposer.
@@ -150,6 +202,11 @@ func (p *Proposer) proposeTracked(ctx context.Context, key string, proposed []by
 			}
 		}
 	}
+	if highestID != nil && p.isProvablyUnchosenRejectedMembership(ctx, key, value, promises, total) {
+		glog.Warningf("Proposer(%s): Discarding provably unchosen rejected membership orphan on %s", p.agentID, key)
+		highestID = nil
+		value = proposed
+	}
 	if highestID == nil && beforeFreshAccept != nil {
 		if err := beforeFreshAccept(); err != nil {
 			return nil, false, err
@@ -253,6 +310,10 @@ func (p *Proposer) resolveSlot(ctx context.Context, key string, qt QuorumType) (
 				highestID = promise.HighestAcceptedId
 				highestVal = promise.HighestAcceptedValue
 			}
+		}
+		if highestID != nil && p.isProvablyUnchosenRejectedMembership(ctx, key, highestVal, promises, total) {
+			glog.Warningf("Proposer(%s): Discarding provably unchosen rejected membership orphan while resolving %s", p.agentID, key)
+			highestID = nil
 		}
 		if highestID == nil {
 			return false, nil, nil
@@ -387,25 +448,71 @@ func (p *Proposer) sendPrepare(ctx context.Context, peers []PeerClient, key stri
 		}(peer)
 	}
 
+	pollAllMembership := isMembershipSlot(key)
+	emptyPromises := 0
+	sawAccepted := false
+	for _, pr := range promises {
+		if pr.HighestAcceptedId == nil {
+			emptyPromises++
+		} else {
+			sawAccepted = true
+		}
+	}
+	var graceTimer *time.Timer
+	var graceC <-chan time.Time
+	defer func() {
+		if graceTimer != nil {
+			graceTimer.Stop()
+		}
+	}()
+
 	for remaining := len(peers); remaining > 0; remaining-- {
+		var res prepareResult
+		if ctx.Err() != nil {
+			return promises, rejections, errCount
+		}
 		select {
-		case res := <-ch:
-			if res.err == nil && res.resp != nil {
-				if res.resp.Promised {
-					promises = append(promises, res.resp)
-					if len(promises) >= required {
-						return promises, rejections, errCount
-					}
-				} else {
-					rejections = append(rejections, res.resp)
-				}
-			} else {
-				errCount++
-			}
-			if len(promises)+remaining-1 < required {
+		case res = <-ch:
+		default:
+			select {
+			case res = <-ch:
+			case <-graceC:
+				return promises, rejections, errCount
+			case <-rpcCtx.Done():
 				return promises, rejections, errCount
 			}
-		case <-rpcCtx.Done():
+		}
+		if res.err == nil && res.resp != nil {
+			if res.resp.Promised {
+				promises = append(promises, res.resp)
+				if res.resp.HighestAcceptedId == nil {
+					emptyPromises++
+				} else {
+					sawAccepted = true
+				}
+				if len(promises) >= required {
+					// Return immediately if not a membership slot, or if no accepted
+					// value was seen and empty promises already prove no prior value
+					// could have been chosen by a majority.
+					total := len(peers) + 1
+					if selfExcluded {
+						total = len(peers)
+					}
+					if !pollAllMembership || (!sawAccepted && total-emptyPromises < total/2+1) {
+						return promises, rejections, errCount
+					}
+					if graceTimer == nil && remaining > 1 {
+						graceTimer = time.NewTimer(syncStragglerGraceTimeout)
+						graceC = graceTimer.C
+					}
+				}
+			} else {
+				rejections = append(rejections, res.resp)
+			}
+		} else {
+			errCount++
+		}
+		if len(promises)+remaining-1 < required {
 			return promises, rejections, errCount
 		}
 	}
@@ -434,9 +541,17 @@ func (p *Proposer) sendAccept(ctx context.Context, peers []PeerClient, key strin
 	selfExcluded := p.selfExcluded
 	p.mu.Unlock()
 
-	// Accept self only when self is a voting member of the committed electorate.
-	if !selfExcluded {
-		resp, err := p.acceptor.Accept(ctx, req)
+	// Defer local Accept on membership slots when remote peers are needed so an
+	// asymmetrically cut node never poisons its own acceptor_state with a removal
+	// that remote peers reject.
+	deferSelfAccept := isMembershipSlot(key) && required > 1 && !selfExcluded && len(peers) > 0
+	selfAttempted := false
+	acceptSelf := func(acceptCtx context.Context) {
+		if selfAttempted || selfExcluded {
+			return
+		}
+		selfAttempted = true
+		resp, err := p.acceptor.Accept(acceptCtx, req)
 		if err == nil && resp != nil {
 			if resp.Accepted {
 				accepts = append(accepts, resp)
@@ -447,10 +562,18 @@ func (p *Proposer) sendAccept(ctx context.Context, peers []PeerClient, key strin
 			errCount++
 		}
 	}
+
+	if !deferSelfAccept {
+		acceptSelf(ctx)
+	}
 	if len(accepts) >= required || len(peers) == 0 {
 		return accepts, rejections, errCount
 	}
-	if len(accepts)+len(peers) < required {
+	maxPossible := len(accepts) + len(peers)
+	if deferSelfAccept {
+		maxPossible++
+	}
+	if maxPossible < required {
 		return accepts, rejections, errCount
 	}
 
@@ -487,6 +610,9 @@ func (p *Proposer) sendAccept(ctx context.Context, peers []PeerClient, key strin
 			if res.err == nil && res.resp != nil {
 				if res.resp.Accepted {
 					accepts = append(accepts, res.resp)
+					if deferSelfAccept && !selfAttempted && len(accepts)+1 >= required {
+						acceptSelf(rpcCtx)
+					}
 					if len(accepts) >= required {
 						left := remaining - 1
 						if left == 0 {
@@ -511,7 +637,11 @@ func (p *Proposer) sendAccept(ctx context.Context, peers []PeerClient, key strin
 			} else {
 				errCount++
 			}
-			if len(accepts)+remaining-1 < required {
+			remPossible := len(accepts) + remaining - 1
+			if deferSelfAccept && !selfAttempted {
+				remPossible++
+			}
+			if remPossible < required {
 				drained = true
 				return accepts, rejections, errCount
 			}
