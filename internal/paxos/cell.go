@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/filmil/synod/internal/backoff"
 	"github.com/filmil/synod/internal/identity"
+	"github.com/filmil/synod/internal/names"
 	"github.com/filmil/synod/internal/state"
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
 	"github.com/golang/glog"
@@ -76,6 +78,7 @@ type Cell struct {
 	proposer *Proposer
 
 	refreshMu         sync.Mutex
+	rejoinMu          sync.Mutex
 	mu                sync.Mutex
 	peers             map[string]PeerClient
 	peerFactory       PeerFactory
@@ -242,29 +245,248 @@ func (c *Cell) StartSelfCheckLoop(ctx context.Context, interval time.Duration) {
 }
 
 func (c *Cell) checkAndRejoin(ctx context.Context) {
+	if err := c.CheckAndRejoin(ctx); err != nil {
+		glog.Errorf("Cell(%s): Auto-rejoin failed: %v", c.agentID, err)
+	}
+}
+
+func (c *Cell) isShuttingDown() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.shuttingDown
+}
+
+// CheckAndRejoin synchronizes cluster membership from peers and, if this node
+// was evicted from /_internal/peers, rejoins by sending an authenticated
+// JoinClusterRequest to an active committed member instead of proposing
+// directly (which non-members are denied with PermissionDenied). After a
+// successful JoinCluster, it catches up /_internal/peers, refreshes peer
+// connections so selfExcluded clears immediately, and performs a best-effort
+// sync and repair. Concurrent calls are serialized.
+//
+// Parameters:
+//   - ctx: context bounding membership sync, JoinCluster, and refresh RPCs.
+//
+// Returns nil if this node is shutting down, is confirmed to be a member, or
+// rejoined successfully; otherwise returns an error describing why membership
+// verification or rejoin did not complete so callers can retry.
+func (c *Cell) CheckAndRejoin(ctx context.Context) error {
+	c.rejoinMu.Lock()
+	defer c.rejoinMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	c.mu.Lock()
 	if c.shuttingDown {
 		c.mu.Unlock()
-		return
+		return nil
 	}
 	selfInfo := c.selfInfo
+	peerFactory := c.peerFactory
+	manualPeers := c.manualPeers
+	selfGRPCAddr := c.selfGRPCAddr
+	selfHTTPURL := c.selfHTTPURL
 	c.mu.Unlock()
+
+	var syncErr error
+	if peerFactory != nil && !manualPeers {
+		syncCtx, syncCancel := context.WithTimeout(ctx, 3*time.Second)
+		syncErr = c.SyncKeyQuorum(syncCtx, constants.PeersKey, QuorumMajority)
+		syncCancel()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if c.isShuttingDown() {
+			return nil
+		}
+		c.refreshPeers(ctx)
+	}
 
 	members, err := c.store.GetMembers()
 	if err != nil {
-		glog.Errorf("Cell(%s): Failed to get members for self check: %v", c.agentID, err)
-		return
+		return fmt.Errorf("failed to get members for self check: %w", err)
+	}
+	if _, ok := members[c.agentID]; ok {
+		return syncErr
+	}
+	if c.isShuttingDown() {
+		return nil
 	}
 
-	if _, ok := members[c.agentID]; !ok {
-		glog.Warningf("Cell(%s): Agent not found in peer set! Proposing auto-rejoin.", c.agentID)
-		err := c.ProposeMembership(ctx, c.agentID, selfInfo)
-		if err != nil {
-			glog.Errorf("Cell(%s): Auto-rejoin failed: %v", c.agentID, err)
+	if selfInfo.GRPCAddr == "" {
+		selfInfo.GRPCAddr = selfGRPCAddr
+	}
+	if selfInfo.HTTPURL == "" {
+		selfInfo.HTTPURL = selfHTTPURL
+	}
+	if selfInfo.ShortName == "" || selfInfo.ShortName == "PendingName" {
+		if sn, snErr := c.store.GetShortName(); snErr == nil && sn != "" && sn != "PendingName" {
+			selfInfo.ShortName = sn
 		} else {
-			glog.Infof("Cell(%s): Auto-rejoin proposed successfully", c.agentID)
+			selfInfo.ShortName = ""
 		}
 	}
+	if len(selfInfo.Certificate) == 0 && c.ident != nil && c.ident.Certificate != nil {
+		selfInfo.Certificate = c.ident.Certificate.Raw
+	}
+
+	// Fall back to direct ProposeMembership when the committed peer set is
+	// empty, no peerFactory is configured, or manualPeers is true.
+	if len(members) == 0 || peerFactory == nil || manualPeers {
+		glog.Warningf("Cell(%s): Agent not found in peer set; proposing auto-rejoin directly.", c.agentID)
+		return c.ProposeMembership(ctx, c.agentID, selfInfo)
+	}
+
+	takenNames := make(map[string]bool, len(members))
+	var candidateIDs []string
+	for id, info := range members {
+		if info.ShortName != "" {
+			takenNames[info.ShortName] = true
+		}
+		if id != c.agentID && info.GRPCAddr != "" {
+			candidateIDs = append(candidateIDs, id)
+		}
+	}
+	sort.Strings(candidateIDs)
+	if len(candidateIDs) == 0 {
+		return fmt.Errorf("agent %s evicted and no member has a gRPC address to rejoin", c.agentID)
+	}
+
+	pickFreshName := func(attempt int, tried map[string]bool) string {
+		for offset := 0; offset < 64; offset++ {
+			var name string
+			if offset < 26 {
+				name = names.GenerateForIndex(len(members) + attempt + offset)
+			} else {
+				name = names.Generate()
+			}
+			if name != "" && name != "PendingName" && !takenNames[name] && !tried[name] {
+				return name
+			}
+		}
+		return fmt.Sprintf("node-%s", uuid.NewString()[:8])
+	}
+
+	glog.Warningf("Cell(%s): Agent not found in peer set! Rejoining via authenticated JoinCluster.", c.agentID)
+	const maxNameAttempts = 3
+	triedNames := make(map[string]bool)
+	candidateName := selfInfo.ShortName
+	if candidateName == "" || takenNames[candidateName] {
+		candidateName = pickFreshName(0, triedNames)
+	}
+
+	var lastErr error
+	for _, peerID := range candidateIDs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if c.isShuttingDown() {
+			return nil
+		}
+		c.mu.Lock()
+		client, ok := c.peers[peerID]
+		c.mu.Unlock()
+		tempClient := false
+		if !ok {
+			var dialErr error
+			client, dialErr = peerFactory(peerID, members[peerID].GRPCAddr)
+			if dialErr != nil {
+				lastErr = fmt.Errorf("dial %s: %w", peerID, dialErr)
+				continue
+			}
+			tempClient = true
+		}
+
+		joined := false
+		for attempt := 0; attempt < maxNameAttempts; attempt++ {
+			if err := ctx.Err(); err != nil {
+				if tempClient {
+					_ = client.Close()
+				}
+				return err
+			}
+			if c.isShuttingDown() {
+				if tempClient {
+					_ = client.Close()
+				}
+				return nil
+			}
+			triedNames[candidateName] = true
+			req := &paxosv1.JoinClusterRequest{
+				AgentId:   c.agentID,
+				HostPort:  selfInfo.GRPCAddr,
+				ShortName: candidateName,
+				HttpUrl:   selfInfo.HTTPURL,
+			}
+			if c.ident != nil {
+				c.ident.Authenticate(req)
+			}
+			jCtx, jCancel := context.WithTimeout(ctx, 5*time.Second)
+			resp, jErr := client.JoinCluster(jCtx, req)
+			jCancel()
+			if jErr != nil {
+				lastErr = fmt.Errorf("JoinCluster via %s: %w", peerID, jErr)
+				break
+			}
+			if resp.GetSuccess() {
+				joined = true
+				break
+			}
+			msg := resp.GetMessage()
+			lastErr = fmt.Errorf("JoinCluster rejected by %s: %s", peerID, msg)
+			if !strings.Contains(msg, "name rejected") {
+				break
+			}
+			candidateName = pickFreshName(attempt+1, triedNames)
+		}
+
+		if joined {
+			if candidateName != selfInfo.ShortName {
+				if err := c.store.SetShortName(candidateName); err != nil {
+					glog.Warningf("Cell(%s): Failed to persist rejoined short name %q: %v", c.agentID, candidateName, err)
+				}
+				c.mu.Lock()
+				c.selfInfo.ShortName = candidateName
+				c.mu.Unlock()
+			}
+			// Give each post-join step its own bounded context and refreshPeers
+			// immediately after catchUp so SyncKeyQuorum/ReadRepair see the new
+			// member set and selfExcluded clears. Never issue a duplicate
+			// JoinCluster to another peer once accepted.
+			catchCtx, catchCancel := context.WithTimeout(ctx, 2*time.Second)
+			_ = c.catchUp(catchCtx, client, constants.PeersKey)
+			catchCancel()
+			if tempClient {
+				_ = client.Close()
+			}
+			c.refreshPeers(ctx)
+			syncPostCtx, syncPostCancel := context.WithTimeout(ctx, 3*time.Second)
+			_ = c.SyncKeyQuorum(syncPostCtx, constants.PeersKey, QuorumMajority)
+			syncPostCancel()
+			c.refreshPeers(ctx)
+			rrCtx, rrCancel := context.WithTimeout(ctx, 3*time.Second)
+			_, _ = c.ReadRepair(rrCtx, constants.PeersKey, QuorumMajority)
+			rrCancel()
+
+			after, mErr := c.store.GetMembers()
+			if mErr != nil {
+				return fmt.Errorf("verify membership after JoinCluster via %s: %w", peerID, mErr)
+			}
+			if _, isMember := after[c.agentID]; isMember {
+				glog.Infof("Cell(%s): Auto-rejoin via JoinCluster(%s) completed", c.agentID, peerID)
+				return nil
+			}
+			return fmt.Errorf("JoinCluster via %s succeeded but %s not yet visible in %s", peerID, c.agentID, constants.PeersKey)
+		}
+		if tempClient {
+			_ = client.Close()
+		}
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no candidate peer accepted JoinCluster")
+	}
+	return lastErr
 }
 
 // SetLockChecker configures an optional hook for checking locks during proposals.
