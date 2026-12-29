@@ -1268,3 +1268,283 @@ func TestCell_ElectorateSizingAndMissingEndpoints(t *testing.T) {
 		}
 	})
 }
+
+func TestCell_MembershipPoisonedOrphanAndDeferredSelfAccept(t *testing.T) {
+	t.Run("DeferredSelfAcceptPreventsLocalPoisoning", func(t *testing.T) {
+		store, err := state.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		defer store.Close()
+
+		initial := map[string]state.PeerInfo{
+			"self": {ShortName: "self", GRPCAddr: "127.0.0.1:1"},
+			"p1":   {ShortName: "p1", GRPCAddr: "127.0.0.1:2"},
+			"p2":   {ShortName: "p2", GRPCAddr: "127.0.0.1:3"},
+		}
+		raw, _ := json.Marshal(initial)
+		if err := store.CommitKV(constants.PeersKey, raw, "membership", 1); err != nil {
+			t.Fatalf("CommitKV: %v", err)
+		}
+		cell := NewCell("self", store, nil, NewAcceptor("self", nil, store), nil, "127.0.0.1:1", "http://127.0.0.1:2")
+		p1Bridge := &hookPeer{
+			mockPeer: mockPeer{agentID: "p1"},
+			acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+				return &paxosv1.AcceptedResponse{AgentId: "p1", Accepted: false, HighestPromisedId: req.ProposalId}, nil
+			},
+		}
+		p2Cut := &mockPeer{agentID: "p2", err: errors.New("cut")}
+		cell.SetPeers([]PeerClient{p1Bridge, p2Cut})
+
+		rmCtx, rmCancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer rmCancel()
+		if err := cell.ProposeRemoval(rmCtx, "p2"); err == nil {
+			t.Fatalf("expected bridge-rejected removal to fail")
+		}
+		if _, accID, accVal, err := store.GetAcceptorState(constants.PeersKey + "@2"); err != nil || accID != nil || len(accVal) != 0 {
+			t.Fatalf("expected local acceptor_state on %s@2 to remain unpoisoned, got accID=%+v val=%q err=%v",
+				constants.PeersKey, accID, string(accVal), err)
+		}
+	})
+
+	t.Run("UnchosenCertificateDiscardsPoisonedOrphan3NodeAnd5Node", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			peerCount int
+		}{
+			{"3Node", 2},
+			{"5Node", 4},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				store, err := state.NewStore(t.TempDir())
+				if err != nil {
+					t.Fatalf("NewStore: %v", err)
+				}
+				defer store.Close()
+
+				members := map[string]state.PeerInfo{
+					"self": {ShortName: "self", GRPCAddr: "127.0.0.1:1"},
+				}
+				for i := 1; i <= tc.peerCount; i++ {
+					id := fmt.Sprintf("p%d", i)
+					members[id] = state.PeerInfo{ShortName: id, GRPCAddr: fmt.Sprintf("127.0.0.1:%d", 10+i)}
+				}
+				raw, _ := json.Marshal(members)
+				if err := store.CommitKV(constants.PeersKey, raw, "membership", 1); err != nil {
+					t.Fatalf("CommitKV: %v", err)
+				}
+				poisoned := map[string]state.PeerInfo{}
+				for k, v := range members {
+					if k != "p1" {
+						poisoned[k] = v
+					}
+				}
+				poisonRaw, _ := json.Marshal(poisoned)
+				if err := store.SetAcceptedValue(constants.PeersKey+"@2", &paxosv1.ProposalID{Number: 1, AgentId: "rogue"}, wrapSlotValue("op-poison", poisonRaw)); err != nil {
+					t.Fatalf("seed poisoned orphan: %v", err)
+				}
+
+				cell := NewCell("self", store, nil, NewAcceptor("self", nil, store), nil, "127.0.0.1:1", "http://127.0.0.1:2")
+				var peers []PeerClient
+				for i := 1; i <= tc.peerCount; i++ {
+					peers = append(peers, &mockPeer{agentID: fmt.Sprintf("p%d", i)})
+				}
+				cell.SetPeers(peers)
+
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				newInfo := state.PeerInfo{ShortName: "newbie", GRPCAddr: "127.0.0.1:99"}
+				if err := cell.ProposeMembership(ctx, "newbie", newInfo); err != nil {
+					t.Fatalf("expected unchosen certificate to discard poisoned orphan and admit newbie, got %v", err)
+				}
+				gotMembers, _ := store.GetMembers()
+				if _, ok := gotMembers["newbie"]; !ok {
+					t.Fatalf("expected newbie in members after recovery: %+v", gotMembers)
+				}
+				if _, ok := gotMembers["p1"]; !ok {
+					t.Fatalf("expected reachable p1 preserved after recovery: %+v", gotMembers)
+				}
+			})
+		}
+	})
+
+	t.Run("ShortNameCollisionPermanentAndPendingSlotRecovery", func(t *testing.T) {
+		store, err := state.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		defer store.Close()
+
+		initial := map[string]state.PeerInfo{
+			"self": {ShortName: "taken", GRPCAddr: "127.0.0.1:1"},
+			"p1":   {ShortName: "p1", GRPCAddr: "127.0.0.1:2"},
+		}
+		raw, _ := json.Marshal(initial)
+		if err := store.CommitKV(constants.PeersKey, raw, "membership", 1); err != nil {
+			t.Fatalf("CommitKV: %v", err)
+		}
+		cell := NewCell("self", store, nil, NewAcceptor("self", nil, store), nil, "127.0.0.1:1", "http://127.0.0.1:2")
+		cell.SetPeers([]PeerClient{&mockPeer{agentID: "p1"}})
+
+		if err := cell.ProposeMembership(context.Background(), "other", state.PeerInfo{ShortName: "taken"}); !backoff.IsPermanent(err) {
+			t.Fatalf("expected permanent error for duplicate short name, got %v", err)
+		}
+
+		// First Accept fails transiently -> retry resolves pendingSlot (slot 2) cleanly.
+		accepts := 0
+		flaky := &hookPeer{
+			mockPeer: mockPeer{agentID: "p1"},
+			acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+				accepts++
+				if accepts == 1 {
+					return nil, errors.New("lost accept")
+				}
+				return &paxosv1.AcceptedResponse{AgentId: "p1", Accepted: true, HighestPromisedId: req.ProposalId}, nil
+			},
+		}
+		cell.SetPeers([]PeerClient{flaky})
+		if err := cell.ProposeMembership(context.Background(), "p2", state.PeerInfo{ShortName: "p2", GRPCAddr: "127.0.0.1:3"}); err != nil {
+			t.Fatalf("expected pendingSlot membership recovery to succeed, got %v", err)
+		}
+		if _, _, ver, _, _ := store.GetKVEntry(constants.PeersKey); ver != 2 {
+			t.Fatalf("expected recovered membership at version 2, got %d", ver)
+		}
+	})
+
+	t.Run("QuorumAllDoesNotDiscardMajorityCommittedMembershipAndValidateAcceptUnwraps", func(t *testing.T) {
+		store, err := state.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		defer store.Close()
+
+		members := map[string]state.PeerInfo{
+			"self": {ShortName: "self", GRPCAddr: "127.0.0.1:1"},
+			"p1":   {ShortName: "p1", GRPCAddr: "127.0.0.1:2"},
+			"p2":   {ShortName: "p2", GRPCAddr: "127.0.0.1:3"},
+		}
+		raw, _ := json.Marshal(members)
+		if err := store.CommitKV(constants.PeersKey, raw, "membership", 1); err != nil {
+			t.Fatalf("CommitKV: %v", err)
+		}
+		withoutP1, _ := json.Marshal(map[string]state.PeerInfo{
+			"self": members["self"],
+			"p2":   members["p2"],
+		})
+		cell := NewCell("self", store, nil, NewAcceptor("self", nil, store), nil, "127.0.0.1:1", "http://127.0.0.1:2")
+		// validateAccept must unwrap slot envelopes as well as accept unwrapped JSON.
+		if err := cell.validateAccept(context.Background(), &paxosv1.AcceptRequest{
+			AgentId: "self", Key: constants.PeersKey + "@2", Value: wrapSlotValue("op-1", raw),
+		}); err != nil {
+			t.Fatalf("validateAccept failed on wrapped valid map: %v", err)
+		}
+		if err := cell.validateAccept(context.Background(), &paxosv1.AcceptRequest{
+			AgentId: "self", Key: constants.PeersKey + "@2", Value: raw,
+		}); err != nil {
+			t.Fatalf("validateAccept failed on unwrapped valid map: %v", err)
+		}
+
+		// Under QuorumAll, 1 empty promise + 2 accepted (majority!) MUST NOT trigger unchosen discard.
+		if err := store.SetAcceptedValue(constants.PeersKey+"@2", &paxosv1.ProposalID{Number: 1, AgentId: "p1"}, wrapSlotValue("op-maj", withoutP1)); err != nil {
+			t.Fatalf("SetAcceptedValue: %v", err)
+		}
+		cell.proposer.SetAdoptValidator(func(ctx context.Context, key string, val []byte) error {
+			return errors.New("rejected by validator")
+		})
+		if cell.proposer.isProvablyUnchosenRejectedMembership(context.Background(), constants.PeersKey+"@2", withoutP1, []*paxosv1.PromiseResponse{
+			{Promised: true, HighestAcceptedId: &paxosv1.ProposalID{Number: 1, AgentId: "p1"}},
+			{Promised: true, HighestAcceptedId: &paxosv1.ProposalID{Number: 1, AgentId: "p1"}},
+			{Promised: true, HighestAcceptedId: nil},
+		}, 3) {
+			t.Fatalf("QuorumAll / majority-committed membership slot must NOT be discarded with only 1 empty promise out of 3")
+		}
+	})
+
+	t.Run("PendingSlotCompetingWinnerAdvancesToNextSlotAndNoRollback", func(t *testing.T) {
+		store, err := state.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		defer store.Close()
+
+		initial := map[string]state.PeerInfo{
+			"self": {ShortName: "self", GRPCAddr: "127.0.0.1:1"},
+			"p1":   {ShortName: "p1", GRPCAddr: "127.0.0.1:2"},
+		}
+		raw, _ := json.Marshal(initial)
+		if err := store.CommitKV(constants.PeersKey, raw, "membership", 1); err != nil {
+			t.Fatalf("CommitKV: %v", err)
+		}
+		competing := map[string]state.PeerInfo{
+			"self":  initial["self"],
+			"p1":    initial["p1"],
+			"other": {ShortName: "other", GRPCAddr: "127.0.0.1:4"},
+		}
+		competingRaw, _ := json.Marshal(competing)
+		acceptCalls := 0
+		p1 := &hookPeer{
+			mockPeer: mockPeer{agentID: "p1"},
+			prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+				if acceptCalls == 1 && req.Key == constants.PeersKey+"@2" {
+					return &paxosv1.PromiseResponse{
+						AgentId:              "p1",
+						Promised:             true,
+						HighestAcceptedId:    &paxosv1.ProposalID{Number: 9, AgentId: "other"},
+						HighestAcceptedValue: wrapSlotValue("op-other", competingRaw),
+					}, nil
+				}
+				return &paxosv1.PromiseResponse{AgentId: "p1", Promised: true}, nil
+			},
+			acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+				acceptCalls++
+				if acceptCalls == 1 {
+					return nil, errors.New("lost accept response")
+				}
+				return &paxosv1.AcceptedResponse{AgentId: "p1", Accepted: true, HighestPromisedId: req.ProposalId}, nil
+			},
+		}
+		cell := NewCell("self", store, nil, NewAcceptor("self", nil, store), nil, "127.0.0.1:1", "http://127.0.0.1:2")
+		cell.SetPeers([]PeerClient{p1})
+		if err := cell.ProposeMembership(context.Background(), "p2", state.PeerInfo{ShortName: "p2", GRPCAddr: "127.0.0.1:3"}); err != nil {
+			t.Fatalf("expected ProposeMembership to recover competing slot 2 and commit slot 3, got %v", err)
+		}
+		gotMembers, _ := store.GetMembers()
+		if _, ok := gotMembers["other"]; !ok {
+			t.Fatalf("expected competing winner 'other' preserved in members: %+v", gotMembers)
+		}
+		if _, ok := gotMembers["p2"]; !ok {
+			t.Fatalf("expected 'p2' admitted on slot 3: %+v", gotMembers)
+		}
+		if _, _, ver, _, _ := store.GetKVEntry(constants.PeersKey); ver != 3 {
+			t.Fatalf("expected final membership version 3, got %d", ver)
+		}
+	})
+
+	t.Run("PingPeersSkipsRemovalWhenParentContextCanceled", func(t *testing.T) {
+		store, err := state.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		defer store.Close()
+
+		members := map[string]state.PeerInfo{
+			"self": {ShortName: "self", GRPCAddr: "127.0.0.1:1"},
+			"p1":   {ShortName: "p1", GRPCAddr: "127.0.0.1:2"},
+		}
+		raw, _ := json.Marshal(members)
+		if err := store.CommitKV(constants.PeersKey, raw, "membership", 1); err != nil {
+			t.Fatalf("CommitKV: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cell := NewCell("self", store, nil, NewAcceptor("self", nil, store), func(id, addr string) (PeerClient, error) {
+			return &syncHookPeer{
+				mockPeer: mockPeer{agentID: id, err: context.Canceled},
+			}, nil
+		}, "127.0.0.1:1", "http://127.0.0.1:2")
+		cancel()
+		cell.PingPeers(ctx)
+		if got, _ := store.GetMembers(); len(got) != 2 {
+			t.Fatalf("expected PingPeers with canceled ctx not to remove p1, got members=%+v", got)
+		}
+	})
+}
