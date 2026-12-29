@@ -4,6 +4,7 @@ package paxos
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
@@ -239,10 +240,33 @@ func (p *Proposer) proposeTracked(ctx context.Context, key string, proposed []by
 	return value, false, nil
 }
 
+// ErrResolveSlotContention indicates that slot resolution received replies from
+// at least a quorum of acceptors (waiting up to 500ms for in-flight peers when
+// an early rejection arrives) but exhausted retry attempts due to concurrent
+// ballot preemption (Phase 1 or Phase 2 rejections). Callers may retry with
+// outer contention backoff, whereas unreachable-quorum errors do not wrap this
+// sentinel and should fail fast.
+var ErrResolveSlotContention = errors.New("paxos slot resolution preempted by concurrent ballot contention")
+
+const (
+	maxResolveSlotAttempts      = 6
+	contentionReachGraceTimeout = 500 * time.Millisecond
+)
+
+func resolveSlotBackoff(attempt int) time.Duration {
+	if attempt < 0 {
+		attempt = 0
+	}
+	shift := min(attempt, 4)
+	base := min(25*time.Millisecond<<shift, 400*time.Millisecond)
+	half := int64(base) / 2
+	span := int64(base) + 1
+	return time.Duration(half + rand.Int63n(span))
+}
+
 func (p *Proposer) resolveSlot(ctx context.Context, key string, qt QuorumType) (bool, []byte, error) {
-	const maxAttempts = 3
-	sleepJitter := func() error {
-		d := 10*time.Millisecond + time.Duration(rand.Intn(20))*time.Millisecond
+	sleepJitter := func(attempt int) error {
+		d := resolveSlotBackoff(attempt)
 		t := time.NewTimer(d)
 		defer t.Stop()
 		select {
@@ -250,6 +274,15 @@ func (p *Proposer) resolveSlot(ctx context.Context, key string, qt QuorumType) (
 			return nil
 		case <-ctx.Done():
 			return ctx.Err()
+		}
+	}
+
+	p.mu.Lock()
+	initSelfExcluded := p.selfExcluded
+	p.mu.Unlock()
+	if !initSelfExcluded && p.acceptor != nil {
+		if promisedID, err := p.acceptor.promisedID(key); err == nil && promisedID != nil {
+			p.fastForwardNextNum(promisedID.Number, "resolve local acceptor state")
 		}
 	}
 
@@ -265,17 +298,12 @@ func (p *Proposer) resolveSlot(ctx context.Context, key string, qt QuorumType) (
 		p.nextNum++
 		peers := append([]PeerClient(nil), p.peers...)
 		total := p.totalLocked(peers)
-		selfExcluded := p.selfExcluded
 		p.mu.Unlock()
 
 		nonce := uuid.New().String()
 		required := requiredForTotal(total, qt)
-		connectedVotes := len(peers) + 1
-		if selfExcluded {
-			connectedVotes = len(peers)
-		}
 
-		promises, rejections, errCount := p.sendPrepare(ctx, peers, key, proposalID, nonce, required)
+		promises, rejections, _ := p.sendPrepareWithReachability(ctx, peers, key, proposalID, nonce, required, true)
 		var highestPromised uint64
 		for _, resp := range promises {
 			if resp.HighestPromisedId != nil && resp.HighestPromisedId.Number > highestPromised {
@@ -293,12 +321,17 @@ func (p *Proposer) resolveSlot(ctx context.Context, key string, qt QuorumType) (
 			if ctx.Err() != nil {
 				return false, nil, ctx.Err()
 			}
-			// Only count connected voters (not undialed/missing members, which never increment errCount).
-			if len(rejections) > 0 && connectedVotes-errCount >= required && attempt < maxAttempts-1 {
-				if err := sleepJitter(); err != nil {
-					return false, nil, err
+			// Require observed replies from at least a quorum of voters so an early
+			// exit with an in-flight/blackholed peer never misclassifies a partial
+			// partition as ballot contention.
+			if len(rejections) > 0 && len(promises)+len(rejections) >= required {
+				if attempt < maxResolveSlotAttempts-1 {
+					if err := sleepJitter(attempt); err != nil {
+						return false, nil, err
+					}
+					continue
 				}
-				continue
+				return false, nil, fmt.Errorf("failed to reach quorum in Phase 1 (Prepare) while resolving %s: got %d, need %d (%w)", key, len(promises), required, ErrResolveSlotContention)
 			}
 			return false, nil, fmt.Errorf("failed to reach quorum in Phase 1 (Prepare) while resolving %s: got %d, need %d", key, len(promises), required)
 		}
@@ -319,7 +352,7 @@ func (p *Proposer) resolveSlot(ctx context.Context, key string, qt QuorumType) (
 			return false, nil, nil
 		}
 
-		accepts, acceptRejections, accErrCount := p.sendAccept(ctx, peers, key, proposalID, highestVal, nonce, required)
+		accepts, acceptRejections, _ := p.sendAcceptWithReachability(ctx, peers, key, proposalID, highestVal, nonce, required, true)
 		highestPromised = 0
 		for _, resp := range accepts {
 			if resp.HighestPromisedId != nil && resp.HighestPromisedId.Number > highestPromised {
@@ -337,11 +370,14 @@ func (p *Proposer) resolveSlot(ctx context.Context, key string, qt QuorumType) (
 			if ctx.Err() != nil {
 				return false, nil, ctx.Err()
 			}
-			if len(acceptRejections) > 0 && connectedVotes-accErrCount >= required && attempt < maxAttempts-1 {
-				if err := sleepJitter(); err != nil {
-					return false, nil, err
+			if len(acceptRejections) > 0 && len(accepts)+len(acceptRejections) >= required {
+				if attempt < maxResolveSlotAttempts-1 {
+					if err := sleepJitter(attempt); err != nil {
+						return false, nil, err
+					}
+					continue
 				}
-				continue
+				return false, nil, fmt.Errorf("failed to reach quorum in Phase 2 (Accept) while resolving %s: got %d, need %d (%w)", key, len(accepts), required, ErrResolveSlotContention)
 			}
 			return false, nil, fmt.Errorf("failed to reach quorum in Phase 2 (Accept) while resolving %s: got %d, need %d", key, len(accepts), required)
 		}
@@ -390,6 +426,10 @@ func (p *Proposer) quorum() int {
 const maxPaxosRoundTimeout = 1500 * time.Millisecond
 
 func (p *Proposer) sendPrepare(ctx context.Context, peers []PeerClient, key string, id *paxosv1.ProposalID, nonce string, required int) ([]*paxosv1.PromiseResponse, []*paxosv1.PromiseResponse, int) {
+	return p.sendPrepareWithReachability(ctx, peers, key, id, nonce, required, false)
+}
+
+func (p *Proposer) sendPrepareWithReachability(ctx context.Context, peers []PeerClient, key string, id *paxosv1.ProposalID, nonce string, required int, confirmReachable bool) ([]*paxosv1.PromiseResponse, []*paxosv1.PromiseResponse, int) {
 	if ctx.Err() != nil {
 		return nil, nil, 0
 	}
@@ -426,7 +466,10 @@ func (p *Proposer) sendPrepare(ctx context.Context, peers []PeerClient, key stri
 	if len(promises) >= required || len(peers) == 0 {
 		return promises, rejections, errCount
 	}
-	if len(promises)+len(peers) < required {
+	if !confirmReachable && len(promises)+len(peers) < required {
+		return promises, rejections, errCount
+	}
+	if confirmReachable && len(promises)+len(rejections)+len(peers) < required {
 		return promises, rejections, errCount
 	}
 
@@ -465,6 +508,10 @@ func (p *Proposer) sendPrepare(ctx context.Context, peers []PeerClient, key stri
 			graceTimer.Stop()
 		}
 	}()
+	if confirmReachable && len(rejections) > 0 && len(promises)+len(peers) < required {
+		graceTimer = time.NewTimer(contentionReachGraceTimeout)
+		graceC = graceTimer.C
+	}
 
 	for remaining := len(peers); remaining > 0; remaining-- {
 		var res prepareResult
@@ -513,13 +560,27 @@ func (p *Proposer) sendPrepare(ctx context.Context, peers []PeerClient, key stri
 			errCount++
 		}
 		if len(promises)+remaining-1 < required {
-			return promises, rejections, errCount
+			if !confirmReachable || len(rejections) == 0 {
+				return promises, rejections, errCount
+			}
+			responded := len(promises) + len(rejections)
+			if responded >= required || responded+remaining-1 < required {
+				return promises, rejections, errCount
+			}
+			if graceTimer == nil && remaining > 1 {
+				graceTimer = time.NewTimer(contentionReachGraceTimeout)
+				graceC = graceTimer.C
+			}
 		}
 	}
 	return promises, rejections, errCount
 }
 
 func (p *Proposer) sendAccept(ctx context.Context, peers []PeerClient, key string, id *paxosv1.ProposalID, value []byte, nonce string, required int) ([]*paxosv1.AcceptedResponse, []*paxosv1.AcceptedResponse, int) {
+	return p.sendAcceptWithReachability(ctx, peers, key, id, value, nonce, required, false)
+}
+
+func (p *Proposer) sendAcceptWithReachability(ctx context.Context, peers []PeerClient, key string, id *paxosv1.ProposalID, value []byte, nonce string, required int, confirmReachable bool) ([]*paxosv1.AcceptedResponse, []*paxosv1.AcceptedResponse, int) {
 	if ctx.Err() != nil {
 		return nil, nil, 0
 	}
@@ -573,7 +634,10 @@ func (p *Proposer) sendAccept(ctx context.Context, peers []PeerClient, key strin
 	if deferSelfAccept {
 		maxPossible++
 	}
-	if maxPossible < required {
+	if !confirmReachable && maxPossible < required {
+		return accepts, rejections, errCount
+	}
+	if confirmReachable && maxPossible+len(rejections) < required {
 		return accepts, rejections, errCount
 	}
 
@@ -597,6 +661,18 @@ func (p *Proposer) sendAccept(ctx context.Context, peers []PeerClient, key strin
 		}(peer)
 	}
 
+	var graceTimer *time.Timer
+	var graceC <-chan time.Time
+	defer func() {
+		if graceTimer != nil {
+			graceTimer.Stop()
+		}
+	}()
+	if confirmReachable && len(rejections) > 0 && maxPossible < required {
+		graceTimer = time.NewTimer(contentionReachGraceTimeout)
+		graceC = graceTimer.C
+	}
+
 	drained := false
 	defer func() {
 		if drained {
@@ -605,49 +681,72 @@ func (p *Proposer) sendAccept(ctx context.Context, peers []PeerClient, key strin
 	}()
 
 	for remaining := len(peers); remaining > 0; remaining-- {
+		var res acceptResult
 		select {
-		case res := <-ch:
-			if res.err == nil && res.resp != nil {
-				if res.resp.Accepted {
-					accepts = append(accepts, res.resp)
-					if deferSelfAccept && !selfAttempted && len(accepts)+1 >= required {
-						acceptSelf(rpcCtx)
-					}
-					if len(accepts) >= required {
-						left := remaining - 1
-						if left == 0 {
-							drained = true
-						} else {
-							go func(n int) {
-								defer cancel()
-								for i := 0; i < n; i++ {
-									select {
-									case <-ch:
-									case <-rpcCtx.Done():
-										return
-									}
-								}
-							}(left)
-						}
-						return accepts, rejections, errCount
-					}
-				} else {
-					rejections = append(rejections, res.resp)
-				}
-			} else {
-				errCount++
-			}
-			remPossible := len(accepts) + remaining - 1
-			if deferSelfAccept && !selfAttempted {
-				remPossible++
-			}
-			if remPossible < required {
+		case res = <-ch:
+		default:
+			select {
+			case res = <-ch:
+			case <-graceC:
+				drained = true
+				return accepts, rejections, errCount
+			case <-rpcCtx.Done():
 				drained = true
 				return accepts, rejections, errCount
 			}
-		case <-rpcCtx.Done():
-			drained = true
-			return accepts, rejections, errCount
+		}
+		if res.err == nil && res.resp != nil {
+			if res.resp.Accepted {
+				accepts = append(accepts, res.resp)
+				if deferSelfAccept && !selfAttempted && len(accepts)+1 >= required {
+					acceptSelf(rpcCtx)
+				}
+				if len(accepts) >= required {
+					left := remaining - 1
+					if left == 0 {
+						drained = true
+					} else {
+						go func(n int) {
+							defer cancel()
+							for i := 0; i < n; i++ {
+								select {
+								case <-ch:
+								case <-rpcCtx.Done():
+									return
+								}
+							}
+						}(left)
+					}
+					return accepts, rejections, errCount
+				}
+			} else {
+				rejections = append(rejections, res.resp)
+			}
+		} else {
+			errCount++
+		}
+		remPossible := len(accepts) + remaining - 1
+		if deferSelfAccept && !selfAttempted {
+			remPossible++
+		}
+		if remPossible < required {
+			if !confirmReachable || len(rejections) == 0 {
+				drained = true
+				return accepts, rejections, errCount
+			}
+			responded := len(accepts) + len(rejections)
+			maxReachable := responded + remaining - 1
+			if deferSelfAccept && !selfAttempted {
+				maxReachable++
+			}
+			if responded >= required || maxReachable < required {
+				drained = true
+				return accepts, rejections, errCount
+			}
+			if graceTimer == nil && remaining > 1 {
+				graceTimer = time.NewTimer(contentionReachGraceTimeout)
+				graceC = graceTimer.C
+			}
 		}
 	}
 	drained = true

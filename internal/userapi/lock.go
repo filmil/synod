@@ -6,11 +6,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
 	"time"
 
+	"github.com/filmil/synod/internal/backoff"
 	"github.com/filmil/synod/internal/constants"
 	"github.com/filmil/synod/internal/paxos"
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
@@ -45,12 +47,39 @@ func extractLockPaths(keyPath string, includeSelf bool) []string {
 	return lockPaths
 }
 
+const maxReadLockContentionAttempts = 3
+
 func (a *UserAPI) readLockValue(ctx context.Context, lockPath string) ([]byte, error) {
-	resp, err := a.Read(ctx, lockPath, paxosv1.ReadQuorum_READ_QUORUM_MAJORITY)
+	bo := &backoff.Backoff{
+		InitialInterval: 100 * time.Millisecond,
+		MaxInterval:     400 * time.Millisecond,
+		Multiplier:      2.0,
+		Jitter:          0.5,
+	}
+	var attempts int
+	var val []byte
+	err := bo.Retry(ctx, "readLockValue", func() error {
+		attempts++
+		resp, err := a.Read(ctx, lockPath, paxosv1.ReadQuorum_READ_QUORUM_MAJORITY)
+		if err == nil {
+			val = resp.GetValue()
+			return nil
+		}
+		if errors.Is(err, paxos.ErrResolveSlotContention) {
+			if ctx.Err() != nil {
+				return backoff.Permanent(ctx.Err())
+			}
+			if attempts >= maxReadLockContentionAttempts {
+				return backoff.Permanent(err)
+			}
+			return err
+		}
+		return backoff.Permanent(err)
+	})
 	if err != nil {
 		return nil, err
 	}
-	return resp.GetValue(), nil
+	return val, nil
 }
 
 func validateLockDuration(durationMs int64) (time.Duration, error) {
