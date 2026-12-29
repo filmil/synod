@@ -5,8 +5,13 @@ package jepsen
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"net"
 	"os"
 	"os/exec"
@@ -24,7 +29,9 @@ import (
 	"github.com/filmil/synod/internal/state"
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 // resolveAgentBinary locates the compiled //cmd/agent binary in Bazel runfiles.
@@ -1019,7 +1026,7 @@ func TestJepsen_AgentSubprocessMTLSJoinAndBootstrapEndpoints(t *testing.T) {
 	defer func() { _ = cmd2.Process.Kill(); _ = cmd2.Wait() }()
 
 	// Dial agent 1 over TLS 1.3 mTLS and wait up to 8s for `/_internal/peers` to list BOTH nodes with non-empty grpc_addr!
-	pCli, err := server.NewPaxosClientWithTLS("probe", addr1, mtls.ClientTLS)
+	pCli, err := server.NewBootstrapPaxosClientWithTLS(addr1, mtls.ClientTLS)
 	if err != nil {
 		t.Fatalf("dial probe client: %v", err)
 	}
@@ -1654,6 +1661,177 @@ func TestJepsen_ConcurrentDynamicMembershipAndAsymmetricPingSafety(t *testing.T)
 		}
 		if _, ok := members[idB.AgentID()]; !ok {
 			t.Fatalf("concurrent admission lost join-b")
+		}
+	})
+}
+
+// TestJepsen_TamperedAndSpoofedAuthSignaturesRejected verifies that Synod gRPC
+// servers enforce cryptographic RPC authentication across unary requests,
+// consensus Prepare/Accept messages, known-member certificate pinning, and
+// streaming Watch requests.
+func TestJepsen_TamperedAndSpoofedAuthSignaturesRejected(t *testing.T) {
+	c := NewJepsenCluster(t, ClusterOptions{
+		NumNodes:     3,
+		EnableMTLS:   false,
+		SyncInterval: 0,
+	})
+	conn, err := grpc.NewClient(c.Nodes[0].RealGRPCAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial node 0: %v", err)
+	}
+	defer conn.Close()
+	uCli := paxosv1.NewUserServiceClient(conn)
+	pCli := paxosv1.NewPaxosServiceClient(conn)
+
+	t.Run("TamperedCompareAndWrite", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		req := &paxosv1.CompareAndWriteRequest{
+			Key:      "/jepsen/auth/tampered",
+			OldValue: nil,
+			NewValue: []byte("legit"),
+			Quorum:   paxosv1.WriteQuorum_WRITE_QUORUM_MAJORITY,
+		}
+		c.Nodes[1].Ident.Authenticate(req)
+		req.NewValue = []byte("tampered")
+		resp, err := uCli.CompareAndWrite(ctx, req)
+		if status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("AUTH BYPASS: tampered CompareAndWrite code=%v resp=%+v err=%v", status.Code(err), resp, err)
+		}
+		for i, n := range c.Nodes {
+			if val, _, ver, _, _ := n.Store.GetKVEntry("/jepsen/auth/tampered"); ver != 0 || len(val) != 0 {
+				t.Fatalf("node %d committed tampered key: val=%q ver=%d", i, string(val), ver)
+			}
+		}
+	})
+
+	t.Run("SpoofedVoluntaryRemovalAccept", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		raw, _, ver, _, err := c.Nodes[0].Store.GetKVEntry(constants.PeersKey)
+		if err != nil || len(raw) == 0 {
+			t.Fatalf("read peers: ver=%d err=%v", ver, err)
+		}
+		var peers map[string]state.PeerInfo
+		if err := json.Unmarshal(raw, &peers); err != nil {
+			t.Fatalf("unmarshal peers: %v", err)
+		}
+		delete(peers, c.Nodes[1].ID)
+		withoutNode1, err := json.Marshal(peers)
+		if err != nil {
+			t.Fatalf("marshal peers: %v", err)
+		}
+		rogue, err := identity.Generate("rogue-attacker")
+		if err != nil {
+			t.Fatalf("generate rogue identity: %v", err)
+		}
+		req := &paxosv1.AcceptRequest{
+			AgentId:    c.Nodes[1].ID,
+			ProposalId: &paxosv1.ProposalID{Number: 100, AgentId: c.Nodes[1].ID},
+			Key:        fmt.Sprintf("%s@%d", constants.PeersKey, ver+1),
+			Value:      withoutNode1,
+			Nonce:      "spoof-1",
+		}
+		rogue.Authenticate(req)
+		resp, err := pCli.Accept(ctx, req)
+		if status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("AUTH BYPASS: spoofed self-removal Accept code=%v resp=%+v err=%v", status.Code(err), resp, err)
+		}
+		nonMemberPrep := &paxosv1.PrepareRequest{
+			AgentId:    rogue.AgentID(),
+			ProposalId: &paxosv1.ProposalID{Number: 200, AgentId: rogue.AgentID()},
+			Key:        "/jepsen/auth/nonmember@1",
+			Nonce:      "nonmember-prep",
+		}
+		rogue.Authenticate(nonMemberPrep)
+		if pResp, err := pCli.Prepare(ctx, nonMemberPrep); status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("AUTH BYPASS: non-member self-signed Prepare code=%v resp=%+v err=%v", status.Code(err), pResp, err)
+		}
+		nonMemberAcc := &paxosv1.AcceptRequest{
+			AgentId:    rogue.AgentID(),
+			ProposalId: &paxosv1.ProposalID{Number: 200, AgentId: rogue.AgentID()},
+			Key:        "/jepsen/auth/nonmember@1",
+			Value:      []byte("poison"),
+			Nonce:      "nonmember-acc",
+		}
+		rogue.Authenticate(nonMemberAcc)
+		if aResp, err := pCli.Accept(ctx, nonMemberAcc); status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("AUTH BYPASS: non-member self-signed Accept code=%v resp=%+v err=%v", status.Code(err), aResp, err)
+		}
+		members, err := c.Nodes[0].Store.GetMembers()
+		if err != nil {
+			t.Fatalf("GetMembers: %v", err)
+		}
+		if _, ok := members[c.Nodes[1].ID]; !ok {
+			t.Fatalf("node 1 missing from membership after spoofed removal")
+		}
+	})
+
+	t.Run("UnsignedConsensusPrepareAndAccept", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		prepResp, err := pCli.Prepare(ctx, &paxosv1.PrepareRequest{
+			AgentId:    c.Nodes[1].ID,
+			ProposalId: &paxosv1.ProposalID{Number: 10, AgentId: c.Nodes[1].ID},
+			Key:        "/jepsen/auth/unsigned@1",
+			Nonce:      "unsigned-prep",
+		})
+		if status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("AUTH BYPASS: unsigned Prepare code=%v resp=%+v err=%v", status.Code(err), prepResp, err)
+		}
+		accResp, err := pCli.Accept(ctx, &paxosv1.AcceptRequest{
+			AgentId:    c.Nodes[1].ID,
+			ProposalId: &paxosv1.ProposalID{Number: 10, AgentId: c.Nodes[1].ID},
+			Key:        "/jepsen/auth/unsigned@1",
+			Value:      []byte("evil"),
+			Nonce:      "unsigned-acc",
+		})
+		if status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("AUTH BYPASS: unsigned Accept code=%v resp=%+v err=%v", status.Code(err), accResp, err)
+		}
+	})
+
+	t.Run("KnownMemberCertificateMismatchAndTamperedWatchStream", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		priv, ok := c.Nodes[1].Ident.PrivateKey.(*ecdsa.PrivateKey)
+		if !ok {
+			t.Fatalf("expected *ecdsa.PrivateKey on node 1, got %T", c.Nodes[1].Ident.PrivateKey)
+		}
+		altTmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(7777777),
+			Subject:      pkix.Name{CommonName: "node-1-alt"},
+			NotBefore:    time.Now().Add(-time.Minute),
+			NotAfter:     time.Now().Add(time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+		}
+		altDER, err := x509.CreateCertificate(rand.Reader, altTmpl, altTmpl, &priv.PublicKey, priv)
+		if err != nil {
+			t.Fatalf("CreateCertificate alt: %v", err)
+		}
+		altCert, err := x509.ParseCertificate(altDER)
+		if err != nil {
+			t.Fatalf("ParseCertificate alt: %v", err)
+		}
+		altIdent := &identity.Identity{Certificate: altCert, PrivateKey: priv}
+		pingReq := &paxosv1.PingRequest{
+			AgentId: c.Nodes[1].ID,
+			Nonce:   "alt-cert-ping",
+		}
+		altIdent.Authenticate(pingReq)
+		if _, err := pCli.Ping(ctx, pingReq); status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("cert mismatch Ping code=%v, want PermissionDenied (err=%v)", status.Code(err), err)
+		}
+
+		watchReq := &paxosv1.WatchRequest{Prefix: "/jepsen/auth/"}
+		c.Nodes[1].Ident.Authenticate(watchReq)
+		watchReq.Prefix = "/jepsen/auth/tampered/"
+		stream, err := uCli.Watch(ctx, watchReq)
+		if err == nil {
+			_, err = stream.Recv()
+		}
+		if status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("tampered Watch stream code=%v, want Unauthenticated (err=%v)", status.Code(err), err)
 		}
 	})
 }

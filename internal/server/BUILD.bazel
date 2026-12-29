@@ -48,6 +48,7 @@ go_test(
     ],
     embed = [":server"],
     deps = [
+        "//internal/constants",
         "//internal/paxos",
         "//internal/state",
         "@org_golang_google_grpc//codes",

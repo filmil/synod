@@ -3,7 +3,13 @@
 package identity
 
 import (
+	"bytes"
+	"fmt"
+	"sync"
 	"testing"
+
+	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestGenerate(t *testing.T) {
@@ -84,5 +90,188 @@ func TestUnmarshalCertificate_Errors(t *testing.T) {
 				t.Error("UnmarshalCertificate() expected error, got nil")
 			}
 		})
+	}
+}
+
+func TestVerifyAuthenticatedSender(t *testing.T) {
+	if verified, signer, der, err := VerifyAuthenticatedSender(nil); verified || signer != "" || der != nil || err != nil {
+		t.Fatalf("nil msg = (%v, %q, %d, %v), want (false, \"\", nil, nil)", verified, signer, len(der), err)
+	}
+
+	unsigned := &paxosv1.PingRequest{AgentId: "unauth", Nonce: "n0"}
+	if verified, signer, der, err := VerifyAuthenticatedSender(unsigned); verified || signer != "" || der != nil || err != nil {
+		t.Fatalf("unsigned msg = (%v, %q, %d, %v), want (false, \"\", nil, nil)", verified, signer, len(der), err)
+	}
+
+	alice, err := Generate("alice")
+	if err != nil {
+		t.Fatalf("Generate alice: %v", err)
+	}
+	bob, err := Generate("bob")
+	if err != nil {
+		t.Fatalf("Generate bob: %v", err)
+	}
+
+	derReq := &paxosv1.PingRequest{AgentId: alice.AgentID(), Nonce: "n1"}
+	alice.Authenticate(derReq)
+	if verified, signer, der, err := VerifyAuthenticatedSender(derReq); err != nil || !verified || signer != alice.AgentID() || !bytes.Equal(der, alice.Certificate.Raw) {
+		t.Fatalf("DER auth = (%v, %q, %d, %v), want alice", verified, signer, len(der), err)
+	}
+
+	pemReq := &paxosv1.PingRequest{AgentId: alice.AgentID(), Nonce: "n2"}
+	alice.Authenticate(pemReq)
+	pemReq.Auth.Certificate = MarshalCertificate(alice.Certificate)
+	if verified, signer, der, err := VerifyAuthenticatedSender(pemReq); err != nil || !verified || signer != alice.AgentID() || !bytes.Equal(der, alice.Certificate.Raw) {
+		t.Fatalf("PEM auth = (%v, %q, %d, %v), want canonical DER for alice", verified, signer, len(der), err)
+	}
+
+	tampered := &paxosv1.CompareAndWriteRequest{Key: "/k", NewValue: []byte("orig")}
+	alice.Authenticate(tampered)
+	tampered.NewValue = []byte("evil")
+	if verified, signer, der, err := VerifyAuthenticatedSender(tampered); err == nil || verified || signer != "" || der != nil {
+		t.Fatalf("tampered msg expected error, got (%v, %q, %d, %v)", verified, signer, len(der), err)
+	}
+
+	spoofed := &paxosv1.AcceptRequest{AgentId: bob.AgentID(), Key: "/k@1"}
+	alice.Authenticate(spoofed)
+	if verified, signer, der, err := VerifyAuthenticatedSender(spoofed); err == nil || verified || signer != "" || der != nil {
+		t.Fatalf("spoofed agent_id expected error, got (%v, %q, %d, %v)", verified, signer, len(der), err)
+	}
+
+	emptySig := &paxosv1.PingRequest{AgentId: alice.AgentID(), Nonce: "n3"}
+	alice.Authenticate(emptySig)
+	emptySig.Auth.Signature = nil
+	if verified, signer, der, err := VerifyAuthenticatedSender(emptySig); err == nil || verified || signer != "" || der != nil || err.Error() != "empty signature in auth field" {
+		t.Fatalf("empty signature = (%v, %q, %d, %v), want error \"empty signature in auth field\"", verified, signer, len(der), err)
+	}
+
+	emptyCert := &paxosv1.PingRequest{Auth: &paxosv1.Authentication{Signature: []byte{1}}}
+	if verified, signer, der, err := VerifyAuthenticatedSender(emptyCert); err == nil || verified || signer != "" || der != nil || err.Error() != "empty certificate in auth field" {
+		t.Fatalf("empty cert = (%v, %q, %d, %v), want error \"empty certificate in auth field\"", verified, signer, len(der), err)
+	}
+
+	corruptCert := &paxosv1.PingRequest{Auth: &paxosv1.Authentication{Certificate: []byte("not-a-cert"), Signature: []byte{1}}}
+	if verified, signer, der, err := VerifyAuthenticatedSender(corruptCert); err == nil || verified || signer != "" || der != nil {
+		t.Fatalf("corrupt cert expected error, got (%v, %q, %d, %v)", verified, signer, len(der), err)
+	}
+
+	var typedNil *paxosv1.PingRequest
+	if verified, signer, der, err := VerifyAuthenticatedSender(typedNil); verified || signer != "" || der != nil || err != nil {
+		t.Fatalf("typed-nil msg = (%v, %q, %d, %v), want (false, \"\", nil, nil)", verified, signer, len(der), err)
+	}
+	if _, _, err := alice.SignMessage(typedNil); err == nil {
+		t.Fatalf("expected SignMessage(typedNil) to return error")
+	}
+	if err := VerifyMessage(alice.Certificate, typedNil, []byte{1}); err == nil {
+		t.Fatalf("expected VerifyMessage(typedNil) to return error")
+	}
+	alice.Authenticate(typedNil) // must not panic
+
+	emptyAgent := &paxosv1.PingRequest{Nonce: "n4"}
+	alice.Authenticate(emptyAgent)
+	if verified, signer, _, err := VerifyAuthenticatedSender(emptyAgent); err != nil || !verified || signer != alice.AgentID() {
+		t.Fatalf("empty agent_id = (%v, %q, %v), want (true, alice, nil)", verified, signer, err)
+	}
+
+	nestedMismatch := &paxosv1.AcceptRequest{
+		AgentId:    alice.AgentID(),
+		ProposalId: &paxosv1.ProposalID{Number: 1, AgentId: bob.AgentID()},
+		Key:        "/k@1",
+	}
+	alice.Authenticate(nestedMismatch)
+	if verified, signer, _, err := VerifyAuthenticatedSender(nestedMismatch); err != nil || !verified || signer != alice.AgentID() {
+		t.Fatalf("nested proposal_id.agent_id is documented as caller-checked; got (%v, %q, %v)", verified, signer, err)
+	}
+}
+
+func TestSignAndVerifyDeterministicMapFieldsAndConcurrentSafety(t *testing.T) {
+	alice, err := Generate("alice")
+	if err != nil {
+		t.Fatalf("Generate alice: %v", err)
+	}
+
+	keys := make(map[string]uint64, 12)
+	for i := 0; i < 12; i++ {
+		keys[fmt.Sprintf("/jepsen/map/key-%02d", i)] = uint64(i + 1)
+	}
+	syncResp := &paxosv1.SyncResponse{
+		AgentId: alice.AgentID(),
+		Keys:    keys,
+	}
+	alice.Authenticate(syncResp)
+	origSig := append([]byte(nil), syncResp.GetAuth().GetSignature()...)
+	origCert := append([]byte(nil), syncResp.GetAuth().GetCertificate()...)
+	if len(origSig) == 0 || len(origCert) == 0 {
+		t.Fatalf("expected non-empty auth signature and certificate on SyncResponse")
+	}
+
+	wireSync, err := proto.Marshal(syncResp)
+	if err != nil {
+		t.Fatalf("marshal SyncResponse: %v", err)
+	}
+	for iter := 0; iter < 100; iter++ {
+		var rt paxosv1.SyncResponse
+		if err := proto.Unmarshal(wireSync, &rt); err != nil {
+			t.Fatalf("unmarshal SyncResponse iter %d: %v", iter, err)
+		}
+		if verified, signer, _, err := VerifyAuthenticatedSender(&rt); err != nil || !verified || signer != alice.AgentID() {
+			t.Fatalf("SyncResponse verify iter %d = (%v, %q, %v), want (true, %q, nil)", iter, verified, signer, err, alice.AgentID())
+		}
+	}
+
+	endpoints := make(map[string]*paxosv1.EndpointInfo, 6)
+	for i := 0; i < 6; i++ {
+		endpoints[fmt.Sprintf("peer-%02d", i)] = &paxosv1.EndpointInfo{
+			HostPort: fmt.Sprintf("127.0.0.1:%d", 50000+i),
+			HttpUrl:  fmt.Sprintf("http://127.0.0.1:%d", 18080+i),
+		}
+	}
+	epResp := &paxosv1.GetPeerEndpointsResponse{
+		Endpoints: endpoints,
+	}
+	alice.Authenticate(epResp)
+	wireEP, err := proto.Marshal(epResp)
+	if err != nil {
+		t.Fatalf("marshal GetPeerEndpointsResponse: %v", err)
+	}
+	for iter := 0; iter < 100; iter++ {
+		var rt paxosv1.GetPeerEndpointsResponse
+		if err := proto.Unmarshal(wireEP, &rt); err != nil {
+			t.Fatalf("unmarshal GetPeerEndpointsResponse iter %d: %v", iter, err)
+		}
+		if verified, signer, _, err := VerifyAuthenticatedSender(&rt); err != nil || !verified || signer != alice.AgentID() {
+			t.Fatalf("GetPeerEndpointsResponse verify iter %d = (%v, %q, %v), want (true, %q, nil)", iter, verified, signer, err, alice.AgentID())
+		}
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8*50)
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				verified, signer, _, err := VerifyAuthenticatedSender(syncResp)
+				if err != nil || !verified || signer != alice.AgentID() {
+					errCh <- fmt.Errorf("concurrent verify = (%v, %q, %v), want (true, %q, nil)", verified, signer, err, alice.AgentID())
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Fatal(e)
+	}
+	if !bytes.Equal(syncResp.GetAuth().GetSignature(), origSig) || !bytes.Equal(syncResp.GetAuth().GetCertificate(), origCert) {
+		t.Fatalf("expected shared SyncResponse auth field to remain intact after concurrent verification")
+	}
+
+	if _, _, err := (*Identity)(nil).SignMessage(syncResp); err == nil {
+		t.Fatalf("expected nil Identity SignMessage to return error")
+	}
+	if err := VerifyMessage(nil, syncResp, origSig); err == nil {
+		t.Fatalf("expected VerifyMessage with nil cert to return error")
 	}
 }

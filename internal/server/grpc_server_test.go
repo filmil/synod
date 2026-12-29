@@ -3,6 +3,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -10,6 +11,8 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
+	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -19,13 +22,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/filmil/synod/internal/constants"
 	"github.com/filmil/synod/internal/identity"
 	"github.com/filmil/synod/internal/paxos"
 	"github.com/filmil/synod/internal/state"
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 func setupTestGRPCServer(t *testing.T) (string, *state.Store, *paxos.Acceptor, *paxos.Cell, func()) {
@@ -48,7 +55,7 @@ func setupTestGRPCServer(t *testing.T) (string, *state.Store, *paxos.Acceptor, *
 
 	acceptor := paxos.NewAcceptor(agentID, ident, store)
 	factory := func(agentID, addr string) (paxos.PeerClient, error) {
-		return nil, nil
+		return nil, errors.New("no peer factory in unit test")
 	}
 	cell := paxos.NewCell(agentID, store, ident, acceptor, factory, "localhost:50051", "http://localhost:8081")
 
@@ -337,7 +344,7 @@ func TestRunGRPCServerWithTLS13MTLS(t *testing.T) {
 	defer cancel()
 	go RunGRPCServerWithOptions(ctx, lis, srv, grpc.Creds(credentials.NewTLS(srvTLS)))
 
-	pc, err := NewPaxosClientWithTLS("peer", lis.Addr().String(), cliTLS)
+	pc, err := NewPaxosClientWithTLS(agentID, lis.Addr().String(), cliTLS)
 	if err != nil {
 		t.Fatalf("NewPaxosClientWithTLS: %v", err)
 	}
@@ -417,7 +424,7 @@ func TestNewPaxosClient_BoundedReconnectBackoff(t *testing.T) {
 		}
 	}()
 
-	pc, err := NewPaxosClient("peer", proxyLis.Addr().String())
+	pc, err := NewPaxosClient(agentID, proxyLis.Addr().String())
 	if err != nil {
 		t.Fatalf("NewPaxosClient: %v", err)
 	}
@@ -488,7 +495,7 @@ func TestRunGRPCServer_DrainsInFlightHandlerBeforeReturn(t *testing.T) {
 		srvErrCh <- RunGRPCServer(ctx, lis, srv)
 	}()
 
-	pc, err := NewPaxosClient("peer", lis.Addr().String())
+	pc, err := NewPaxosClient(agentID, lis.Addr().String())
 	if err != nil {
 		cancel()
 		<-srvErrCh
@@ -553,4 +560,582 @@ func TestRunGRPCServer_ListenerCloseDrainsCleanly(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatalf("RunGRPCServer did not exit promptly after listener closed")
 	}
+}
+
+func TestPaxosServer_AuthEnforcementAndClientVerification(t *testing.T) {
+	type authEnv struct {
+		agentID  string
+		ident    *identity.Identity
+		store    *state.Store
+		acceptor *paxos.Acceptor
+		cell     *paxos.Cell
+		srv      *PaxosServer
+		addr     string
+		conn     *grpc.ClientConn
+		uCli     paxosv1.UserServiceClient
+		pCli     paxosv1.PaxosServiceClient
+	}
+	newEnv := func(t *testing.T, withIdent bool, peerFactory paxos.PeerFactory) *authEnv {
+		t.Helper()
+		dir := t.TempDir()
+		store, err := state.NewStore(dir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		agentID, _, err := store.InitializeAgentID("")
+		if err != nil {
+			store.Close()
+			t.Fatalf("InitializeAgentID: %v", err)
+		}
+		var ident *identity.Identity
+		if withIdent {
+			ident, err = store.GetIdentity("")
+			if err != nil {
+				store.Close()
+				t.Fatalf("GetIdentity: %v", err)
+			}
+		}
+		if peerFactory == nil {
+			peerFactory = func(id, addr string) (paxos.PeerClient, error) {
+				return nil, errors.New("no peer factory in unit test")
+			}
+		}
+		acc := paxos.NewAcceptor(agentID, ident, store)
+		cell := paxos.NewCell(agentID, store, ident, acc, peerFactory, "127.0.0.1:0", "http://127.0.0.1:0")
+		srv := NewPaxosServer(agentID, ident, store, acc, cell)
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			store.Close()
+			t.Fatalf("listen: %v", err)
+		}
+		runCtx, runCancel := context.WithCancel(context.Background())
+		srvErrCh := make(chan error, 1)
+		go func() {
+			srvErrCh <- RunGRPCServer(runCtx, lis, srv)
+		}()
+		conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			runCancel()
+			_ = lis.Close()
+			<-srvErrCh
+			store.Close()
+			t.Fatalf("grpc.NewClient: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = conn.Close()
+			runCancel()
+			_ = lis.Close()
+			<-srvErrCh
+			_ = store.Close()
+		})
+		return &authEnv{
+			agentID:  agentID,
+			ident:    ident,
+			store:    store,
+			acceptor: acc,
+			cell:     cell,
+			srv:      srv,
+			addr:     lis.Addr().String(),
+			conn:     conn,
+			uCli:     paxosv1.NewUserServiceClient(conn),
+			pCli:     paxosv1.NewPaxosServiceClient(conn),
+		}
+	}
+	mustGen := func(t *testing.T, cn string) *identity.Identity {
+		t.Helper()
+		id, err := identity.Generate(cn)
+		if err != nil {
+			t.Fatalf("identity.Generate(%s): %v", cn, err)
+		}
+		return id
+	}
+	mustAltCert := func(t *testing.T, base *identity.Identity, serial int64) *identity.Identity {
+		t.Helper()
+		priv := base.PrivateKey.(*ecdsa.PrivateKey)
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(serial),
+			Subject:      pkix.Name{CommonName: "alt-cert"},
+			NotBefore:    time.Now().Add(-time.Minute),
+			NotAfter:     time.Now().Add(time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+		if err != nil {
+			t.Fatalf("CreateCertificate: %v", err)
+		}
+		cert, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatalf("ParseCertificate: %v", err)
+		}
+		return &identity.Identity{Certificate: cert, PrivateKey: priv}
+	}
+
+	t.Run("TamperedUnsignedSpoofedAndNonMemberConsensus", func(t *testing.T) {
+		env := newEnv(t, true, nil)
+		peer := mustGen(t, "peer-1")
+		rogue := mustGen(t, "rogue")
+		if err := env.store.AddMember(peer.AgentID(), state.PeerInfo{
+			ShortName:   "peer-1",
+			GRPCAddr:    "127.0.0.1:59991",
+			Certificate: peer.Certificate.Raw,
+		}); err != nil {
+			t.Fatalf("AddMember: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		tampered := &paxosv1.CompareAndWriteRequest{Key: "/auth/t", NewValue: []byte("good")}
+		peer.Authenticate(tampered)
+		tampered.NewValue = []byte("evil")
+		if _, err := env.uCli.CompareAndWrite(ctx, tampered); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("tampered CompareAndWrite code = %v, want Unauthenticated", status.Code(err))
+		}
+
+		if _, err := env.pCli.Prepare(ctx, &paxosv1.PrepareRequest{
+			AgentId: peer.AgentID(), Key: "/auth/u@1",
+			ProposalId: &paxosv1.ProposalID{Number: 1, AgentId: peer.AgentID()},
+		}); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("unsigned Prepare code = %v, want Unauthenticated", status.Code(err))
+		}
+		if _, err := env.pCli.Accept(ctx, &paxosv1.AcceptRequest{
+			AgentId: peer.AgentID(), Key: "/auth/u@1",
+			ProposalId: &paxosv1.ProposalID{Number: 1, AgentId: peer.AgentID()}, Value: []byte("v"),
+		}); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("unsigned Accept code = %v, want Unauthenticated", status.Code(err))
+		}
+
+		emptyPrep := &paxosv1.PrepareRequest{Key: "/auth/ep@1", ProposalId: &paxosv1.ProposalID{Number: 1, AgentId: peer.AgentID()}}
+		peer.Authenticate(emptyPrep)
+		if _, err := env.pCli.Prepare(ctx, emptyPrep); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("empty AgentId Prepare code = %v, want Unauthenticated", status.Code(err))
+		}
+		nilPropPrep := &paxosv1.PrepareRequest{AgentId: peer.AgentID(), Key: "/auth/np@1"}
+		peer.Authenticate(nilPropPrep)
+		if _, err := env.pCli.Prepare(ctx, nilPropPrep); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("nil ProposalId Prepare code = %v, want Unauthenticated", status.Code(err))
+		}
+		mismatchPropPrep := &paxosv1.PrepareRequest{AgentId: peer.AgentID(), Key: "/auth/mp@1", ProposalId: &paxosv1.ProposalID{Number: 1, AgentId: rogue.AgentID()}}
+		peer.Authenticate(mismatchPropPrep)
+		if _, err := env.pCli.Prepare(ctx, mismatchPropPrep); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("mismatched ProposalId.AgentId Prepare code = %v, want Unauthenticated", status.Code(err))
+		}
+		spoofedPrep := &paxosv1.PrepareRequest{AgentId: peer.AgentID(), Key: "/auth/sp@1", ProposalId: &paxosv1.ProposalID{Number: 1, AgentId: peer.AgentID()}}
+		rogue.Authenticate(spoofedPrep)
+		if _, err := env.pCli.Prepare(ctx, spoofedPrep); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("spoofed Prepare code = %v, want Unauthenticated", status.Code(err))
+		}
+
+		emptyAcc := &paxosv1.AcceptRequest{Key: "/auth/e@1", ProposalId: &paxosv1.ProposalID{Number: 1, AgentId: peer.AgentID()}, Value: []byte("v")}
+		peer.Authenticate(emptyAcc)
+		if _, err := env.pCli.Accept(ctx, emptyAcc); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("empty AgentId Accept code = %v, want Unauthenticated", status.Code(err))
+		}
+		nilPropAcc := &paxosv1.AcceptRequest{AgentId: peer.AgentID(), Key: "/auth/na@1", Value: []byte("v")}
+		peer.Authenticate(nilPropAcc)
+		if _, err := env.pCli.Accept(ctx, nilPropAcc); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("nil ProposalId Accept code = %v, want Unauthenticated", status.Code(err))
+		}
+		mismatchPropAcc := &paxosv1.AcceptRequest{AgentId: peer.AgentID(), Key: "/auth/m@1", ProposalId: &paxosv1.ProposalID{Number: 1, AgentId: rogue.AgentID()}, Value: []byte("v")}
+		peer.Authenticate(mismatchPropAcc)
+		if _, err := env.pCli.Accept(ctx, mismatchPropAcc); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("mismatched ProposalId.AgentId Accept code = %v, want Unauthenticated", status.Code(err))
+		}
+		spoofedAcc := &paxosv1.AcceptRequest{AgentId: peer.AgentID(), Key: "/auth/s@1", ProposalId: &paxosv1.ProposalID{Number: 1, AgentId: peer.AgentID()}, Value: []byte("v")}
+		rogue.Authenticate(spoofedAcc)
+		if _, err := env.pCli.Accept(ctx, spoofedAcc); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("spoofed Accept code = %v, want Unauthenticated", status.Code(err))
+		}
+
+		nmPrep := &paxosv1.PrepareRequest{AgentId: rogue.AgentID(), Key: "/auth/nm@1", ProposalId: &paxosv1.ProposalID{Number: 1, AgentId: rogue.AgentID()}}
+		rogue.Authenticate(nmPrep)
+		if _, err := env.pCli.Prepare(ctx, nmPrep); status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("non-member Prepare code = %v, want PermissionDenied", status.Code(err))
+		}
+		nmAcc := &paxosv1.AcceptRequest{AgentId: rogue.AgentID(), Key: "/auth/nm@1", ProposalId: &paxosv1.ProposalID{Number: 1, AgentId: rogue.AgentID()}, Value: []byte("evil")}
+		rogue.Authenticate(nmAcc)
+		if _, err := env.pCli.Accept(ctx, nmAcc); status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("non-member Accept code = %v, want PermissionDenied", status.Code(err))
+		}
+	})
+
+	t.Run("CertificatePinningLocalPEMAndWatchStream", func(t *testing.T) {
+		env := newEnv(t, true, nil)
+		peerPEM := mustGen(t, "peer-pem")
+		if err := env.store.AddMember(peerPEM.AgentID(), state.PeerInfo{
+			ShortName:   "peer-pem",
+			GRPCAddr:    "127.0.0.1:59991",
+			Certificate: identity.MarshalCertificate(peerPEM.Certificate),
+		}); err != nil {
+			t.Fatalf("AddMember PEM peer: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		// Valid DER request matches PEM-stored known certificate.
+		okPing := &paxosv1.PingRequest{AgentId: peerPEM.AgentID(), Nonce: "ok"}
+		peerPEM.Authenticate(okPing)
+		if _, err := env.pCli.Ping(ctx, okPing); err != nil {
+			t.Fatalf("matching DER Ping against PEM-pinned member failed: %v", err)
+		}
+
+		// Alternate cert with same key fails PermissionDenied on Ping and Watch.
+		altPeer := mustAltCert(t, peerPEM, 1001)
+		badPing := &paxosv1.PingRequest{AgentId: peerPEM.AgentID(), Nonce: "bad"}
+		altPeer.Authenticate(badPing)
+		if _, err := env.pCli.Ping(ctx, badPing); status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("PEM cert mismatch Ping code = %v, want PermissionDenied", status.Code(err))
+		}
+		badWatch := &paxosv1.WatchRequest{Prefix: "/ok/"}
+		altPeer.Authenticate(badWatch)
+		ws, err := env.uCli.Watch(ctx, badWatch)
+		if err == nil {
+			_, err = ws.Recv()
+		}
+		if status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("cert mismatch Watch code = %v, want PermissionDenied", status.Code(err))
+		}
+
+		// Local-member certificate mismatch (signerID == s.agentID) fails PermissionDenied.
+		altLocal := mustAltCert(t, env.ident, 1002)
+		badLocal := &paxosv1.PingRequest{AgentId: env.agentID, Nonce: "local"}
+		altLocal.Authenticate(badLocal)
+		if _, err := env.pCli.Ping(ctx, badLocal); status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("local cert mismatch Ping code = %v, want PermissionDenied", status.Code(err))
+		}
+
+		// Tampered Watch stream fails Unauthenticated on Recv.
+		tamperedWatch := &paxosv1.WatchRequest{Prefix: "/ok/"}
+		peerPEM.Authenticate(tamperedWatch)
+		tamperedWatch.Prefix = "/tampered/"
+		tws, err := env.uCli.Watch(ctx, tamperedWatch)
+		if err == nil {
+			_, err = tws.Recv()
+		}
+		if status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("tampered Watch stream code = %v, want Unauthenticated", status.Code(err))
+		}
+	})
+
+	t.Run("SyncPingAndGetPeerEndpointsAuth", func(t *testing.T) {
+		env := newEnv(t, true, nil)
+		peer := mustGen(t, "peer-ep")
+		rogue := mustGen(t, "rogue-ep")
+		if err := env.store.AddMember(peer.AgentID(), state.PeerInfo{
+			ShortName:   "peer-ep",
+			GRPCAddr:    "127.0.0.1:59991",
+			Certificate: peer.Certificate.Raw,
+		}); err != nil {
+			t.Fatalf("AddMember: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		if _, err := env.pCli.Sync(ctx, &paxosv1.SyncRequest{AgentId: peer.AgentID(), HostPort: "127.0.0.1:60001"}); err != nil {
+			t.Fatalf("unsigned Sync failed: %v", err)
+		}
+		if _, err := env.pCli.Ping(ctx, &paxosv1.PingRequest{AgentId: peer.AgentID(), HostPort: "127.0.0.1:60002", Nonce: "u"}); err != nil {
+			t.Fatalf("unsigned Ping failed: %v", err)
+		}
+		if m, err := env.store.GetMembers(); err != nil || m[peer.AgentID()].GRPCAddr != "127.0.0.1:59991" {
+			t.Fatalf("unsigned Sync/Ping updated peer endpoint: %+v err=%v", m[peer.AgentID()], err)
+		}
+
+		// Direct handler call with non-member signed Ping must not update endpoint.
+		nmPing := &paxosv1.PingRequest{AgentId: rogue.AgentID(), HostPort: "127.0.0.1:60009", Nonce: "nm"}
+		rogue.Authenticate(nmPing)
+		if env.srv.verifiedEndpointSender(context.Background(), nmPing, nmPing.GetAgentId()) {
+			t.Fatalf("verifiedEndpointSender allowed non-member signer")
+		}
+
+		emptySync := &paxosv1.SyncRequest{HostPort: "127.0.0.1:60003"}
+		peer.Authenticate(emptySync)
+		if _, err := env.pCli.Sync(ctx, emptySync); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("signed empty AgentId Sync code = %v, want Unauthenticated", status.Code(err))
+		}
+		emptyPing := &paxosv1.PingRequest{HostPort: "127.0.0.1:60004", Nonce: "e"}
+		peer.Authenticate(emptyPing)
+		if _, err := env.pCli.Ping(ctx, emptyPing); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("signed empty AgentId Ping code = %v, want Unauthenticated", status.Code(err))
+		}
+		emptyEP := &paxosv1.GetPeerEndpointsRequest{}
+		peer.Authenticate(emptyEP)
+		if _, err := env.pCli.GetPeerEndpoints(ctx, emptyEP); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("signed empty AgentId GetPeerEndpoints code = %v, want Unauthenticated", status.Code(err))
+		}
+		spoofEP := &paxosv1.GetPeerEndpointsRequest{AgentId: peer.AgentID()}
+		rogue.Authenticate(spoofEP)
+		if _, err := env.pCli.GetPeerEndpoints(ctx, spoofEP); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("spoofed GetPeerEndpoints code = %v, want Unauthenticated", status.Code(err))
+		}
+	})
+
+	t.Run("JoinClusterEnforcementAndCanonicalDER", func(t *testing.T) {
+		env := newEnv(t, true, nil)
+		joiner := mustGen(t, "pem-joiner")
+		rogue := mustGen(t, "rogue-joiner")
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		// Unsigned JoinCluster rejected when s.ident != nil.
+		if _, err := env.pCli.JoinCluster(ctx, &paxosv1.JoinClusterRequest{
+			AgentId: joiner.AgentID(), HostPort: "127.0.0.1:59992", ShortName: "j",
+		}); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("unsigned JoinCluster code = %v, want Unauthenticated", status.Code(err))
+		}
+
+		tamperedJoin := &paxosv1.JoinClusterRequest{AgentId: joiner.AgentID(), HostPort: "127.0.0.1:59992", ShortName: "j"}
+		joiner.Authenticate(tamperedJoin)
+		tamperedJoin.HostPort = "127.0.0.1:65000"
+		if _, err := env.pCli.JoinCluster(ctx, tamperedJoin); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("tampered JoinCluster code = %v, want Unauthenticated", status.Code(err))
+		}
+
+		spoofJoin := &paxosv1.JoinClusterRequest{AgentId: joiner.AgentID(), HostPort: "127.0.0.1:59992", ShortName: "j"}
+		rogue.Authenticate(spoofJoin)
+		if _, err := env.pCli.JoinCluster(ctx, spoofJoin); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("spoofed JoinCluster code = %v, want Unauthenticated", status.Code(err))
+		}
+
+		emptyJoin := &paxosv1.JoinClusterRequest{HostPort: "127.0.0.1:59993", ShortName: "e"}
+		joiner.Authenticate(emptyJoin)
+		if _, err := env.pCli.JoinCluster(ctx, emptyJoin); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("empty AgentId JoinCluster code = %v, want Unauthenticated", status.Code(err))
+		}
+
+		// Valid PEM-authenticated JoinCluster stores canonical DER bytes.
+		pemJoin := &paxosv1.JoinClusterRequest{AgentId: joiner.AgentID(), HostPort: "127.0.0.1:59994", ShortName: "pem-joiner"}
+		joiner.Authenticate(pemJoin)
+		pemJoin.Auth.Certificate = identity.MarshalCertificate(joiner.Certificate)
+		if jResp, err := env.pCli.JoinCluster(ctx, pemJoin); err != nil || !jResp.GetSuccess() {
+			t.Fatalf("PEM JoinCluster failed: resp=%+v err=%v", jResp, err)
+		}
+		if m, err := env.store.GetMembers(); err != nil || !bytes.Equal(m[joiner.AgentID()].Certificate, joiner.Certificate.Raw) {
+			t.Fatalf("PEM JoinCluster did not store canonical DER cert (err=%v)", err)
+		}
+
+		// Subsequent cert-mismatch JoinCluster for the pinned member is rejected.
+		altJoiner := mustAltCert(t, joiner, 2001)
+		badJoin := &paxosv1.JoinClusterRequest{AgentId: joiner.AgentID(), HostPort: "127.0.0.1:59995", ShortName: "pem-joiner"}
+		altJoiner.Authenticate(badJoin)
+		if _, err := env.pCli.JoinCluster(ctx, badJoin); status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("cert mismatch JoinCluster code = %v, want PermissionDenied", status.Code(err))
+		}
+	})
+
+	t.Run("MaybeSyncMembersAllowsNewlyJoinedPeer", func(t *testing.T) {
+		seed := newEnv(t, true, nil)
+		newPeer := mustGen(t, "late-joiner")
+		lateEnv := newEnv(t, true, func(id, addr string) (paxos.PeerClient, error) {
+			return NewPaxosClient(id, addr)
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		// Seed has committed /_internal/peers v1 containing {seed, lateEnv, newPeer};
+		// lateEnv starts knowing only {seed, lateEnv} and must sync on Prepare.
+		seedInfo := state.PeerInfo{ShortName: "seed", GRPCAddr: seed.addr, Certificate: seed.ident.Certificate.Raw}
+		lateInfo := state.PeerInfo{ShortName: "late", GRPCAddr: lateEnv.addr, Certificate: lateEnv.ident.Certificate.Raw}
+		newInfo := state.PeerInfo{ShortName: "new", GRPCAddr: "127.0.0.1:59996", Certificate: newPeer.Certificate.Raw}
+		allRaw, err := json.Marshal(map[string]state.PeerInfo{
+			seed.agentID:      seedInfo,
+			lateEnv.agentID:   lateInfo,
+			newPeer.AgentID(): newInfo,
+		})
+		if err != nil {
+			t.Fatalf("marshal all peers: %v", err)
+		}
+		if err := seed.store.CommitKV(constants.PeersKey, allRaw, "membership", 1); err != nil {
+			t.Fatalf("seed CommitKV peers: %v", err)
+		}
+		// Match lateEnv's advertised self address to lateInfo so seed.Sync does
+		// not block inside UpdatePeerEndpoint trying to propose an endpoint move.
+		lateEnv.cell.SetSelfAddress(lateInfo.GRPCAddr, lateInfo.HTTPURL)
+		if err := lateEnv.store.AddMember(seed.agentID, seedInfo); err != nil {
+			t.Fatalf("lateEnv AddMember seed: %v", err)
+		}
+		if err := lateEnv.store.AddMember(lateEnv.agentID, lateInfo); err != nil {
+			t.Fatalf("lateEnv AddMember self: %v", err)
+		}
+		prep := &paxosv1.PrepareRequest{
+			AgentId:    newPeer.AgentID(),
+			Key:        "/auth/sync-member@1",
+			ProposalId: &paxosv1.ProposalID{Number: 1, AgentId: newPeer.AgentID()},
+		}
+		newPeer.Authenticate(prep)
+		if resp, err := lateEnv.pCli.Prepare(ctx, prep); err != nil || !resp.GetPromised() {
+			t.Fatalf("expected maybeSyncMembers to admit newly joined peer Prepare, got resp=%+v err=%v", resp, err)
+		}
+	})
+
+	t.Run("PaxosClientPinningBootstrapTamperedAndBareServer", func(t *testing.T) {
+		env := newEnv(t, true, nil)
+		peer := mustGen(t, "peer-cli")
+		rogue := mustGen(t, "rogue-cli")
+		if err := env.store.AddMember(peer.AgentID(), state.PeerInfo{
+			ShortName: "peer-cli", GRPCAddr: "127.0.0.1:59991", Certificate: peer.Certificate.Raw,
+		}); err != nil {
+			t.Fatalf("AddMember: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		goodCli, err := NewPaxosClient(env.agentID, env.addr)
+		if err != nil {
+			t.Fatalf("NewPaxosClient good: %v", err)
+		}
+		defer goodCli.Close()
+
+		validPrep := &paxosv1.PrepareRequest{AgentId: peer.AgentID(), Key: "/auth/cli@1", ProposalId: &paxosv1.ProposalID{Number: 1, AgentId: peer.AgentID()}}
+		peer.Authenticate(validPrep)
+		if pResp, err := goodCli.Prepare(ctx, validPrep); err != nil || !pResp.GetPromised() {
+			t.Fatalf("valid Prepare failed: resp=%+v err=%v", pResp, err)
+		}
+		validAcc := &paxosv1.AcceptRequest{AgentId: peer.AgentID(), Key: "/auth/cli@1", ProposalId: &paxosv1.ProposalID{Number: 1, AgentId: peer.AgentID()}, Value: []byte("v")}
+		peer.Authenticate(validAcc)
+		if aResp, err := goodCli.Accept(ctx, validAcc); err != nil || !aResp.GetAccepted() {
+			t.Fatalf("valid Accept failed: resp=%+v err=%v", aResp, err)
+		}
+		env.acceptor.SetValidator(func(ctx context.Context, req *paxosv1.AcceptRequest) error {
+			return errors.New("policy rejected")
+		})
+		valRejAcc := &paxosv1.AcceptRequest{AgentId: peer.AgentID(), Key: "/auth/cli@2", ProposalId: &paxosv1.ProposalID{Number: 1, AgentId: peer.AgentID()}, Value: []byte("bad")}
+		peer.Authenticate(valRejAcc)
+		if aResp, err := goodCli.Accept(ctx, valRejAcc); err != nil || aResp.GetAccepted() {
+			env.acceptor.SetValidator(nil)
+			t.Fatalf("validator-rejected Accept expected (Accepted=false, err=nil), got resp=%+v err=%v", aResp, err)
+		}
+		env.acceptor.SetValidator(nil)
+
+		// verifyPeerResponse rejects tampered signatures and empty response agent_id.
+		tamperedResp := &paxosv1.PromiseResponse{AgentId: env.agentID, Promised: true}
+		env.ident.Authenticate(tamperedResp)
+		tamperedResp.Promised = false
+		if err := goodCli.verifyPeerResponse(tamperedResp, true); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("tampered response code = %v, want Unauthenticated", status.Code(err))
+		}
+		emptyAgentResp := &paxosv1.PromiseResponse{Promised: true}
+		env.ident.Authenticate(emptyAgentResp)
+		if err := goodCli.verifyPeerResponse(emptyAgentResp, true); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("empty AgentId response code = %v, want Unauthenticated", status.Code(err))
+		}
+
+		// Empty agentID fails closed across all pinned RPCs.
+		emptyCli, err := NewPaxosClient("", env.addr)
+		if err != nil {
+			t.Fatalf("NewPaxosClient empty: %v", err)
+		}
+		defer emptyCli.Close()
+		if _, err := emptyCli.Prepare(ctx, validPrep); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("emptyCli Prepare code = %v", status.Code(err))
+		}
+		if _, err := emptyCli.Accept(ctx, validAcc); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("emptyCli Accept code = %v", status.Code(err))
+		}
+		if _, err := emptyCli.Sync(ctx, &paxosv1.SyncRequest{AgentId: peer.AgentID()}); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("emptyCli Sync code = %v", status.Code(err))
+		}
+		if _, err := emptyCli.Ping(ctx, &paxosv1.PingRequest{AgentId: peer.AgentID(), Nonce: "e"}); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("emptyCli Ping code = %v", status.Code(err))
+		}
+		if _, err := emptyCli.GetPeerEndpoints(ctx, &paxosv1.GetPeerEndpointsRequest{AgentId: peer.AgentID()}); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("emptyCli GetPeerEndpoints code = %v", status.Code(err))
+		}
+		if _, err := emptyCli.GetKVEntry(ctx, &paxosv1.GetKVEntryRequest{Key: "/auth/cli"}); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("emptyCli GetKVEntry code = %v", status.Code(err))
+		}
+
+		// Wrong pinned peer ID fails across all 7 RPCs.
+		wrongCli, err := NewPaxosClient(rogue.AgentID(), env.addr)
+		if err != nil {
+			t.Fatalf("NewPaxosClient wrong: %v", err)
+		}
+		defer wrongCli.Close()
+		if _, err := wrongCli.Prepare(ctx, validPrep); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("wrongCli Prepare code = %v", status.Code(err))
+		}
+		if _, err := wrongCli.Accept(ctx, validAcc); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("wrongCli Accept code = %v", status.Code(err))
+		}
+		if _, err := wrongCli.Sync(ctx, &paxosv1.SyncRequest{AgentId: peer.AgentID()}); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("wrongCli Sync code = %v", status.Code(err))
+		}
+		if _, err := wrongCli.Ping(ctx, &paxosv1.PingRequest{AgentId: peer.AgentID(), Nonce: "w"}); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("wrongCli Ping code = %v", status.Code(err))
+		}
+		if _, err := wrongCli.GetPeerEndpoints(ctx, &paxosv1.GetPeerEndpointsRequest{AgentId: peer.AgentID()}); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("wrongCli GetPeerEndpoints code = %v", status.Code(err))
+		}
+		if _, err := wrongCli.GetKVEntry(ctx, &paxosv1.GetKVEntryRequest{Key: "/auth/cli"}); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("wrongCli GetKVEntry code = %v", status.Code(err))
+		}
+		joinWrong := &paxosv1.JoinClusterRequest{AgentId: rogue.AgentID(), ShortName: "r"}
+		rogue.Authenticate(joinWrong)
+		if _, err := wrongCli.JoinCluster(ctx, joinWrong); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("wrongCli JoinCluster code = %v", status.Code(err))
+		}
+
+		// Bootstrap client succeeds on GetKVEntry/JoinCluster (signed) and fails closed on pinned RPCs.
+		bootEnv := newEnv(t, true, nil)
+		bootCli, err := NewBootstrapPaxosClient(bootEnv.addr)
+		if err != nil {
+			t.Fatalf("NewBootstrapPaxosClient: %v", err)
+		}
+		defer bootCli.Close()
+		if _, err := bootCli.GetKVEntry(ctx, &paxosv1.GetKVEntryRequest{Key: "/auth/boot"}); err != nil {
+			t.Fatalf("bootstrap GetKVEntry failed: %v", err)
+		}
+		bootJoin := &paxosv1.JoinClusterRequest{AgentId: peer.AgentID(), HostPort: "127.0.0.1:59999", ShortName: "boot-join"}
+		peer.Authenticate(bootJoin)
+		if jResp, err := bootCli.JoinCluster(ctx, bootJoin); err != nil || !jResp.GetSuccess() {
+			t.Fatalf("bootstrap JoinCluster failed: resp=%+v err=%v", jResp, err)
+		}
+		if _, err := bootCli.Sync(ctx, &paxosv1.SyncRequest{AgentId: peer.AgentID()}); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("bootstrap Sync code = %v, want Unauthenticated", status.Code(err))
+		}
+		if _, err := bootCli.Ping(ctx, &paxosv1.PingRequest{AgentId: peer.AgentID(), Nonce: "b"}); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("bootstrap Ping code = %v, want Unauthenticated", status.Code(err))
+		}
+		if _, err := bootCli.GetPeerEndpoints(ctx, &paxosv1.GetPeerEndpointsRequest{AgentId: peer.AgentID()}); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("bootstrap GetPeerEndpoints code = %v, want Unauthenticated", status.Code(err))
+		}
+
+		// Bare server without authInterceptor or ident returns unsigned responses; client rejects all 7.
+		bareID, bareStore, _, bareCell, bareCleanup := setupTestGRPCServer(t)
+		defer bareCleanup()
+		bareLis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen bare: %v", err)
+		}
+		bareSrv := grpc.NewServer()
+		paxosv1.RegisterPaxosServiceServer(bareSrv, NewPaxosServer(bareID, nil, bareStore, paxos.NewAcceptor(bareID, nil, bareStore), bareCell))
+		go bareSrv.Serve(bareLis)
+		defer func() { bareSrv.Stop(); _ = bareLis.Close() }()
+
+		bareCli, err := NewPaxosClient(bareID, bareLis.Addr().String())
+		if err != nil {
+			t.Fatalf("NewPaxosClient bare: %v", err)
+		}
+		defer bareCli.Close()
+		if _, err := bareCli.Prepare(ctx, validPrep); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("bare Prepare code = %v", status.Code(err))
+		}
+		if _, err := bareCli.Accept(ctx, validAcc); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("bare Accept code = %v", status.Code(err))
+		}
+		if _, err := bareCli.Sync(ctx, &paxosv1.SyncRequest{AgentId: peer.AgentID()}); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("bare Sync code = %v", status.Code(err))
+		}
+		if _, err := bareCli.Ping(ctx, &paxosv1.PingRequest{AgentId: peer.AgentID(), Nonce: "b"}); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("bare Ping code = %v", status.Code(err))
+		}
+		if _, err := bareCli.GetKVEntry(ctx, &paxosv1.GetKVEntryRequest{Key: "/auth/cli"}); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("bare GetKVEntry code = %v", status.Code(err))
+		}
+		if _, err := bareCli.GetPeerEndpoints(ctx, &paxosv1.GetPeerEndpointsRequest{AgentId: peer.AgentID()}); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("bare GetPeerEndpoints code = %v", status.Code(err))
+		}
+		if _, err := bareCli.JoinCluster(ctx, &paxosv1.JoinClusterRequest{AgentId: "bare-joiner", ShortName: "bj"}); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("bare JoinCluster code = %v", status.Code(err))
+		}
+	})
 }

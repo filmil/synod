@@ -35,6 +35,7 @@ go_test(
     deps = [
         "//internal/backoff",
         "//internal/constants",
+        "//internal/identity",
         "//internal/state",
         "//proto/paxos/v1:paxosv1_go_proto",
     ],

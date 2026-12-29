@@ -40,31 +40,37 @@ func TestIntegration_PeerRemovalOnFailure(t *testing.T) {
 
 	// Bootstrap the cluster
 	addr0 := agents[0].grpcAddr
+	ident0, _ := agents[0].store.GetIdentity("")
 	info0 := state.PeerInfo{
-		ShortName: "agent-0",
-		GRPCAddr:  addr0,
-		HTTPURL:   agents[0].httpURL,
+		ShortName:   "agent-0",
+		GRPCAddr:    addr0,
+		HTTPURL:     agents[0].httpURL,
+		Certificate: ident0.Certificate.Raw,
 	}
 	agents[0].store.AddMember(agents[0].id, info0)
 	agents[0].cell.ProposeMembership(context.Background(), agents[0].id, info0)
 
 	for i := 1; i < numAgents; i++ {
+		identI, _ := agents[i].store.GetIdentity("")
 		infoI := state.PeerInfo{
-			ShortName: fmt.Sprintf("agent-%d", i),
-			GRPCAddr:  agents[i].grpcAddr,
-			HTTPURL:   agents[i].httpURL,
+			ShortName:   fmt.Sprintf("agent-%d", i),
+			GRPCAddr:    agents[i].grpcAddr,
+			HTTPURL:     agents[i].httpURL,
+			Certificate: identI.Certificate.Raw,
 		}
 		agents[i].store.AddMember(agents[i].id, infoI)
 
 		// Join via agent-0
-		client, _ := server.NewPaxosClient("temp-joiner", addr0)
+		client, _ := server.NewBootstrapPaxosClient(addr0)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		client.JoinCluster(ctx, &paxosv1.JoinClusterRequest{
+		joinReq := &paxosv1.JoinClusterRequest{
 			AgentId:   agents[i].id,
 			HostPort:  agents[i].grpcAddr,
 			ShortName: infoI.ShortName,
 			HttpUrl:   agents[i].httpURL,
-		})
+		}
+		identI.Authenticate(joinReq)
+		client.JoinCluster(ctx, joinReq)
 		cancel()
 
 		// Set membership for new agent so it can sync
