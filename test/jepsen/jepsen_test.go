@@ -1042,3 +1042,196 @@ func TestJepsen_AgentSubprocessMTLSJoinAndBootstrapEndpoints(t *testing.T) {
 			lastVal, out1.String(), out2.String())
 	}
 }
+
+// =============================================================================
+// Wave 2 Adversarial Jepsen Workloads
+// =============================================================================
+
+// TestJepsen_HighLatencyContentionAndCleanStop stresses quorum sync timeouts,
+// concurrent CAS/Lock contention backoff, and clean gRPC server drain under
+// WAN-style link latency.
+func TestJepsen_HighLatencyContentionAndCleanStop(t *testing.T) {
+	c := NewJepsenCluster(t, ClusterOptions{
+		NumNodes:     3,
+		EnableMTLS:   false,
+		SyncInterval: 0,
+	})
+	// 220ms one-way delay (440ms RTT): within the 1500ms Paxos round budget,
+	// yet exceeds syncQuorum's old hardcoded 400ms per-peer Sync timeout.
+	c.Mesh.SetGlobalDelay(220 * time.Millisecond)
+
+	// 1. Fully isolate node 2 during the seed write and node 1 sync so node 2
+	// cannot hold version 1 locally and node 1 deterministically holds v=1
+	// before healing; node 2's SyncKeyQuorum then executes catchUp across
+	// 220ms one-way link delay (440ms RTT).
+	c.Mesh.Isolate(2, ModeCutRST)
+	seedCtx, seedCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	seedResp, seedErr := c.UserClient[0].CompareAndWrite(seedCtx, &paxosv1.CompareAndWriteRequest{
+		Key:      "/jepsen/highlat-seed",
+		OldValue: nil,
+		NewValue: []byte("seeded"),
+		Quorum:   paxosv1.WriteQuorum_WRITE_QUORUM_MAJORITY,
+	})
+	seedCancel()
+	if seedErr != nil || !seedResp.GetSuccess() {
+		t.Fatalf("seed write under 220ms delay failed: err=%v msg=%s", seedErr, seedResp.GetMessage())
+	}
+	if _, _, vBefore, _, _ := c.Nodes[2].Store.GetKVEntry("/jepsen/highlat-seed"); vBefore != 0 {
+		t.Fatalf("expected isolated node 2 to lack /jepsen/highlat-seed before sync, got v=%d", vBefore)
+	}
+	s1Ctx, s1Cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if err := c.Nodes[1].Cell.SyncKeyQuorum(s1Ctx, "/jepsen/highlat-seed", paxos.QuorumMajority); err != nil {
+		s1Cancel()
+		t.Fatalf("node 1 SyncKeyQuorum failed under 220ms delay: %v", err)
+	}
+	s1Cancel()
+	if _, _, v1, _, err := c.Nodes[1].Store.GetKVEntry("/jepsen/highlat-seed"); err != nil || v1 != 1 {
+		t.Fatalf("expected node 1 to hold /jepsen/highlat-seed v=1 before healing node 2, got v=%d err=%v", v1, err)
+	}
+	c.Mesh.HealAll()
+	c.Mesh.SetGlobalDelay(220 * time.Millisecond)
+	syncCtx, syncCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	syncErr := c.Nodes[2].Cell.SyncKeyQuorum(syncCtx, "/jepsen/highlat-seed", paxos.QuorumMajority)
+	syncCancel()
+	if syncErr != nil {
+		t.Fatalf("SyncKeyQuorum failed under 220ms one-way delay (440ms RTT): %v", syncErr)
+	}
+	got, _, ver, _, err := c.Nodes[2].Store.GetKVEntry("/jepsen/highlat-seed")
+	if err != nil || string(got) != "seeded" || ver != 1 {
+		t.Fatalf("node 2 did not catch up /jepsen/highlat-seed under 220ms delay: val=%q ver=%d err=%v", string(got), ver, err)
+	}
+
+	// 2. Concurrent CAS contention across all 3 nodes with 120ms link delay.
+	c.Mesh.SetGlobalDelay(120 * time.Millisecond)
+	var wg sync.WaitGroup
+	var casWins atomic.Int32
+	var casErrs atomic.Int32
+	var mu sync.Mutex
+	var winningVal string
+	startCAS := make(chan struct{})
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-startCAS
+			val := fmt.Sprintf("w-%d", idx)
+			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+			defer cancel()
+			resp, err := c.UserClient[idx].CompareAndWrite(ctx, &paxosv1.CompareAndWriteRequest{
+				Key:      "/jepsen/highlat-reg",
+				OldValue: nil,
+				NewValue: []byte(val),
+				Quorum:   paxosv1.WriteQuorum_WRITE_QUORUM_MAJORITY,
+			})
+			if err != nil {
+				casErrs.Add(1)
+				t.Errorf("CAS worker %d returned RPC error: %v", idx, err)
+				return
+			}
+			if resp.GetSuccess() {
+				casWins.Add(1)
+				mu.Lock()
+				winningVal = val
+				mu.Unlock()
+			}
+		}(i)
+	}
+	close(startCAS)
+	wg.Wait()
+	if casErrs.Load() != 0 || casWins.Load() != 1 {
+		t.Fatalf("expected exactly 1 concurrent CAS winner with 0 RPC errors under 120ms delay, got wins=%d errs=%d",
+			casWins.Load(), casErrs.Load())
+	}
+	for i, n := range c.Nodes {
+		sCtx, sCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		n.Cell.SyncWithPeers(sCtx)
+		sCancel()
+		v, _, _, _, err := n.Store.GetKVEntry("/jepsen/highlat-reg")
+		if err != nil || string(v) != winningVal {
+			t.Fatalf("node %d diverged on /jepsen/highlat-reg: got %q (err=%v), want %q", i, string(v), err, winningVal)
+		}
+	}
+
+	// 3. Concurrent AcquireLock contention across all 3 nodes with 120ms link delay.
+	var lockWins atomic.Int32
+	var lockErrs atomic.Int32
+	startLock := make(chan struct{})
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-startLock
+			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+			defer cancel()
+			resp, err := c.UserClient[idx].AcquireLock(ctx, &paxosv1.AcquireLockRequest{
+				KeyPath:    "/jepsen/highlat-lock/_lockable/item",
+				DurationMs: 15_000,
+			})
+			if err != nil {
+				// Tracked in https://github.com/filmil/synod/issues/146: losing AcquireLock
+				// workers can observe transient ReadRepair Phase 1/2 preemption until
+				// https://github.com/filmil/synod/issues/146 lands.
+				msg := err.Error()
+				if strings.Contains(msg, "failed to reach quorum in Phase 1") ||
+					strings.Contains(msg, "failed to reach quorum in Phase 2") {
+					t.Logf("AcquireLock worker %d hit tracked transient preemption (#146): %v", idx, err)
+					return
+				}
+				lockErrs.Add(1)
+				t.Errorf("AcquireLock worker %d returned unexpected RPC error: %v", idx, err)
+				return
+			}
+			if resp.GetSuccess() {
+				lockWins.Add(1)
+			}
+		}(i)
+	}
+	close(startLock)
+	wg.Wait()
+	if lockErrs.Load() != 0 || lockWins.Load() != 1 {
+		t.Fatalf("expected exactly 1 concurrent AcquireLock winner with 0 unexpected RPC errors under 120ms delay, got wins=%d errs=%d",
+			lockWins.Load(), lockErrs.Load())
+	}
+
+	// 4. Restart node 2 while Reads are hitting it, capturing client before
+	// spawning the goroutine to avoid racing with RestartNode updating the slice.
+	c.Mesh.HealAll()
+	node2Client := c.UserClient[2]
+	stopReads := make(chan struct{})
+	inFlightDone := make(chan struct{})
+	go func() {
+		defer close(inFlightDone)
+		for {
+			select {
+			case <-stopReads:
+				return
+			default:
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_, err := node2Client.Read(ctx, &paxosv1.ReadRequest{
+					Key:    "/jepsen/highlat-seed",
+					Quorum: paxosv1.ReadQuorum_READ_QUORUM_MAJORITY,
+				})
+				cancel()
+				if err != nil && strings.Contains(err.Error(), "database is closed") {
+					t.Errorf("Read hit closed SQLite database during restart: %v", err)
+				}
+			}
+		}
+	}()
+	time.Sleep(25 * time.Millisecond)
+	restarted := c.RestartNode(2)
+	close(stopReads)
+	<-inFlightDone
+	if restarted == nil {
+		t.Fatalf("RestartNode(2) returned nil")
+	}
+	rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	rResp, rErr := c.UserClient[2].Read(rCtx, &paxosv1.ReadRequest{
+		Key:    "/jepsen/highlat-seed",
+		Quorum: paxosv1.ReadQuorum_READ_QUORUM_MAJORITY,
+	})
+	rCancel()
+	if rErr != nil || string(rResp.GetValue()) != "seeded" {
+		t.Fatalf("post-restart Read on node 2 failed: err=%v val=%q", rErr, string(rResp.GetValue()))
+	}
+}
