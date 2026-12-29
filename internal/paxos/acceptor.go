@@ -3,6 +3,7 @@
 package paxos
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"sync"
@@ -67,9 +68,6 @@ func (a *Acceptor) Prepare(ctx context.Context, req *paxosv1.PrepareRequest) (*p
 	var resp *paxosv1.PromiseResponse
 	if isGreater(req.ProposalId, promisedID) {
 		glog.Infof("Acceptor(%s): Promised key %s to proposal %v", a.agentID, req.Key, req.ProposalId)
-		if err := a.store.SetPromisedID(req.Key, req.ProposalId); err != nil {
-			return nil, fmt.Errorf("failed to set promised ID: %w", err)
-		}
 		resp = &paxosv1.PromiseResponse{
 			AgentId:              a.agentID,
 			Promised:             true,
@@ -77,18 +75,25 @@ func (a *Acceptor) Prepare(ctx context.Context, req *paxosv1.PrepareRequest) (*p
 			HighestAcceptedValue: acceptedValue,
 			HighestPromisedId:    req.ProposalId,
 		}
-	} else {
-		glog.Warningf("Acceptor(%s): Rejected Prepare for key %s: proposal %v <= promised %v",
-			a.agentID, req.Key, req.ProposalId, promisedID)
-		resp = &paxosv1.PromiseResponse{
-			AgentId:           a.agentID,
-			Promised:          false,
-			HighestPromisedId: promisedID,
+		a.ident.Authenticate(resp)
+		if reqBytes, respBytes, ok := a.marshalLogPair("Prepare", req, resp); ok {
+			if err := a.store.SetPromisedIDAndLog(req.Key, req.ProposalId, "Prepare", req.AgentId, a.agentID, reqBytes, respBytes); err != nil {
+				return nil, fmt.Errorf("failed to set promised ID: %w", err)
+			}
+		} else if err := a.store.SetPromisedID(req.Key, req.ProposalId); err != nil {
+			return nil, fmt.Errorf("failed to set promised ID: %w", err)
 		}
+		return resp, nil
 	}
 
+	glog.Warningf("Acceptor(%s): Rejected Prepare for key %s: proposal %v <= promised %v",
+		a.agentID, req.Key, req.ProposalId, promisedID)
+	resp = &paxosv1.PromiseResponse{
+		AgentId:           a.agentID,
+		Promised:          false,
+		HighestPromisedId: promisedID,
+	}
 	a.ident.Authenticate(resp)
-
 	a.logMessage("Prepare", req.AgentId, req, resp)
 	return resp, nil
 }
@@ -101,7 +106,7 @@ func (a *Acceptor) Accept(ctx context.Context, req *paxosv1.AcceptRequest) (*pax
 	glog.Infof("Acceptor(%s): Accept request from %s for key %s, proposal %v, nonce %s",
 		a.agentID, req.AgentId, req.Key, req.ProposalId, req.Nonce)
 
-	promisedID, _, _, err := a.store.GetAcceptorState(req.Key)
+	promisedID, acceptedID, acceptedValue, err := a.store.GetAcceptorState(req.Key)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get acceptor state: %w", err)
 	}
@@ -123,43 +128,70 @@ func (a *Acceptor) Accept(ctx context.Context, req *paxosv1.AcceptRequest) (*pax
 		}
 	}
 
-	// Accept if proposal ID is >= promised ID
-	if isGreaterEqual(req.ProposalId, promisedID) {
-		glog.Infof("Acceptor(%s): Accepted proposal %v for key %s", a.agentID, req.ProposalId, req.Key)
-		if err := a.store.SetAcceptedValue(req.Key, req.ProposalId, req.Value); err != nil {
-			return nil, fmt.Errorf("failed to set accepted value: %w", err)
-		}
-		resp = &paxosv1.AcceptedResponse{
-			AgentId:           a.agentID,
-			Accepted:          true,
-			HighestPromisedId: req.ProposalId,
-		}
-	} else {
-		glog.Warningf("Acceptor(%s): Rejected Accept for key %s: proposal %v < promised %v",
-			a.agentID, req.Key, req.ProposalId, promisedID)
+	// Refuse equivocating Accept requests carrying the same ProposalID as an
+	// already-accepted ballot but a different value (Paxos P2b).
+	if isEqual(req.ProposalId, acceptedID) && !bytes.Equal(req.Value, acceptedValue) {
+		glog.Warningf("Acceptor(%s): Rejected equivocating Accept for key %s: proposal %v already accepted different value",
+			a.agentID, req.Key, req.ProposalId)
 		resp = &paxosv1.AcceptedResponse{
 			AgentId:           a.agentID,
 			Accepted:          false,
 			HighestPromisedId: promisedID,
 		}
+		a.ident.Authenticate(resp)
+		a.logMessage("Accept", req.AgentId, req, resp)
+		return resp, nil
 	}
 
-	a.ident.Authenticate(resp)
+	// Accept if proposal ID is >= promised ID
+	if isGreaterEqual(req.ProposalId, promisedID) {
+		glog.Infof("Acceptor(%s): Accepted proposal %v for key %s", a.agentID, req.ProposalId, req.Key)
+		resp = &paxosv1.AcceptedResponse{
+			AgentId:           a.agentID,
+			Accepted:          true,
+			HighestPromisedId: req.ProposalId,
+		}
+		a.ident.Authenticate(resp)
+		if reqBytes, respBytes, ok := a.marshalLogPair("Accept", req, resp); ok {
+			if err := a.store.SetAcceptedValueAndLog(req.Key, req.ProposalId, req.Value, "Accept", req.AgentId, a.agentID, reqBytes, respBytes); err != nil {
+				return nil, fmt.Errorf("failed to set accepted value: %w", err)
+			}
+		} else if err := a.store.SetAcceptedValue(req.Key, req.ProposalId, req.Value); err != nil {
+			return nil, fmt.Errorf("failed to set accepted value: %w", err)
+		}
+		return resp, nil
+	}
 
+	glog.Warningf("Acceptor(%s): Rejected Accept for key %s: proposal %v < promised %v",
+		a.agentID, req.Key, req.ProposalId, promisedID)
+	resp = &paxosv1.AcceptedResponse{
+		AgentId:           a.agentID,
+		Accepted:          false,
+		HighestPromisedId: promisedID,
+	}
+	a.ident.Authenticate(resp)
 	a.logMessage("Accept", req.AgentId, req, resp)
 	return resp, nil
 }
 
-func (a *Acceptor) logMessage(msgType, sender string, req, resp proto.Message) {
+func (a *Acceptor) marshalLogPair(msgType string, req, resp proto.Message) ([]byte, []byte, bool) {
 	opts := protojson.MarshalOptions{UseProtoNames: true}
 	reqBytes, err := opts.Marshal(req)
 	if err != nil {
 		glog.Errorf("Acceptor(%s): Failed to marshal %s request: %v", a.agentID, msgType, err)
-		return
+		return nil, nil, false
 	}
 	respBytes, err := opts.Marshal(resp)
 	if err != nil {
 		glog.Errorf("Acceptor(%s): Failed to marshal %s response: %v", a.agentID, msgType, err)
+		return nil, nil, false
+	}
+	return reqBytes, respBytes, true
+}
+
+func (a *Acceptor) logMessage(msgType, sender string, req, resp proto.Message) {
+	reqBytes, respBytes, ok := a.marshalLogPair(msgType, req, resp)
+	if !ok {
 		return
 	}
 	if err := a.store.LogMessage(msgType, sender, a.agentID, reqBytes, respBytes); err != nil {
@@ -191,4 +223,8 @@ func isGreaterEqual(a, b *paxosv1.ProposalID) bool {
 		return false
 	}
 	return a.AgentId >= b.AgentId
+}
+
+func isEqual(a, b *paxosv1.ProposalID) bool {
+	return a != nil && b != nil && a.Number == b.Number && a.AgentId == b.AgentId
 }

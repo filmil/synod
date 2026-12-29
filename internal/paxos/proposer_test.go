@@ -422,8 +422,8 @@ func TestProposer_EarlyUnreachableQuorumExits(t *testing.T) {
 		},
 	}
 	p3 := NewProposer("proposer-agent", nil, []PeerClient{countedBH}, acceptor)
-	if _, err := p3.Propose(context.Background(), "/early/preloop", []byte("v"), QuorumAll); err == nil {
-		t.Fatalf("expected pre-loop Phase 1 rejection")
+	if pr, _, _ := p3.sendPrepare(context.Background(), p3.peers, "/early/preloop", &paxosv1.ProposalID{Number: 1, AgentId: "proposer-agent"}, "n2", 2); len(pr) != 0 {
+		t.Fatalf("expected 0 promises on pre-loop rejection, got %d", len(pr))
 	}
 	if acc, _, _ := p3.sendAccept(context.Background(), p3.peers, "/early/preloop", &paxosv1.ProposalID{Number: 1, AgentId: "proposer-agent"}, []byte("v"), "n2", 2); len(acc) != 0 {
 		t.Fatalf("expected 0 accepts on pre-loop rejection, got %d", len(acc))

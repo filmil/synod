@@ -19,6 +19,11 @@ import (
 	"github.com/google/uuid"
 )
 
+type slotLock struct {
+	ch   chan struct{}
+	refs int
+}
+
 // Proposer coordinates the proposal process for the Paxos protocol across the cluster.
 type Proposer struct {
 	agentID        string
@@ -30,6 +35,60 @@ type Proposer struct {
 	adoptValidator func(ctx context.Context, key string, val []byte) error
 	mu             sync.Mutex
 	nextNum        uint64
+	slotMu         sync.Mutex
+	slotLocks      map[string]*slotLock
+}
+
+func (p *Proposer) acquireSlot(ctx context.Context, key string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	p.slotMu.Lock()
+	if p.slotLocks == nil {
+		p.slotLocks = make(map[string]*slotLock)
+	}
+	entry, ok := p.slotLocks[key]
+	if !ok {
+		entry = &slotLock{ch: make(chan struct{}, 1)}
+		entry.ch <- struct{}{}
+		p.slotLocks[key] = entry
+	}
+	entry.refs++
+	p.slotMu.Unlock()
+
+	select {
+	case <-entry.ch:
+		if err := ctx.Err(); err != nil {
+			entry.ch <- struct{}{}
+			p.slotMu.Lock()
+			entry.refs--
+			if entry.refs == 0 {
+				delete(p.slotLocks, key)
+			}
+			p.slotMu.Unlock()
+			return nil, err
+		}
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				entry.ch <- struct{}{}
+				p.slotMu.Lock()
+				entry.refs--
+				if entry.refs == 0 {
+					delete(p.slotLocks, key)
+				}
+				p.slotMu.Unlock()
+			})
+		}, nil
+	case <-ctx.Done():
+		p.slotMu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(p.slotLocks, key)
+		}
+		p.slotMu.Unlock()
+		return nil, ctx.Err()
+	}
 }
 
 // SetAdoptValidator configures an optional validation callback consulted for
@@ -37,7 +96,9 @@ type Proposer struct {
 // value returned by Phase 1. Returning a non-nil error does not unconditionally
 // block adoption; the value is discarded only if Phase 1 promises also form a
 // Paxos Quorum Unchosen Certificate (fewer than majority acceptors could have
-// accepted any ballot prior to this round).
+// accepted any ballot prior to this round). Callbacks must not re-entrantly
+// invoke Propose or ResolveSlot on the same slot key, because the per-slot
+// serialization lock is held for the duration of the round.
 // Parameters:
 //   - v: validation callback returning non-nil if val fails membership validation.
 func (p *Proposer) SetAdoptValidator(v func(ctx context.Context, key string, val []byte) error) {
@@ -153,6 +214,21 @@ func (p *Proposer) Propose(ctx context.Context, key string, value []byte, qt Quo
 }
 
 func (p *Proposer) proposeTracked(ctx context.Context, key string, proposed []byte, isOwn func([]byte) bool, beforeFreshAccept func() error, qt QuorumType) ([]byte, bool, error) {
+	unlockSlot, err := p.acquireSlot(ctx, key)
+	if err != nil {
+		return nil, false, err
+	}
+	defer unlockSlot()
+
+	p.mu.Lock()
+	initSelfExcluded := p.selfExcluded
+	p.mu.Unlock()
+	if !initSelfExcluded && p.acceptor != nil {
+		if promisedID, err := p.acceptor.promisedID(key); err == nil && promisedID != nil {
+			p.fastForwardNextNum(promisedID.Number, "local acceptor state")
+		}
+	}
+
 	p.mu.Lock()
 	proposalID := &paxosv1.ProposalID{
 		Number:  p.nextNum,
@@ -265,6 +341,12 @@ func resolveSlotBackoff(attempt int) time.Duration {
 }
 
 func (p *Proposer) resolveSlot(ctx context.Context, key string, qt QuorumType) (bool, []byte, error) {
+	unlockSlot, err := p.acquireSlot(ctx, key)
+	if err != nil {
+		return false, nil, err
+	}
+	defer unlockSlot()
+
 	sleepJitter := func(attempt int) error {
 		d := resolveSlotBackoff(attempt)
 		t := time.NewTimer(d)
