@@ -2840,3 +2840,104 @@ func TestJepsen_WatchLosslessBurstAndPartitionCatchUpOverflow(t *testing.T) {
 			len(mirror), len(want), missing, mismatched, extra)
 	}
 }
+
+// TestJepsen_EvictedMemberAutoRejoinsViaAuthenticatedJoinCluster verifies that
+// a node evicted during a network partition syncs membership after healing,
+// rejoins via authenticated JoinCluster instead of failing with
+// PermissionDenied on Prepare, and resumes proposing writes and locks.
+func TestJepsen_EvictedMemberAutoRejoinsViaAuthenticatedJoinCluster(t *testing.T) {
+	c := NewJepsenCluster(t, ClusterOptions{
+		NumNodes:     3,
+		EnableMTLS:   true,
+		SyncInterval: 150 * time.Millisecond,
+		PingInterval: 0,
+	})
+
+	loopCtx, loopCancel := context.WithCancel(context.Background())
+	defer loopCancel()
+	c.Nodes[2].Cell.StartSelfCheckLoop(loopCtx, 150*time.Millisecond)
+
+	// Isolate node 2 and trigger eviction via node 0's PingPeers.
+	c.Mesh.Isolate(2, ModeCutRST)
+	pingCtx, pingCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	c.Nodes[0].Cell.PingPeers(pingCtx)
+	pingCancel()
+
+	members, err := c.Nodes[0].Store.GetMembers()
+	if err != nil {
+		t.Fatalf("GetMembers on node 0 failed: %v", err)
+	}
+	if _, stillMember := members[c.Nodes[2].ID]; stillMember || len(members) != 2 {
+		t.Fatalf("expected node 2 evicted (2 members), got len=%d stillMember=%v", len(members), stillMember)
+	}
+
+	// Heal network and wait for node 2's StartSelfCheckLoop to auto-rejoin.
+	c.Mesh.HealAll()
+	rejoined := false
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		allOK := true
+		for _, n := range c.Nodes {
+			m, mErr := n.Store.GetMembers()
+			if mErr != nil || len(m) != 3 {
+				allOK = false
+				break
+			}
+			if _, ok := m[c.Nodes[2].ID]; !ok {
+				allOK = false
+				break
+			}
+		}
+		if allOK {
+			rejoined = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !rejoined {
+		m0, _ := c.Nodes[0].Store.GetMembers()
+		m2, _ := c.Nodes[2].Store.GetMembers()
+		t.Fatalf("evicted node 2 failed to auto-rejoin within 10s (node0 members=%d, node2 members=%d)", len(m0), len(m2))
+	}
+
+	// Verify node 2 cleared selfExcluded and is counted as a voting member.
+	snapCtx, snapCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_, totalVoters, selfVoter, snapErr := c.Nodes[2].Cell.ActivePeersSnapshot(snapCtx)
+	snapCancel()
+	if snapErr != nil || totalVoters != 3 || !selfVoter {
+		t.Fatalf("expected rejoined node 2 voting snapshot (total=3, selfVoter=true), got total=%d selfVoter=%v err=%v", totalVoters, selfVoter, snapErr)
+	}
+
+	// Node 2 must now be able to propose CompareAndWrite and AcquireLock directly.
+	wCtx, wCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	wResp, wErr := c.UserClient[2].CompareAndWrite(wCtx, &paxosv1.CompareAndWriteRequest{
+		Key:      "/jepsen/rejoin/check",
+		OldValue: nil,
+		NewValue: []byte("rejoined-ok"),
+		Quorum:   paxosv1.WriteQuorum_WRITE_QUORUM_MAJORITY,
+	})
+	wCancel()
+	if wErr != nil || !wResp.GetSuccess() {
+		t.Fatalf("rejoined node 2 CompareAndWrite failed: err=%v msg=%s", wErr, wResp.GetMessage())
+	}
+
+	rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	rResp, rErr := c.UserClient[0].Read(rCtx, &paxosv1.ReadRequest{
+		Key:    "/jepsen/rejoin/check",
+		Quorum: paxosv1.ReadQuorum_READ_QUORUM_MAJORITY,
+	})
+	rCancel()
+	if rErr != nil || string(rResp.GetValue()) != "rejoined-ok" {
+		t.Fatalf("node 0 majority Read of rejoined write failed: val=%q err=%v", string(rResp.GetValue()), rErr)
+	}
+
+	lCtx, lCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	lResp, lErr := c.UserClient[2].AcquireLock(lCtx, &paxosv1.AcquireLockRequest{
+		KeyPath:    "/jepsen/rejoin/_lockable",
+		DurationMs: 5000,
+	})
+	lCancel()
+	if lErr != nil || !lResp.GetSuccess() {
+		t.Fatalf("rejoined node 2 AcquireLock failed: err=%v msg=%s", lErr, lResp.GetMessage())
+	}
+}
