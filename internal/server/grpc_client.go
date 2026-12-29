@@ -8,26 +8,58 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/filmil/synod/internal/identity"
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
 	"google.golang.org/grpc"
 	grpcbackoff "google.golang.org/grpc/backoff"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
-// PaxosClient wraps a gRPC connection to a remote Paxos agent.
+// PaxosClient wraps a gRPC connection to a remote Paxos agent and enforces
+// cryptographic verification of responses from PaxosServer (servers must have a
+// non-nil *identity.Identity).
 type PaxosClient struct {
-	// agentID is the ID of the remote agent.
+	// agentID is the expected peer AgentID. When allowUnpinnedPeer is false,
+	// every RPC requires agentID to be non-empty and match the response signer.
 	agentID string
+	// allowUnpinnedPeer is true only for clients created via
+	// NewBootstrapPaxosClient or NewBootstrapPaxosClientWithTLS, permitting
+	// signed responses from any signer on JoinCluster and GetKVEntry only.
+	allowUnpinnedPeer bool
 	// client is the underlying gRPC client.
 	client paxosv1.PaxosServiceClient
 	// conn is the underlying gRPC connection.
 	conn *grpc.ClientConn
 }
 
-// NewPaxosClient establishes a plaintext gRPC connection to the specified address.
+// NewPaxosClient establishes a plaintext gRPC connection to addr expecting
+// signed responses pinned strictly to agentID on all RPCs.
+//
+// Parameters:
+//   - agentID: expected peer AgentID (must be non-empty; empty fails closed).
+//   - addr: remote gRPC host:port address.
+//
+// Returns the connected PaxosClient, or an error if dialing fails.
 func NewPaxosClient(agentID string, addr string) (*PaxosClient, error) {
 	return NewPaxosClientWithTLS(agentID, addr, nil)
+}
+
+// NewBootstrapPaxosClient establishes a plaintext gRPC connection to addr for
+// initial cluster discovery (JoinCluster and GetKVEntry), where the remote
+// peer's AgentID is not yet known. Responses must still carry valid signatures,
+// and Prepare, Accept, Sync, Ping, and GetPeerEndpoints fail closed.
+//
+// Parameters:
+//   - addr: remote gRPC host:port address.
+//
+// Returns the connected bootstrap PaxosClient, or an error if dialing fails.
+func NewBootstrapPaxosClient(addr string) (*PaxosClient, error) {
+	return NewBootstrapPaxosClientWithTLS(addr, nil)
 }
 
 // defaultConnectParams bounds gRPC reconnect backoff after transient partitions
@@ -46,9 +78,36 @@ func defaultConnectParams() grpc.ConnectParams {
 	}
 }
 
-// NewPaxosClientWithTLS establishes a gRPC connection using TLS when tlsCfg is
-// non-nil, or insecure credentials otherwise.
+// NewPaxosClientWithTLS establishes a gRPC connection to addr using TLS when
+// tlsCfg is non-nil, or insecure credentials otherwise, pinning all 7 RPC
+// responses strictly to agentID.
+//
+// Parameters:
+//   - agentID: expected peer AgentID (must be non-empty; empty fails closed).
+//   - addr: remote gRPC host:port address.
+//   - tlsCfg: optional TLS configuration for mTLS; nil uses insecure transport.
+//
+// Returns the connected PaxosClient, or an error if dialing fails.
 func NewPaxosClientWithTLS(agentID, addr string, tlsCfg *tls.Config) (*PaxosClient, error) {
+	return newPaxosClient(agentID, addr, tlsCfg, false)
+}
+
+// NewBootstrapPaxosClientWithTLS establishes a gRPC connection to addr using
+// TLS when tlsCfg is non-nil, or insecure credentials otherwise, for initial
+// cluster discovery (JoinCluster and GetKVEntry) before the remote peer's
+// AgentID is known. Responses must still carry valid signatures, and Prepare,
+// Accept, Sync, Ping, and GetPeerEndpoints fail closed.
+//
+// Parameters:
+//   - addr: remote gRPC host:port address.
+//   - tlsCfg: optional TLS configuration for mTLS; nil uses insecure transport.
+//
+// Returns the connected bootstrap PaxosClient, or an error if dialing fails.
+func NewBootstrapPaxosClientWithTLS(addr string, tlsCfg *tls.Config) (*PaxosClient, error) {
+	return newPaxosClient("", addr, tlsCfg, true)
+}
+
+func newPaxosClient(agentID, addr string, tlsCfg *tls.Config, allowUnpinnedPeer bool) (*PaxosClient, error) {
 	creds := insecure.NewCredentials()
 	if tlsCfg != nil {
 		creds = credentials.NewTLS(tlsCfg)
@@ -62,45 +121,140 @@ func NewPaxosClientWithTLS(agentID, addr string, tlsCfg *tls.Config) (*PaxosClie
 		return nil, fmt.Errorf("failed to dial: %w", err)
 	}
 	return &PaxosClient{
-		agentID: agentID,
-		client:  paxosv1.NewPaxosServiceClient(conn),
-		conn:    conn,
+		agentID:           agentID,
+		allowUnpinnedPeer: allowUnpinnedPeer,
+		client:            paxosv1.NewPaxosServiceClient(conn),
+		conn:              conn,
 	}, nil
 }
 
-// Prepare forwards a Prepare request.
+func (c *PaxosClient) verifyPeerResponse(msg proto.Message, requirePinnedPeer bool) error {
+	verified, signerID, _, err := identity.VerifyAuthenticatedSender(msg)
+	if err != nil {
+		return status.Errorf(codes.Unauthenticated, "invalid peer response signature: %v", err)
+	}
+	if !verified {
+		return status.Error(codes.Unauthenticated, "missing peer response authentication")
+	}
+	if msg != nil {
+		m := msg.ProtoReflect()
+		if m.IsValid() {
+			if idField := m.Descriptor().Fields().ByName("agent_id"); idField != nil &&
+				idField.Kind() == protoreflect.StringKind && !idField.IsList() && !idField.IsMap() {
+				if claimed := m.Get(idField).String(); claimed != signerID {
+					return status.Errorf(codes.Unauthenticated, "peer response agent_id %q does not match signer %q", claimed, signerID)
+				}
+			}
+		}
+	}
+	if requirePinnedPeer || !c.allowUnpinnedPeer {
+		if c.agentID == "" || signerID != c.agentID {
+			return status.Errorf(codes.Unauthenticated, "peer response signer %q does not match expected peer %q", signerID, c.agentID)
+		}
+	}
+	return nil
+}
+
+// Prepare forwards a Prepare request and requires a valid signed response with
+// matching non-empty agent_id from the exact pinned peer agentID (failing
+// closed if unsigned, tampered, or if c.agentID is empty or differs from the
+// signer).
 func (c *PaxosClient) Prepare(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
-	return c.client.Prepare(ctx, req)
+	resp, err := c.client.Prepare(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.verifyPeerResponse(resp, true); err != nil {
+		return nil, err
+	}
+	return resp, nil
 }
 
-// Accept forwards an Accept request.
+// Accept forwards an Accept request and requires a valid signed response with
+// matching non-empty agent_id from the exact pinned peer agentID (failing
+// closed if unsigned, tampered, or if c.agentID is empty or differs from the
+// signer).
 func (c *PaxosClient) Accept(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
-	return c.client.Accept(ctx, req)
+	resp, err := c.client.Accept(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.verifyPeerResponse(resp, true); err != nil {
+		return nil, err
+	}
+	return resp, nil
 }
 
-// JoinCluster forwards a JoinCluster request.
+// JoinCluster forwards a JoinCluster request and requires a valid signed
+// response with matching non-empty agent_id. Clients created with
+// NewPaxosClient* also require the signer to match c.agentID; clients created
+// with NewBootstrapPaxosClient* skip peer-ID pinning.
 func (c *PaxosClient) JoinCluster(ctx context.Context, req *paxosv1.JoinClusterRequest) (*paxosv1.JoinClusterResponse, error) {
-	return c.client.JoinCluster(ctx, req)
+	resp, err := c.client.JoinCluster(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.verifyPeerResponse(resp, false); err != nil {
+		return nil, err
+	}
+	return resp, nil
 }
 
-// Sync forwards a Sync request.
+// Sync forwards a Sync request and requires a valid signed response with
+// matching non-empty agent_id from the exact pinned peer agentID (failing
+// closed if unsigned, tampered, or empty).
 func (c *PaxosClient) Sync(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
-	return c.client.Sync(ctx, req)
+	resp, err := c.client.Sync(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.verifyPeerResponse(resp, true); err != nil {
+		return nil, err
+	}
+	return resp, nil
 }
 
-// GetKVEntry forwards a GetKVEntry request.
+// GetKVEntry forwards a GetKVEntry request and requires a valid signed
+// response. Clients created with NewPaxosClient* also require the signer to
+// match c.agentID; clients created with NewBootstrapPaxosClient* skip peer-ID
+// pinning.
 func (c *PaxosClient) GetKVEntry(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
-	return c.client.GetKVEntry(ctx, req)
+	resp, err := c.client.GetKVEntry(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.verifyPeerResponse(resp, false); err != nil {
+		return nil, err
+	}
+	return resp, nil
 }
 
-// Ping forwards a Ping request.
+// Ping forwards a Ping request and requires a valid signed response with
+// matching non-empty agent_id from the exact pinned peer agentID (failing
+// closed if unsigned, tampered, or empty).
 func (c *PaxosClient) Ping(ctx context.Context, req *paxosv1.PingRequest) (*paxosv1.PingResponse, error) {
-	return c.client.Ping(ctx, req)
+	resp, err := c.client.Ping(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.verifyPeerResponse(resp, true); err != nil {
+		return nil, err
+	}
+	return resp, nil
 }
 
-// GetPeerEndpoints forwards a GetPeerEndpoints request.
+// GetPeerEndpoints forwards a GetPeerEndpoints request and requires a valid
+// signed response from the exact pinned peer agentID (failing closed if
+// unsigned, tampered, or empty).
 func (c *PaxosClient) GetPeerEndpoints(ctx context.Context, req *paxosv1.GetPeerEndpointsRequest) (*paxosv1.GetPeerEndpointsResponse, error) {
-	return c.client.GetPeerEndpoints(ctx, req)
+	resp, err := c.client.GetPeerEndpoints(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.verifyPeerResponse(resp, true); err != nil {
+		return nil, err
+	}
+	return resp, nil
 }
 
 // AgentID returns the remote agent's ID.

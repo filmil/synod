@@ -126,7 +126,7 @@ func parseStaticPeers(raw, selfAddr string) []string {
 }
 
 func dialJoinPeer(id, addr string, clientTLS *tls.Config) (*server.PaxosClient, error) {
-	return server.NewPaxosClientWithTLS(id, addr, clientTLS)
+	return server.NewBootstrapPaxosClientWithTLS(addr, clientTLS)
 }
 
 func connectJoinPeer(peerAddr, staticPeers, selfAddr string, ident *identity.Identity, clientTLS *tls.Config) (string, *server.PaxosClient, map[string]state.PeerInfo, error) {
