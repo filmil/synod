@@ -4,10 +4,12 @@ package state
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/filmil/synod/internal/constants"
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
@@ -727,5 +729,107 @@ func TestStore_MaxAcceptorProposalNumber(t *testing.T) {
 	_ = s.Close()
 	if _, err := s.MaxAcceptorProposalNumber(); err == nil {
 		t.Fatalf("expected error on closed store")
+	}
+}
+
+func TestStore_SubscribeWithOverflowSignalsWhenFull(t *testing.T) {
+	s, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer s.Close()
+
+	events, overflow, cancel := s.SubscribeWithOverflow("/ovf/")
+	defer cancel()
+
+	// Writes outside the subscribed prefix must not signal overflow or fill events.
+	for i := 0; i < defaultWatchBufferSize+10; i++ {
+		if err := s.CommitKV(fmt.Sprintf("/other/k%03d", i), []byte("v"), "data", 1); err != nil {
+			t.Fatalf("CommitKV other %d: %v", i, err)
+		}
+	}
+	select {
+	case <-overflow:
+		t.Fatalf("non-matching prefix unexpectedly signaled overflow")
+	default:
+	}
+
+	// Exceed defaultWatchBufferSize (256) without reading events.
+	total := defaultWatchBufferSize + 20
+	for i := 0; i < total; i++ {
+		if err := s.CommitKV(fmt.Sprintf("/ovf/k%03d", i), []byte("v"), "data", 1); err != nil {
+			t.Fatalf("CommitKV %d: %v", i, err)
+		}
+	}
+
+	select {
+	case <-overflow:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected overflow channel signal after exceeding %d buffered events", defaultWatchBufferSize)
+	}
+
+	// Draining events returns exactly defaultWatchBufferSize buffered entries.
+	got := 0
+drainFirst:
+	for {
+		select {
+		case _, ok := <-events:
+			if !ok {
+				t.Fatalf("events channel closed unexpectedly before cancel")
+			}
+			got++
+		default:
+			break drainFirst
+		}
+	}
+	if got != defaultWatchBufferSize {
+		t.Fatalf("expected %d buffered events, got %d", defaultWatchBufferSize, got)
+	}
+
+	// A second burst after draining both events and overflow re-signals overflow.
+	for i := 0; i < total; i++ {
+		if err := s.CommitKV(fmt.Sprintf("/ovf/b%03d", i), []byte("v2"), "data", 1); err != nil {
+			t.Fatalf("CommitKV second burst %d: %v", i, err)
+		}
+	}
+	select {
+	case <-overflow:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected overflow channel to re-signal on second burst")
+	}
+
+	// cancel() closes events idempotently while leaving overflow open.
+	cancel()
+	cancel()
+	drainCancel:
+	for {
+		select {
+		case _, ok := <-events:
+			if !ok {
+				break drainCancel
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("expected events channel closed after cancel")
+		}
+	}
+	select {
+	case <-overflow:
+		t.Fatalf("expected overflow channel to remain open (not closed) after cancel")
+	default:
+	}
+
+	// Standard Subscribe keeps working without returning an overflow channel.
+	subCh, subCancel := s.Subscribe("/sub/")
+	defer subCancel()
+	if err := s.CommitKV("/sub/a", []byte("1"), "data", 1); err != nil {
+		t.Fatalf("CommitKV /sub/a: %v", err)
+	}
+	select {
+	case ev := <-subCh:
+		if ev.Key != "/sub/a" {
+			t.Fatalf("unexpected Subscribe event: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("expected Subscribe event for /sub/a")
 	}
 }

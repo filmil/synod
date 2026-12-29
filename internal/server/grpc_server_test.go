@@ -18,6 +18,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -281,6 +282,257 @@ func TestWatch_ReplaysTombstonesAndSuppressesOldVersions(t *testing.T) {
 	if err := srv.Watch(&paxosv1.WatchRequest{Prefix: "/w/", SinceVersion: 0}, &fakeWatchStream{ctx: canceled, notify: make(chan struct{}, 1)}); err != nil {
 		t.Fatalf("expected pre-canceled Watch to return nil, got %v", err)
 	}
+}
+
+type blockingWatchStream struct {
+	fakeWatchStream
+	mu           sync.Mutex
+	blockOnKey   string
+	firstEntered chan struct{}
+	release      chan struct{}
+	firstDone    atomic.Bool
+}
+
+func (b *blockingWatchStream) Send(ev *paxosv1.WatchEvent) error {
+	if (b.blockOnKey == "" || ev.Key == b.blockOnKey) && b.firstDone.CompareAndSwap(false, true) {
+		close(b.firstEntered)
+		<-b.release
+	}
+	b.mu.Lock()
+	b.events = append(b.events, ev)
+	b.mu.Unlock()
+	select {
+	case b.notify <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (b *blockingWatchStream) snapshotEvents() []*paxosv1.WatchEvent {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]*paxosv1.WatchEvent, len(b.events))
+	copy(out, b.events)
+	return out
+}
+
+func formatOVKey(prefix string, i int) string {
+	return prefix + string([]byte{byte('0' + i/100), byte('0' + (i/10)%10), byte('0' + i%10)})
+}
+
+func assertWatchMirrorExact(t *testing.T, events []*paxosv1.WatchEvent, forbiddenKey string, want map[string]string) bool {
+	t.Helper()
+	got := make(map[string]string)
+	versions := make(map[string]uint64)
+	for _, ev := range events {
+		if forbiddenKey != "" && ev.Key == forbiddenKey {
+			t.Fatalf("Watch unexpectedly emitted forbidden key %s: %+v", forbiddenKey, ev)
+		}
+		if prev, seen := versions[ev.Key]; seen && ev.Version <= prev {
+			t.Fatalf("Watch emitted duplicate or regressed version for %s: got %d after %d", ev.Key, ev.Version, prev)
+		}
+		versions[ev.Key] = ev.Version
+		if ev.Deleted {
+			delete(got, ev.Key)
+		} else {
+			got[ev.Key] = string(ev.Value)
+		}
+	}
+	if len(got) != len(want) {
+		return false
+	}
+	for k, wv := range want {
+		if gv, ok := got[k]; !ok || gv != wv {
+			return false
+		}
+	}
+	return true
+}
+
+func TestWatch_RecoversFromSubscriberOverflow(t *testing.T) {
+	t.Run("PostSnapshotAndSteadyStateResyncSinceZero", func(t *testing.T) {
+		agentID, store, acceptor, cell, cleanup := setupTestGRPCServer(t)
+		defer cleanup()
+
+		ident, _ := store.GetIdentity("")
+		srv := NewPaxosServer(agentID, ident, store, acceptor, cell)
+
+		// Pre-Watch historical tombstone must stay suppressed on SinceVersion=0.
+		if err := store.CommitKV("/ov/hist-del", []byte("old"), "data", 1); err != nil {
+			t.Fatalf("CommitKV hist-del v1: %v", err)
+		}
+		if err := store.CommitKV("/ov/hist-del", nil, "data", 2); err != nil {
+			t.Fatalf("CommitKV hist-del v2: %v", err)
+		}
+		if err := store.CommitKV("/ov/k000", []byte("init"), "data", 1); err != nil {
+			t.Fatalf("CommitKV k000: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		stream := &blockingWatchStream{
+			fakeWatchStream: fakeWatchStream{ctx: ctx, notify: make(chan struct{}, 1024)},
+			blockOnKey:      "/ov/k000",
+			firstEntered:    make(chan struct{}),
+			release:         make(chan struct{}),
+		}
+		var relOnce sync.Once
+		release := func() { relOnce.Do(func() { close(stream.release) }) }
+		defer release()
+		defer cancel()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- srv.Watch(&paxosv1.WatchRequest{Prefix: "/ov/", SinceVersion: 0}, stream)
+		}()
+
+		select {
+		case <-stream.firstEntered:
+		case err := <-done:
+			t.Fatalf("Watch exited before first Send: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for first Watch Send")
+		}
+
+		// Burst 300 creates (>256 buffer) while initial snapshot Send blocks.
+		want := map[string]string{"/ov/k000": "init"}
+		for i := 1; i <= 300; i++ {
+			k := formatOVKey("/ov/k", i)
+			if err := store.CommitKV(k, []byte("live"), "data", 1); err != nil {
+				t.Fatalf("CommitKV live %d: %v", i, err)
+			}
+			want[k] = "live"
+		}
+		// Delete k000 (which was sent live during snapshot) and k001..k015.
+		for i := 1; i <= 15; i++ {
+			k := formatOVKey("/ov/k", i)
+			if err := store.CommitKV(k, nil, "data", 2); err != nil {
+				t.Fatalf("CommitKV delete %d: %v", i, err)
+			}
+			delete(want, k)
+		}
+		release()
+
+		waitExact := func() {
+			t.Helper()
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if assertWatchMirrorExact(t, stream.snapshotEvents(), "/ov/hist-del", want) {
+					return
+				}
+				select {
+				case err := <-done:
+					t.Fatalf("Watch exited prematurely: %v", err)
+				default:
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			t.Fatalf("Watch mirror failed to converge to exact %d-key map after overflow", len(want))
+		}
+		waitExact()
+
+		// Trigger a second steady-state overflow burst in the main select loop
+		// (including deleting /ov/k000 which was previously sent live).
+		if err := store.CommitKV("/ov/k000", nil, "data", 2); err != nil {
+			t.Fatalf("CommitKV delete k000: %v", err)
+		}
+		delete(want, "/ov/k000")
+		for i := 1; i <= 300; i++ {
+			k := formatOVKey("/ov/s", i)
+			if err := store.CommitKV(k, []byte("steady"), "data", 1); err != nil {
+				t.Fatalf("CommitKV steady %d: %v", i, err)
+			}
+			want[k] = "steady"
+		}
+		waitExact()
+
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatalf("Watch returned error: %v", err)
+		}
+	})
+
+	t.Run("SinceVersionPositiveDeliversNewTombstonesAcrossOverflow", func(t *testing.T) {
+		agentID, store, acceptor, cell, cleanup := setupTestGRPCServer(t)
+		defer cleanup()
+
+		ident, _ := store.GetIdentity("")
+		srv := NewPaxosServer(agentID, ident, store, acceptor, cell)
+
+		// Old tombstone at version 1 (<= SinceVersion 1) must stay suppressed.
+		if err := store.CommitKV("/ovs/old-del", nil, "data", 1); err != nil {
+			t.Fatalf("CommitKV old-del: %v", err)
+		}
+		if err := store.CommitKV("/ovs/live", []byte("v2"), "data", 2); err != nil {
+			t.Fatalf("CommitKV live v2: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		stream := &blockingWatchStream{
+			fakeWatchStream: fakeWatchStream{ctx: ctx, notify: make(chan struct{}, 1024)},
+			blockOnKey:      "/ovs/live",
+			firstEntered:    make(chan struct{}),
+			release:         make(chan struct{}),
+		}
+		var relOnce sync.Once
+		release := func() { relOnce.Do(func() { close(stream.release) }) }
+		defer release()
+		defer cancel()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- srv.Watch(&paxosv1.WatchRequest{Prefix: "/ovs/", SinceVersion: 1}, stream)
+		}()
+
+		select {
+		case <-stream.firstEntered:
+		case err := <-done:
+			t.Fatalf("Watch exited before first Send: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for first Watch Send")
+		}
+
+		want := map[string]string{"/ovs/live": "v2"}
+		for i := 1; i <= 290; i++ {
+			k := formatOVKey("/ovs/k", i)
+			if err := store.CommitKV(k, []byte("v1"), "data", 1); err != nil {
+				t.Fatalf("CommitKV %d: %v", i, err)
+			}
+			want[k] = "v1"
+		}
+		// Delete /ovs/k001..k005 at version 2 (> SinceVersion 1); tombstones must be delivered.
+		for i := 1; i <= 5; i++ {
+			k := formatOVKey("/ovs/k", i)
+			if err := store.CommitKV(k, nil, "data", 2); err != nil {
+				t.Fatalf("CommitKV delete %d: %v", i, err)
+			}
+			delete(want, k)
+		}
+		release()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			events := stream.snapshotEvents()
+			if assertWatchMirrorExact(t, events, "/ovs/old-del", want) {
+				seenTombstones := 0
+				for _, ev := range events {
+					if ev.Deleted && strings.HasPrefix(ev.Key, "/ovs/k00") {
+						seenTombstones++
+					}
+				}
+				if seenTombstones == 5 {
+					cancel()
+					if err := <-done; err != nil {
+						t.Fatalf("Watch returned error: %v", err)
+					}
+					return
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		cancel()
+		<-done
+		t.Fatalf("SinceVersion=1 Watch failed to converge with 5 tombstones after overflow")
+	})
 }
 
 func TestRunGRPCServerWithTLS13MTLS(t *testing.T) {
