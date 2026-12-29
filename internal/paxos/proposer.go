@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -32,7 +33,7 @@ type Proposer struct {
 	electorateSize int
 	selfExcluded   bool
 	acceptor       *Acceptor
-	adoptValidator func(ctx context.Context, key string, val []byte) error
+	adoptValidator func(ctx context.Context, key string, acceptedID *paxosv1.ProposalID, val []byte) error
 	mu             sync.Mutex
 	nextNum        uint64
 	slotMu         sync.Mutex
@@ -92,16 +93,35 @@ func (p *Proposer) acquireSlot(ctx context.Context, key string) (func(), error) 
 }
 
 // SetAdoptValidator configures an optional validation callback consulted for
-// membership slots in both proposeTracked and resolveSlot before adopting a
-// value returned by Phase 1. Returning a non-nil error does not unconditionally
-// block adoption; the value is discarded only if Phase 1 promises also form a
-// Paxos Quorum Unchosen Certificate (fewer than majority acceptors could have
+// guarded slots in both proposeTracked and resolveSlot before adopting a value
+// returned by Phase 1. Returning a non-nil error does not unconditionally block
+// adoption; the value is discarded only if Phase 1 promises also form a Paxos
+// Quorum Unchosen Certificate (fewer than majority acceptors could have
 // accepted any ballot prior to this round). Callbacks must not re-entrantly
 // invoke Propose or ResolveSlot on the same slot key, because the per-slot
 // serialization lock is held for the duration of the round.
 // Parameters:
-//   - v: validation callback returning non-nil if val fails membership validation.
+//   - v: validation callback returning non-nil if val fails slot validation.
 func (p *Proposer) SetAdoptValidator(v func(ctx context.Context, key string, val []byte) error) {
+	if v == nil {
+		p.SetSlotAdoptValidator(nil)
+		return
+	}
+	p.SetSlotAdoptValidator(func(ctx context.Context, key string, _ *paxosv1.ProposalID, val []byte) error {
+		return v(ctx, key, val)
+	})
+}
+
+// SetSlotAdoptValidator configures an optional validation callback receiving
+// the Phase 1 accepted ProposalID alongside the slot key and value before
+// adopting a provably-unchosen value on guarded (membership or lock-protected)
+// slots. Callbacks must not re-entrantly invoke Propose or ResolveSlot on the
+// same slot key.
+//
+// Parameters:
+//   - v: validation callback returning non-nil if adopting val should be
+//     rejected when Phase 1 forms a Quorum Unchosen Certificate.
+func (p *Proposer) SetSlotAdoptValidator(v func(ctx context.Context, key string, acceptedID *paxosv1.ProposalID, val []byte) error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.adoptValidator = v
@@ -112,13 +132,22 @@ func isMembershipSlot(key string) bool {
 }
 
 func (p *Proposer) isProvablyUnchosenRejectedMembership(ctx context.Context, key string, val []byte, promises []*paxosv1.PromiseResponse, total int) bool {
-	if !isMembershipSlot(key) || total <= 0 || ctx.Err() != nil {
+	return p.isProvablyUnchosenRejectedSlot(ctx, key, nil, val, promises, total)
+}
+
+// hasUnchosenCertificate reports whether Phase 1 promises prove no value could
+// have been accepted by a majority quorum prior to this round.
+//
+// Parameters:
+//   - promises: positive Phase 1 PromiseResponse messages gathered so far.
+//   - total: voting electorate size (must be > 0).
+//
+// Returns true if total > 0 and fewer than total/2+1 voters could hold a prior
+// accepted value.
+func hasUnchosenCertificate(promises []*paxosv1.PromiseResponse, total int) bool {
+	if total <= 0 {
 		return false
 	}
-	// Check the unchosen certificate against majority (the smallest quorum that
-	// could have committed a membership slot) BEFORE calling adoptValidator to
-	// avoid needless network Pings on committed slots and prevent QuorumAll
-	// callers from falsely discarding majority-committed values.
 	majority := total/2 + 1
 	emptyPromises := 0
 	for _, pr := range promises {
@@ -126,7 +155,72 @@ func (p *Proposer) isProvablyUnchosenRejectedMembership(ctx context.Context, key
 			emptyPromises++
 		}
 	}
-	if total-emptyPromises >= majority {
+	return total-emptyPromises < majority
+}
+
+func (p *Proposer) selectSurvivingAdoptedValue(
+	ctx context.Context,
+	key string,
+	promises []*paxosv1.PromiseResponse,
+	total int,
+) (*paxosv1.ProposalID, []byte, bool) {
+	var candidates []*paxosv1.PromiseResponse
+	for _, pr := range promises {
+		if pr.HighestAcceptedId != nil {
+			candidates = append(candidates, pr)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil, nil, false
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return isGreater(candidates[i].HighestAcceptedId, candidates[j].HighestAcceptedId)
+	})
+	unchosen := hasUnchosenCertificate(promises, total)
+	discardedAny := false
+	for _, cand := range candidates {
+		if isScrubbedSlotEnvelope(cand.HighestAcceptedValue) {
+			return nil, nil, false
+		}
+		if p.isProvablyUnchosenRejectedSlot(ctx, key, cand.HighestAcceptedId, cand.HighestAcceptedValue, promises, total) {
+			glog.Warningf("Proposer(%s): Discarding provably unchosen rejected orphan (ballot %d/%s) on %s",
+				p.agentID, cand.HighestAcceptedId.GetNumber(), cand.HighestAcceptedId.GetAgentId(), key)
+			discardedAny = true
+			continue
+		}
+		val := cand.HighestAcceptedValue
+		if !unchosen {
+			val = markSlotEnvelopeAdopted(val)
+		}
+		return cand.HighestAcceptedId, val, false
+	}
+	return nil, nil, discardedAny
+}
+
+func (p *Proposer) scrubDiscardedOrphan(ctx context.Context, peers []PeerClient, key string, proposalID *paxosv1.ProposalID, nonce string, required int) {
+	if ctx.Err() != nil {
+		return
+	}
+	_, _, _ = p.sendAcceptWithReachability(ctx, peers, key, proposalID, wrapScrubbedSlotValue(), nonce, required, true)
+}
+
+func (p *Proposer) isProvablyUnchosenRejectedSlot(ctx context.Context, key string, acceptedID *paxosv1.ProposalID, val []byte, promises []*paxosv1.PromiseResponse, total int) bool {
+	if !isGuardedSlot(key) || total <= 0 || ctx.Err() != nil || isScrubbedSlotEnvelope(val) {
+		return false
+	}
+	if !isMembershipSlot(key) {
+		if acceptedID != nil && acceptedID.GetNumber() == 0 {
+			return false
+		}
+		if mode, _, _, _, isV2 := unwrapSlotEnvelope(val); isV2 && mode == "p2c" {
+			return false
+		}
+	}
+	// Check the unchosen certificate against majority (the smallest quorum that
+	// could have committed a slot) BEFORE calling adoptValidator to avoid
+	// needless network RPCs on committed slots and prevent QuorumAll callers
+	// from falsely discarding majority-committed values.
+	if !hasUnchosenCertificate(promises, total) {
 		return false
 	}
 	p.mu.Lock()
@@ -135,7 +229,7 @@ func (p *Proposer) isProvablyUnchosenRejectedMembership(ctx context.Context, key
 	if av == nil {
 		return false
 	}
-	err := av(ctx, key, val)
+	err := av(ctx, key, acceptedID, val)
 	if ctx.Err() != nil {
 		return false
 	}
@@ -281,24 +375,21 @@ func (p *Proposer) proposeTracked(ctx context.Context, key string, proposed []by
 		return nil, false, fmt.Errorf("failed to reach quorum in Phase 1 (Prepare): got %d, need %d", len(promises), required)
 	}
 
-	// Pick the value from the highest accepted proposal
+	// Pick the highest-ballot surviving accepted proposal (falling back to
+	// lower-ballot promises if higher-ballot unchosen orphans are rejected).
+	// Only promote a surviving value to un-fenceable "p2c" when Phase 1 did NOT
+	// form a Quorum Unchosen Certificate; otherwise keep it tagged "fresh" so
+	// acceptors can still fence it if Phase 2 stalls past lease expiry.
+	highestID, adoptedVal, needScrub := p.selectSurvivingAdoptedValue(ctx, key, promises, total)
 	value := proposed
-	var highestID *paxosv1.ProposalID
-	for _, promise := range promises {
-		if promise.HighestAcceptedId != nil {
-			if isGreater(promise.HighestAcceptedId, highestID) {
-				highestID = promise.HighestAcceptedId
-				value = promise.HighestAcceptedValue
-			}
-		}
-	}
-	if highestID != nil && p.isProvablyUnchosenRejectedMembership(ctx, key, value, promises, total) {
-		glog.Warningf("Proposer(%s): Discarding provably unchosen rejected membership orphan on %s", p.agentID, key)
-		highestID = nil
-		value = proposed
+	if highestID != nil {
+		value = adoptedVal
 	}
 	if highestID == nil && beforeFreshAccept != nil {
 		if err := beforeFreshAccept(); err != nil {
+			if needScrub {
+				p.scrubDiscardedOrphan(ctx, peers, key, proposalID, nonce, required)
+			}
 			return nil, false, err
 		}
 	}
@@ -431,19 +522,11 @@ func (p *Proposer) resolveSlot(ctx context.Context, key string, qt QuorumType) (
 			return false, nil, fmt.Errorf("failed to reach quorum in Phase 1 (Prepare) while resolving %s: got %d, need %d", key, len(promises), required)
 		}
 
-		var highestID *paxosv1.ProposalID
-		var highestVal []byte
-		for _, promise := range promises {
-			if promise.HighestAcceptedId != nil && isGreater(promise.HighestAcceptedId, highestID) {
-				highestID = promise.HighestAcceptedId
-				highestVal = promise.HighestAcceptedValue
-			}
-		}
-		if highestID != nil && p.isProvablyUnchosenRejectedMembership(ctx, key, highestVal, promises, total) {
-			glog.Warningf("Proposer(%s): Discarding provably unchosen rejected membership orphan while resolving %s", p.agentID, key)
-			highestID = nil
-		}
+		highestID, highestVal, needScrub := p.selectSurvivingAdoptedValue(ctx, key, promises, total)
 		if highestID == nil {
+			if needScrub {
+				p.scrubDiscardedOrphan(ctx, peers, key, proposalID, nonce, required)
+			}
 			return false, nil, nil
 		}
 
@@ -590,14 +673,11 @@ func (p *Proposer) sendPrepareWithReachability(ctx context.Context, peers []Peer
 		}(peer)
 	}
 
-	pollAllMembership := isMembershipSlot(key)
+	pollAllGuarded := isGuardedSlot(key)
 	emptyPromises := 0
-	sawAccepted := false
 	for _, pr := range promises {
 		if pr.HighestAcceptedId == nil {
 			emptyPromises++
-		} else {
-			sawAccepted = true
 		}
 	}
 	var graceTimer *time.Timer
@@ -636,18 +716,18 @@ func (p *Proposer) sendPrepareWithReachability(ctx context.Context, peers []Peer
 				promises = append(promises, res.resp)
 				if res.resp.HighestAcceptedId == nil {
 					emptyPromises++
-				} else {
-					sawAccepted = true
 				}
 				if len(promises) >= required {
-					// Return immediately if not a membership slot, or if no accepted
-					// value was seen and empty promises already prove no prior value
-					// could have been chosen by a majority.
+					// Return immediately if not a guarded slot, if a majority
+					// already returned accepted values, or if empty promises
+					// already prove no prior value could have been chosen.
 					total := len(peers) + 1
 					if selfExcluded {
 						total = len(peers)
 					}
-					if !pollAllMembership || (!sawAccepted && total-emptyPromises < total/2+1) {
+					majority := total/2 + 1
+					acceptedCount := len(promises) - emptyPromises
+					if !pollAllGuarded || acceptedCount >= majority || total-emptyPromises < majority {
 						return promises, rejections, errCount
 					}
 					if graceTimer == nil && remaining > 1 {
@@ -708,10 +788,10 @@ func (p *Proposer) sendAcceptWithReachability(ctx context.Context, peers []PeerC
 	selfExcluded := p.selfExcluded
 	p.mu.Unlock()
 
-	// Defer local Accept on membership slots when remote peers are needed so an
-	// asymmetrically cut node never poisons its own acceptor_state with a removal
-	// that remote peers reject.
-	deferSelfAccept := isMembershipSlot(key) && required > 1 && !selfExcluded && len(peers) > 0
+	// Defer local Accept on guarded (membership and lock-protected) slots when
+	// remote peers are needed so an asymmetrically cut node never poisons its
+	// own acceptor_state with an unchosen orphan that peers reject.
+	deferSelfAccept := isGuardedSlot(key) && required > 1 && !selfExcluded && len(peers) > 0 && !isScrubbedSlotEnvelope(value)
 	selfAttempted := false
 	acceptSelf := func(acceptCtx context.Context) {
 		if selfAttempted || selfExcluded {

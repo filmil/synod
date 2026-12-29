@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
@@ -115,26 +116,150 @@ func NewCell(agentID string, store *state.Store, ident *identity.Identity, accep
 		missedEndpointCount: make(map[string]int),
 	}
 	c.acceptor.SetValidator(c.validateAccept)
-	c.proposer.SetAdoptValidator(func(ctx context.Context, key string, val []byte) error {
-		return c.validateAccept(ctx, &paxosv1.AcceptRequest{
-			AgentId: c.agentID,
-			Key:     key,
-			Value:   val,
-		})
-	})
+	c.proposer.SetSlotAdoptValidator(c.validateAdopt)
 	if factory != nil {
 		c.refreshPeers(context.Background())
 	}
 	return c
 }
 
-func (c *Cell) validateAccept(ctx context.Context, req *paxosv1.AcceptRequest) error {
-	// Only validate membership updates
-	if !strings.HasPrefix(req.Key, constants.PeersKey+"@") {
+func parseVersionedSlotKey(slotKey string) (string, bool) {
+	idx := strings.LastIndexByte(slotKey, '@')
+	if idx <= 0 || idx >= len(slotKey)-1 || !strings.HasPrefix(slotKey, "/") {
+		return "", false
+	}
+	for i := idx + 1; i < len(slotKey); i++ {
+		if slotKey[i] < '0' || slotKey[i] > '9' {
+			return "", false
+		}
+	}
+	return slotKey[:idx], true
+}
+
+func ancestorLockPaths(key string) []string {
+	if err := state.ValidateKey(key); err != nil {
 		return nil
 	}
+	var parts []string
+	for _, part := range strings.Split(key, "/") {
+		if part != "" {
+			parts = append(parts, part)
+		}
+	}
+	if len(parts) <= 1 {
+		return nil
+	}
+	var lockPaths []string
+	currentPath := ""
+	for _, part := range parts[:len(parts)-1] {
+		currentPath += "/" + part
+		if part == constants.LockableSegment {
+			lockPaths = append(lockPaths, currentPath)
+		}
+	}
+	return lockPaths
+}
 
-	_, payload := unwrapSlotValue(req.Value)
+func parseLockProtectedSlot(slotKey string) (string, []string, bool) {
+	dataKey, ok := parseVersionedSlotKey(slotKey)
+	if !ok || dataKey == constants.PeersKey {
+		return "", nil, false
+	}
+	lockPaths := ancestorLockPaths(dataKey)
+	if len(lockPaths) == 0 {
+		return "", nil, false
+	}
+	return dataKey, lockPaths, true
+}
+
+func isLockProtectedSlot(slotKey string) bool {
+	_, _, ok := parseLockProtectedSlot(slotKey)
+	return ok
+}
+
+// isGuardedSlot reports whether slotKey is a membership or lock-protected
+// consensus slot that requires Quorum Unchosen Certificate polling, orphan
+// adoption checks, and deferred self-acceptance.
+func isGuardedSlot(slotKey string) bool {
+	return isMembershipSlot(slotKey) || isLockProtectedSlot(slotKey)
+}
+
+// lockLeaseRecord mirrors userapi.LockData (internal/userapi imports paxos, so
+// internal/paxos cannot import userapi without creating a cycle).
+type lockLeaseRecord struct {
+	AgentID   string `json:"agent_id"`
+	ExpiresAt int64  `json:"expires_at"`
+}
+
+func (c *Cell) hasLocalActiveLock(lockPath, holder string) bool {
+	raw, _, _, deleted, err := c.store.GetKVEntry(lockPath)
+	if err != nil || deleted || len(raw) == 0 {
+		return false
+	}
+	var lease lockLeaseRecord
+	if err := json.Unmarshal(raw, &lease); err != nil {
+		return false
+	}
+	return lease.AgentID == holder && lease.ExpiresAt > time.Now().UnixNano()
+}
+
+// verifyActiveLockHolder checks that holder holds an unexpired lease on every
+// path in lockPaths. When peers are connected, it always refreshes each lock
+// key via bounded SyncKeyQuorum (using maxPaxosRoundTimeout, capped by ctx) so
+// a lagging minority replica holding a stale unexpired lease after a
+// QuorumMajority release/takeover cannot bypass fencing.
+//
+// Parameters:
+//   - ctx: parent context bounding each SyncKeyQuorum RPC.
+//   - lockPaths: ancestor _lockable paths guarding the target key.
+//   - holder: agent ID required to hold an active lease on every lock path.
+//   - failOpenOnSyncErr: when true (used by validateAdopt), skips only the
+//     failing lock path on a transient SyncKeyQuorum error and continues
+//     checking remaining ancestor locks unless ctx is canceled; when false
+//     (used by validateAccept), fails closed on any sync error.
+//
+// Returns nil if every lock path is confirmed active for holder (or skipped
+// under failOpenOnSyncErr), and a non-nil error otherwise.
+func (c *Cell) verifyActiveLockHolder(ctx context.Context, lockPaths []string, holder string, failOpenOnSyncErr bool) error {
+	hasPeers := len(c.GetActivePeers()) > 0
+	for _, lockPath := range lockPaths {
+		if hasPeers {
+			if ctx.Err() != nil {
+				if failOpenOnSyncErr {
+					return nil
+				}
+				return fmt.Errorf("lock verification canceled for %s: %w", lockPath, ctx.Err())
+			}
+			syncCtx, syncCancel := context.WithTimeout(ctx, maxPaxosRoundTimeout)
+			syncErr := c.SyncKeyQuorum(syncCtx, lockPath, QuorumMajority)
+			syncCancel()
+			if syncErr != nil {
+				if failOpenOnSyncErr {
+					if ctx.Err() != nil {
+						return nil
+					}
+					continue
+				}
+				if !c.hasLocalActiveLock(lockPath, holder) {
+					return fmt.Errorf("unable to confirm active lock %s for %s: %w", lockPath, holder, syncErr)
+				}
+				// Even with a local unexpired entry, fail closed on Accept when
+				// quorum refresh could not confirm the lock was not released.
+				return fmt.Errorf("unable to refresh lock %s against majority for %s: %w", lockPath, holder, syncErr)
+			}
+		}
+		if !c.hasLocalActiveLock(lockPath, holder) {
+			return fmt.Errorf("%s does not hold active lock %s", holder, lockPath)
+		}
+	}
+	return nil
+}
+
+func (c *Cell) validateMembershipAccept(ctx context.Context, reqAgentID string, rawVal []byte) error {
+	if isScrubbedSlotEnvelope(rawVal) {
+		return nil
+	}
+	_, payload := unwrapSlotValue(rawVal)
 	var newPeers map[string]state.PeerInfo
 	if err := json.Unmarshal(payload, &newPeers); err != nil {
 		return fmt.Errorf("failed to unmarshal proposed peers: %w", err)
@@ -150,18 +275,79 @@ func (c *Cell) validateAccept(ctx context.Context, req *paxosv1.AcceptRequest) e
 		if _, ok := newPeers[currID]; !ok {
 			// currID is being removed.
 			// If the proposal comes from the node being removed (voluntary shutdown), allow it.
-			if currID == req.AgentId {
+			if currID == reqAgentID {
 				continue
 			}
 
 			// Otherwise, verify if it's truly unreachable
-			glog.Infof("Cell(%s): Validating removal of peer %s proposed by %s", c.agentID, currID, req.AgentId)
+			glog.Infof("Cell(%s): Validating removal of peer %s proposed by %s", c.agentID, currID, reqAgentID)
 			if err := c.pingNode(ctx, currID, currInfo); err == nil {
 				return fmt.Errorf("refusing removal of reachable peer %s", currID)
 			} else {
 				glog.Infof("Cell(%s): Peer %s confirmed unreachable (%v), allowing removal", c.agentID, currID, err)
 			}
 		}
+	}
+	return nil
+}
+
+func (c *Cell) validateAdopt(ctx context.Context, key string, acceptedID *paxosv1.ProposalID, val []byte) error {
+	if isScrubbedSlotEnvelope(val) {
+		return nil
+	}
+	if strings.HasPrefix(key, constants.PeersKey+"@") {
+		return c.validateMembershipAccept(ctx, c.agentID, val)
+	}
+	if c.getLockChecker() == nil {
+		return nil
+	}
+	dataKey, lockPaths, ok := parseLockProtectedSlot(key)
+	if !ok {
+		return nil
+	}
+	mode, authorID, _, _, isV2 := unwrapSlotEnvelope(val)
+	if isV2 && mode == "p2c" {
+		return nil
+	}
+	if authorID == "" && acceptedID != nil && acceptedID.GetNumber() > 0 {
+		authorID = acceptedID.GetAgentId()
+	}
+	if authorID == "" {
+		return nil
+	}
+	if err := c.verifyActiveLockHolder(ctx, lockPaths, authorID, true); err != nil {
+		return fmt.Errorf("refusing unchosen orphan adoption on %s: %w", dataKey, err)
+	}
+	return nil
+}
+
+func (c *Cell) validateAccept(ctx context.Context, req *paxosv1.AcceptRequest) error {
+	if strings.HasPrefix(req.Key, constants.PeersKey+"@") {
+		return c.validateMembershipAccept(ctx, req.AgentId, req.Value)
+	}
+	if c.getLockChecker() == nil {
+		return nil
+	}
+	dataKey, lockPaths, ok := parseLockProtectedSlot(req.Key)
+	if !ok {
+		return nil
+	}
+	mode, authorID, _, _, isV2 := unwrapSlotEnvelope(req.Value)
+	// Never block Phase-1-adopted P2c writes or legacy v1 envelopes on Accept
+	// (preserving Paxos P2c safety for ReadRepair and ResolveSlot).
+	if !isV2 || mode != "fresh" {
+		return nil
+	}
+	if _, curAccID, curAccVal, err := c.store.GetAcceptorState(req.Key); err == nil &&
+		isEqual(req.ProposalId, curAccID) && bytes.Equal(req.Value, curAccVal) {
+		return nil
+	}
+	holder := authorID
+	if holder == "" {
+		holder = req.AgentId
+	}
+	if err := c.verifyActiveLockHolder(ctx, lockPaths, holder, false); err != nil {
+		return fmt.Errorf("refusing fresh Accept on %s: %w", dataKey, err)
 	}
 	return nil
 }
@@ -612,9 +798,33 @@ func (c *Cell) VotingMemberCount() int {
 	return total
 }
 
-const slotEnvelopeMagic = "\x00synod-slot-v1:"
+const (
+	slotEnvelopeMagic          = "\x00synod-slot-v1:"
+	slotEnvelopeV2SubPrefix    = "\x01v2:"
+	slotEnvelopeScrubbedHeader = "\x01scrubbed"
+)
+
+// wrapScrubbedSlotValue returns an internal marker envelope written to
+// acceptor_state after a Quorum Unchosen Certificate proves all lower-ballot
+// orphans on a guarded slot were unchosen and rejected, preventing later
+// minority faults from resurrecting them without advancing the KV version.
+func wrapScrubbedSlotValue() []byte {
+	return []byte(slotEnvelopeMagic + slotEnvelopeScrubbedHeader + "\x00")
+}
+
+// isScrubbedSlotEnvelope reports whether raw is the internal scrubbed-orphan
+// marker produced by wrapScrubbedSlotValue.
+func isScrubbedSlotEnvelope(raw []byte) bool {
+	return bytes.Equal(raw, []byte(slotEnvelopeMagic+slotEnvelopeScrubbedHeader+"\x00"))
+}
+
+func stripSlotHeaderDelimiters(s string) string {
+	s = strings.ReplaceAll(s, "\x00", "")
+	return strings.ReplaceAll(s, "\x01", "")
+}
 
 func wrapSlotValue(opID string, payload []byte) []byte {
+	opID = stripSlotHeaderDelimiters(opID)
 	hdr := slotEnvelopeMagic + opID + "\x00"
 	out := make([]byte, len(hdr)+len(payload))
 	copy(out, hdr)
@@ -622,16 +832,85 @@ func wrapSlotValue(opID string, payload []byte) []byte {
 	return out
 }
 
-func unwrapSlotValue(raw []byte) (string, []byte) {
+func wrapAuthorSlotValue(mode, authorID, opID string, payload []byte) []byte {
+	mode = stripSlotHeaderDelimiters(mode)
+	authorID = stripSlotHeaderDelimiters(authorID)
+	opID = stripSlotHeaderDelimiters(opID)
+	hdr := slotEnvelopeMagic + slotEnvelopeV2SubPrefix + mode + "\x01" + authorID + "\x01" + opID + "\x00"
+	out := make([]byte, len(hdr)+len(payload))
+	copy(out, hdr)
+	copy(out[len(hdr):], payload)
+	return out
+}
+
+// unwrapSlotEnvelope decodes a v1-compatible v2 or legacy v1 Paxos slot
+// value envelope. Because v2 metadata is encoded inside v1's NUL-terminated
+// opID header using '\x01' sub-delimiters, pre-v2 binaries scanning to the
+// first '\x00' still extract payload identically without header corruption.
+//
+// Parameters:
+//   - raw: encoded slot value bytes (or raw payload if unframed).
+//
+// Returns mode ("fresh" or "p2c" for v2, empty otherwise), authorID (v2
+// writer agent ID), opID (operation identifier), payload (inner user bytes),
+// and isV2 (true only for well-formed v2 sub-headers).
+func unwrapSlotEnvelope(raw []byte) (mode, authorID, opID string, payload []byte, isV2 bool) {
 	if !bytes.HasPrefix(raw, []byte(slotEnvelopeMagic)) {
-		return "", raw
+		return "", "", "", raw, false
 	}
 	rest := raw[len(slotEnvelopeMagic):]
 	sep := bytes.IndexByte(rest, 0)
 	if sep < 0 {
-		return "", raw
+		return "", "", "", raw, false
 	}
-	return string(rest[:sep]), rest[sep+1:]
+	hdr := string(rest[:sep])
+	body := rest[sep+1:]
+	if strings.HasPrefix(hdr, slotEnvelopeV2SubPrefix) {
+		v2Rest := hdr[len(slotEnvelopeV2SubPrefix):]
+		s1 := strings.IndexByte(v2Rest, '\x01')
+		if s1 >= 0 {
+			afterMode := v2Rest[s1+1:]
+			s2 := strings.IndexByte(afterMode, '\x01')
+			if s2 >= 0 {
+				return v2Rest[:s1], afterMode[:s2], afterMode[s2+1:], body, true
+			}
+		}
+	}
+	return "", "", hdr, body, false
+}
+
+func wrapLockCheckerError(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		strings.Contains(msg, "failed to read lock") ||
+		strings.Contains(msg, "failed to sync") {
+		return fmt.Errorf("lock check transiently unavailable: %w", err)
+	}
+	return backoff.Permanent(fmt.Errorf("write refused by lock policy: %w", err))
+}
+
+// markSlotEnvelopeAdopted rewrites a v2 "fresh" slot envelope to mode "p2c"
+// while preserving authorID, opID, and payload.
+//
+// Parameters:
+//   - raw: encoded slot value bytes returned by Phase 1.
+//
+// Returns raw unchanged unless it is a well-formed v2 "fresh" envelope.
+func markSlotEnvelopeAdopted(raw []byte) []byte {
+	mode, authorID, opID, payload, isV2 := unwrapSlotEnvelope(raw)
+	if !isV2 || mode != "fresh" {
+		return raw
+	}
+	return wrapAuthorSlotValue("p2c", authorID, opID, payload)
+}
+
+func unwrapSlotValue(raw []byte) (string, []byte) {
+	_, _, opID, payload, _ := unwrapSlotEnvelope(raw)
+	return opID, payload
 }
 
 // ProposeSlot runs a single Paxos consensus instance at key@targetVersion
@@ -664,12 +943,12 @@ func (c *Cell) ProposeSlot(ctx context.Context, key string, targetVersion uint64
 	if targetVersion == 0 {
 		return false, false, backoff.Permanent(fmt.Errorf("targetVersion must be >= 1"))
 	}
-	if opID == "" || strings.ContainsRune(opID, 0) {
+	if opID == "" || strings.ContainsAny(opID, "\x00\x01") {
 		return false, false, backoff.Permanent(fmt.Errorf("invalid proposal opID"))
 	}
 	if checker := c.getLockChecker(); checker != nil {
 		if err := checker(ctx, key); err != nil {
-			return false, false, backoff.Permanent(fmt.Errorf("write refused by lock policy: %w", err))
+			return false, false, wrapLockCheckerError(err)
 		}
 	}
 	if err := c.ensurePeers(ctx); err != nil {
@@ -679,15 +958,32 @@ func (c *Cell) ProposeSlot(ctx context.Context, key string, targetVersion uint64
 	instanceKey := fmt.Sprintf("%s@%d", key, targetVersion)
 	glog.Infof("Cell(%s): Proposing slot %s (op=%s)", c.agentID, instanceKey, opID)
 
+	var beforeFreshAccept func() error
+	proposedRaw := wrapSlotValue(opID, value)
+	if len(ancestorLockPaths(key)) > 0 {
+		if strings.ContainsAny(c.agentID, "\x00\x01") {
+			return false, false, backoff.Permanent(fmt.Errorf("invalid agentID containing control delimiter"))
+		}
+		proposedRaw = wrapAuthorSlotValue("fresh", c.agentID, opID, value)
+		beforeFreshAccept = func() error {
+			if checker := c.getLockChecker(); checker != nil {
+				if err := checker(ctx, key); err != nil {
+					return wrapLockCheckerError(err)
+				}
+			}
+			return nil
+		}
+	}
+
 	chosenRaw, uncertain, err := c.proposer.proposeTracked(
 		ctx,
 		instanceKey,
-		wrapSlotValue(opID, value),
+		proposedRaw,
 		func(raw []byte) bool {
 			gotOp, _ := unwrapSlotValue(raw)
 			return gotOp == opID
 		},
-		nil,
+		beforeFreshAccept,
 		qt,
 	)
 	if err != nil {
@@ -733,14 +1029,14 @@ func (c *Cell) ResolveSlot(ctx context.Context, key string, targetVersion uint64
 	if targetVersion == 0 {
 		return false, backoff.Permanent(fmt.Errorf("targetVersion must be >= 1"))
 	}
-	if opID == "" || strings.ContainsRune(opID, 0) {
+	if opID == "" || strings.ContainsAny(opID, "\x00\x01") {
 		return false, backoff.Permanent(fmt.Errorf("invalid proposal opID"))
 	}
 
 	beforeFreshAccept := func() error {
 		if checker := c.getLockChecker(); checker != nil {
 			if err := checker(ctx, key); err != nil {
-				return backoff.Permanent(fmt.Errorf("write refused by lock policy: %w", err))
+				return wrapLockCheckerError(err)
 			}
 		}
 		return nil
@@ -748,7 +1044,14 @@ func (c *Cell) ResolveSlot(ctx context.Context, key string, targetVersion uint64
 	if err := c.ensurePeers(ctx); err != nil {
 		return false, err
 	}
-	chosenRaw, _, err := c.proposer.proposeTracked(ctx, fmt.Sprintf("%s@%d", key, targetVersion), wrapSlotValue(opID, value), nil, beforeFreshAccept, qt)
+	proposedRaw := wrapSlotValue(opID, value)
+	if len(ancestorLockPaths(key)) > 0 {
+		if strings.ContainsAny(c.agentID, "\x00\x01") {
+			return false, backoff.Permanent(fmt.Errorf("invalid agentID containing control delimiter"))
+		}
+		proposedRaw = wrapAuthorSlotValue("fresh", c.agentID, opID, value)
+	}
+	chosenRaw, _, err := c.proposer.proposeTracked(ctx, fmt.Sprintf("%s@%d", key, targetVersion), proposedRaw, nil, beforeFreshAccept, qt)
 	if err != nil {
 		return false, err
 	}
@@ -1478,7 +1781,11 @@ func (c *Cell) catchUp(ctx context.Context, p PeerClient, key string) error {
 		} else if curAccID == nil {
 			slotVal := val
 			if resp.Type != "membership" && key != constants.PeersKey {
-				slotVal = wrapSlotValue("", val)
+				if len(ancestorLockPaths(key)) > 0 {
+					slotVal = wrapAuthorSlotValue("p2c", "", "", val)
+				} else {
+					slotVal = wrapSlotValue("", val)
+				}
 			}
 			if err := c.store.SetAcceptedValue(slotKey, &paxosv1.ProposalID{Number: 0, AgentId: p.AgentID()}, slotVal); err != nil {
 				glog.Errorf("Cell(%s): Failed to set accepted value during catchup: %v", c.agentID, err)
