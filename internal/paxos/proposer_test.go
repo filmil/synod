@@ -531,7 +531,7 @@ func TestProposer_ResolveSlot_UndecidedAndPreemptionRetry(t *testing.T) {
 		t.Fatalf("expected \"v2\", got %q", payload)
 	}
 
-	// 5. Exhausting maxAttempts (3) on persistent Phase 1 rejections returns error.
+	// 5. Exhausting maxResolveSlotAttempts (6) on persistent Phase 1 rejections wraps ErrResolveSlotContention.
 	exhaustCalls := 0
 	alwaysReject := &hookPeer{
 		mockPeer: mockPeer{agentID: "p1"},
@@ -545,8 +545,58 @@ func TestProposer_ResolveSlot_UndecidedAndPreemptionRetry(t *testing.T) {
 		},
 	}
 	pExhaust := NewProposer("proposer-agent", nil, []PeerClient{alwaysReject, offline}, acceptor)
-	if _, _, err := pExhaust.resolveSlot(context.Background(), "/res/exhaust", QuorumMajority); err == nil || exhaustCalls != 3 {
-		t.Fatalf("expected 3 attempts before failing, got calls=%d err=%v", exhaustCalls, err)
+	if _, _, err := pExhaust.resolveSlot(context.Background(), "/res/exhaust", QuorumMajority); err == nil || exhaustCalls != maxResolveSlotAttempts {
+		t.Fatalf("expected %d attempts before failing, got calls=%d err=%v", maxResolveSlotAttempts, exhaustCalls, err)
+	} else if !errors.Is(err, ErrResolveSlotContention) {
+		t.Fatalf("expected Phase 1 contention exhaustion to wrap ErrResolveSlotContention, got %v", err)
+	}
+
+	// 5b. Exhausting maxResolveSlotAttempts (6) on persistent Phase 2 rejections wraps ErrResolveSlotContention.
+	p2ExhaustCalls := 0
+	alwaysRejectAccept := &hookPeer{
+		mockPeer: mockPeer{
+			agentID: "p1",
+			prepareResp: &paxosv1.PromiseResponse{
+				AgentId:              "p1",
+				Promised:             true,
+				HighestAcceptedId:    &paxosv1.ProposalID{Number: 2, AgentId: "other"},
+				HighestAcceptedValue: wrapSlotValue("op-2", []byte("v2")),
+			},
+		},
+		acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+			p2ExhaustCalls++
+			return &paxosv1.AcceptedResponse{
+				AgentId:           "p1",
+				Accepted:          false,
+				HighestPromisedId: &paxosv1.ProposalID{Number: req.ProposalId.Number + 1, AgentId: "other"},
+			}, nil
+		},
+	}
+	p2Exhaust := NewProposer("proposer-agent", nil, []PeerClient{alwaysRejectAccept, offline}, acceptor)
+	if _, _, err := p2Exhaust.resolveSlot(context.Background(), "/res/exhaust-p2", QuorumMajority); err == nil || p2ExhaustCalls != maxResolveSlotAttempts {
+		t.Fatalf("expected %d Phase 2 attempts before failing, got calls=%d err=%v", maxResolveSlotAttempts, p2ExhaustCalls, err)
+	} else if !errors.Is(err, ErrResolveSlotContention) {
+		t.Fatalf("expected Phase 2 contention exhaustion to wrap ErrResolveSlotContention, got %v", err)
+	}
+
+	// 5c. Exponential jitter bounds and cap for resolveSlotBackoff.
+	bounds := []struct {
+		attempt int
+		lo, hi  time.Duration
+	}{
+		{-1, 12 * time.Millisecond, 38 * time.Millisecond},
+		{0, 12 * time.Millisecond, 38 * time.Millisecond},
+		{1, 25 * time.Millisecond, 75 * time.Millisecond},
+		{4, 200 * time.Millisecond, 600 * time.Millisecond},
+		{7, 200 * time.Millisecond, 600 * time.Millisecond},
+	}
+	for _, b := range bounds {
+		for i := 0; i < 20; i++ {
+			d := resolveSlotBackoff(b.attempt)
+			if d < b.lo || d > b.hi {
+				t.Fatalf("resolveSlotBackoff(%d) = %v, want in [%v, %v]", b.attempt, d, b.lo, b.hi)
+			}
+		}
 	}
 
 	// 6. Unreachable quorum (offline peer fails before rejectOne finishes under QuorumAll) fails immediately without retrying.
@@ -574,11 +624,222 @@ func TestProposer_ResolveSlot_UndecidedAndPreemptionRetry(t *testing.T) {
 	if err == nil || gotUnreachCalls > 1 {
 		t.Fatalf("expected immediate failure (<=1 call) when QuorumAll is unreachable, got calls=%d err=%v", gotUnreachCalls, err)
 	}
+	if errors.Is(err, ErrResolveSlotContention) {
+		t.Fatalf("unreachable quorum must not wrap ErrResolveSlotContention, got %v", err)
+	}
 
-	// 7. Zero-rejection failure fails in 1 attempt.
+	// 6b. Reverse ordering (fast rejection before offline peer errors under QuorumAll) fails in 1 attempt without ErrResolveSlotContention.
+	var revMu sync.Mutex
+	revCalls := 0
+	revRejDone := make(chan struct{})
+	var revRejOnce sync.Once
+	fastReject := &hookPeer{
+		mockPeer: mockPeer{agentID: "p1"},
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			revMu.Lock()
+			revCalls++
+			revMu.Unlock()
+			revRejOnce.Do(func() { close(revRejDone) })
+			return &paxosv1.PromiseResponse{
+				AgentId:           "p1",
+				Promised:          false,
+				HighestPromisedId: &paxosv1.ProposalID{Number: req.ProposalId.Number + 1, AgentId: "other"},
+			}, nil
+		},
+	}
+	slowOffline := &hookPeer{
+		mockPeer: mockPeer{agentID: "p2"},
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			select {
+			case <-revRejDone:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return nil, errors.New("offline")
+		},
+	}
+	pRev := NewProposer("proposer-agent", nil, []PeerClient{fastReject, slowOffline}, acceptor)
+	_, _, err = pRev.resolveSlot(context.Background(), "/res/unreach-rev", QuorumAll)
+	revMu.Lock()
+	gotRevCalls := revCalls
+	revMu.Unlock()
+	if err == nil || gotRevCalls != 1 {
+		t.Fatalf("expected 1 attempt on reverse-ordered QuorumAll partition, got calls=%d err=%v", gotRevCalls, err)
+	} else if errors.Is(err, ErrResolveSlotContention) {
+		t.Fatalf("reverse-ordered QuorumAll partition must not wrap ErrResolveSlotContention, got %v", err)
+	}
+
+	// 6c. Partial partition in Phase 1 (5-node QuorumMajority: self promises, p1 rejects, p2/p3 error fast, p4 blackholes)
+	// exits early without waiting for p4 and without wrapping ErrResolveSlotContention.
+	var partCalls int
+	var partMu sync.Mutex
+	partReject := &hookPeer{
+		mockPeer: mockPeer{agentID: "p1"},
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			partMu.Lock()
+			partCalls++
+			partMu.Unlock()
+			return &paxosv1.PromiseResponse{
+				AgentId:           "p1",
+				Promised:          false,
+				HighestPromisedId: &paxosv1.ProposalID{Number: req.ProposalId.Number + 1, AgentId: "other"},
+			}, nil
+		},
+	}
+	fastErr1 := &hookPeer{
+		mockPeer: mockPeer{agentID: "p2"},
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			return nil, errors.New("connection reset")
+		},
+	}
+	fastErr2 := &hookPeer{
+		mockPeer: mockPeer{agentID: "p3"},
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			return nil, errors.New("connection reset")
+		},
+	}
+	blackholePeer := &hookPeer{
+		mockPeer: mockPeer{agentID: "p4"},
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+	pPart := NewProposer("proposer-agent", nil, []PeerClient{partReject, fastErr1, fastErr2, blackholePeer}, acceptor)
+	partCtx, partCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_, _, err = pPart.resolveSlot(partCtx, "/res/unreach-part", QuorumMajority)
+	partCancel()
+	partMu.Lock()
+	gotPartCalls := partCalls
+	partMu.Unlock()
+	if err == nil || gotPartCalls != 1 {
+		t.Fatalf("expected 1 attempt on partial Phase 1 partition, got calls=%d err=%v", gotPartCalls, err)
+	}
+	if errors.Is(err, ErrResolveSlotContention) {
+		t.Fatalf("partial Phase 1 partition must not wrap ErrResolveSlotContention, got %v", err)
+	}
+
+	// 6d. Phase 2 unreachable quorum under QuorumAll (1 accept rejection + 1 offline peer) fails in 1 attempt without ErrResolveSlotContention.
+	var p2UnreachMu sync.Mutex
+	p2UnreachCalls := 0
+	p2RejDone := make(chan struct{})
+	var p2RejOnce sync.Once
+	p2RejectOnce := &hookPeer{
+		mockPeer: mockPeer{
+			agentID: "p1",
+			prepareResp: &paxosv1.PromiseResponse{
+				AgentId:              "p1",
+				Promised:             true,
+				HighestAcceptedId:    &paxosv1.ProposalID{Number: 2, AgentId: "other"},
+				HighestAcceptedValue: wrapSlotValue("op-2", []byte("v2")),
+			},
+		},
+		acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+			p2UnreachMu.Lock()
+			p2UnreachCalls++
+			p2UnreachMu.Unlock()
+			p2RejOnce.Do(func() { close(p2RejDone) })
+			return &paxosv1.AcceptedResponse{
+				AgentId:           "p1",
+				Accepted:          false,
+				HighestPromisedId: &paxosv1.ProposalID{Number: req.ProposalId.Number + 1, AgentId: "other"},
+			}, nil
+		},
+	}
+	p2AllOffline := &hookPeer{
+		mockPeer: mockPeer{
+			agentID: "p2",
+			prepareResp: &paxosv1.PromiseResponse{
+				AgentId:  "p2",
+				Promised: true,
+			},
+		},
+		acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+			select {
+			case <-p2RejDone:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return nil, errors.New("offline in phase 2")
+		},
+	}
+	p2Unreach := NewProposer("proposer-agent", nil, []PeerClient{p2RejectOnce, p2AllOffline}, acceptor)
+	_, _, err = p2Unreach.resolveSlot(context.Background(), "/res/unreach-p2", QuorumAll)
+	p2UnreachMu.Lock()
+	gotP2UnreachCalls := p2UnreachCalls
+	p2UnreachMu.Unlock()
+	if err == nil || gotP2UnreachCalls != 1 {
+		t.Fatalf("expected 1 attempt on unreachable Phase 2 QuorumAll, got calls=%d err=%v", gotP2UnreachCalls, err)
+	} else if errors.Is(err, ErrResolveSlotContention) {
+		t.Fatalf("unreachable Phase 2 QuorumAll must not wrap ErrResolveSlotContention, got %v", err)
+	}
+
+	// 6e. Phase 2 partial partition under QuorumMajority (local rejects Accept, peer1 errors fast, peer2 blackholes) exits without ErrResolveSlotContention.
+	var p2PartCalls int
+	var p2PartMu sync.Mutex
+	p2Bumped := make(chan struct{})
+	var p2BumpedOnce sync.Once
+	p2BumpSelf := &hookPeer{
+		mockPeer: mockPeer{agentID: "p1"},
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			if err := store.SetPromisedID(req.Key, &paxosv1.ProposalID{Number: req.ProposalId.Number + 50, AgentId: "other"}); err != nil {
+				return nil, err
+			}
+			p2BumpedOnce.Do(func() { close(p2Bumped) })
+			return &paxosv1.PromiseResponse{
+				AgentId:              "p1",
+				Promised:             true,
+				HighestAcceptedId:    &paxosv1.ProposalID{Number: 1, AgentId: "other"},
+				HighestAcceptedValue: wrapSlotValue("op-1", []byte("v1")),
+			}, nil
+		},
+		acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+			p2PartMu.Lock()
+			p2PartCalls++
+			p2PartMu.Unlock()
+			return nil, errors.New("connection reset in phase 2")
+		},
+	}
+	p2BH := &hookPeer{
+		mockPeer: mockPeer{agentID: "p2"},
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			select {
+			case <-p2Bumped:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return &paxosv1.PromiseResponse{
+				AgentId:              "p2",
+				Promised:             true,
+				HighestAcceptedId:    &paxosv1.ProposalID{Number: 1, AgentId: "other"},
+				HighestAcceptedValue: wrapSlotValue("op-1", []byte("v1")),
+			}, nil
+		},
+		acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+	p2Part := NewProposer("proposer-agent", nil, []PeerClient{p2BumpSelf, p2BH}, acceptor)
+	p2PartCtx, p2PartCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_, _, err = p2Part.resolveSlot(p2PartCtx, "/res/unreach-p2-part", QuorumMajority)
+	p2PartCancel()
+	p2PartMu.Lock()
+	gotP2PartCalls := p2PartCalls
+	p2PartMu.Unlock()
+	if err == nil || gotP2PartCalls != 1 {
+		t.Fatalf("expected 1 attempt on partial Phase 2 partition, got calls=%d err=%v", gotP2PartCalls, err)
+	}
+	if errors.Is(err, ErrResolveSlotContention) {
+		t.Fatalf("partial Phase 2 partition must not wrap ErrResolveSlotContention, got %v", err)
+	}
+
+	// 7. Zero-rejection failure fails in 1 attempt and does not wrap ErrResolveSlotContention.
 	noRej := NewProposer("proposer-agent", nil, []PeerClient{offline, &mockPeer{agentID: "p3", err: context.Canceled}}, acceptor)
 	if _, _, err := noRej.resolveSlot(context.Background(), "/res/norej", QuorumMajority); err == nil {
 		t.Fatalf("expected error on zero-rejection Phase 1 failure")
+	} else if errors.Is(err, ErrResolveSlotContention) {
+		t.Fatalf("zero-rejection failure must not wrap ErrResolveSlotContention, got %v", err)
 	}
 
 	// 8. Context cancellation during sleepJitter returns ctx.Err().
@@ -600,5 +861,183 @@ func TestProposer_ResolveSlot_UndecidedAndPreemptionRetry(t *testing.T) {
 	}
 	if _, _, err := pCancel.resolveSlot(ctxCancel, "/res/cancel-pre", QuorumMajority); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled on pre-cancelled context, got %v", err)
+	}
+
+	// 9. Local acceptor promisedID fast-forwards nextNum before attempt 0 (and is skipped when selfExcluded).
+	if err := store.SetPromisedID("/res/ff", &paxosv1.ProposalID{Number: 9, AgentId: "other"}); err != nil {
+		t.Fatalf("SetPromisedID /res/ff: %v", err)
+	}
+	var ffMu sync.Mutex
+	var ffFirst uint64
+	ffPeer := &hookPeer{
+		mockPeer: mockPeer{agentID: "p1"},
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			ffMu.Lock()
+			if ffFirst == 0 {
+				ffFirst = req.ProposalId.Number
+			}
+			ffMu.Unlock()
+			return &paxosv1.PromiseResponse{AgentId: "p1", Promised: true, HighestPromisedId: req.ProposalId}, nil
+		},
+	}
+	pFF := NewProposer("proposer-agent", nil, []PeerClient{ffPeer}, acceptor)
+	if _, _, err := pFF.resolveSlot(context.Background(), "/res/ff", QuorumMajority); err != nil {
+		t.Fatalf("resolveSlot /res/ff failed: %v", err)
+	}
+	ffMu.Lock()
+	gotFF := ffFirst
+	ffMu.Unlock()
+	if gotFF != 10 {
+		t.Fatalf("expected first Prepare ProposalId.Number == 10 from local promisedID=9, got %d", gotFF)
+	}
+
+	var exMu sync.Mutex
+	var exFirst uint64
+	exPeer := &hookPeer{
+		mockPeer: mockPeer{agentID: "p1"},
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			exMu.Lock()
+			if exFirst == 0 {
+				exFirst = req.ProposalId.Number
+			}
+			exMu.Unlock()
+			return &paxosv1.PromiseResponse{AgentId: "p1", Promised: true, HighestPromisedId: req.ProposalId}, nil
+		},
+	}
+	pEx := NewProposer("proposer-agent", nil, []PeerClient{exPeer}, acceptor)
+	pEx.setSelfExcluded(true)
+	pEx.SetElectorate([]PeerClient{exPeer}, 1)
+	if _, _, err := pEx.resolveSlot(context.Background(), "/res/ff", QuorumMajority); err != nil {
+		t.Fatalf("resolveSlot selfExcluded failed: %v", err)
+	}
+	exMu.Lock()
+	gotEx := exFirst
+	exMu.Unlock()
+	if gotEx != 1 {
+		t.Fatalf("expected selfExcluded Proposer to skip local promisedID fast-forward and send 1, got %d", gotEx)
+	}
+
+	// 10. Reachable contention retries under QuorumAll (all healthy, slow peer replies after fast rejection).
+	var qaMu sync.Mutex
+	qaCalls := 0
+	qaFastRej := &hookPeer{
+		mockPeer: mockPeer{agentID: "p1"},
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			qaMu.Lock()
+			qaCalls++
+			n := qaCalls
+			qaMu.Unlock()
+			if n == 1 {
+				return &paxosv1.PromiseResponse{
+					AgentId:           "p1",
+					Promised:          false,
+					HighestPromisedId: &paxosv1.ProposalID{Number: req.ProposalId.Number + 1, AgentId: "other"},
+				}, nil
+			}
+			return &paxosv1.PromiseResponse{AgentId: "p1", Promised: true, HighestPromisedId: req.ProposalId}, nil
+		},
+	}
+	qaSlowHealthy := &hookPeer{
+		mockPeer: mockPeer{agentID: "p2"},
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			time.Sleep(15 * time.Millisecond)
+			return &paxosv1.PromiseResponse{AgentId: "p2", Promised: true, HighestPromisedId: req.ProposalId}, nil
+		},
+	}
+	pQA := NewProposer("proposer-agent", nil, []PeerClient{qaFastRej, qaSlowHealthy}, acceptor)
+	if _, _, err := pQA.resolveSlot(context.Background(), "/res/qa-retry", QuorumAll); err != nil {
+		t.Fatalf("expected QuorumAll contention retry to succeed after waiting for slow healthy peer, got err=%v", err)
+	}
+	qaMu.Lock()
+	gotQACalls := qaCalls
+	qaMu.Unlock()
+	if gotQACalls < 2 {
+		t.Fatalf("expected QuorumAll contention retry to execute >=2 attempts, got %d", gotQACalls)
+	}
+
+	// 11. Reachable contention retries on even-sized 4-node QuorumMajority (required=3, 2 fast rejections + 1 slow healthy peer).
+	var evMu sync.Mutex
+	evCalls := [2]int{}
+	makeEvenRej := func(idx int, id string) *hookPeer {
+		return &hookPeer{
+			mockPeer: mockPeer{agentID: id},
+			prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+				evMu.Lock()
+				evCalls[idx]++
+				n := evCalls[idx]
+				evMu.Unlock()
+				if n == 1 {
+					return &paxosv1.PromiseResponse{
+						AgentId:           id,
+						Promised:          false,
+						HighestPromisedId: &paxosv1.ProposalID{Number: req.ProposalId.Number + 1, AgentId: "other"},
+					}, nil
+				}
+				return &paxosv1.PromiseResponse{AgentId: id, Promised: true, HighestPromisedId: req.ProposalId}, nil
+			},
+		}
+	}
+	evSlow := &hookPeer{
+		mockPeer: mockPeer{agentID: "p3"},
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			time.Sleep(15 * time.Millisecond)
+			return &paxosv1.PromiseResponse{AgentId: "p3", Promised: true, HighestPromisedId: req.ProposalId}, nil
+		},
+	}
+	pEven := NewProposer("proposer-agent", nil, []PeerClient{makeEvenRej(0, "p1"), makeEvenRej(1, "p2"), evSlow}, acceptor)
+	if _, _, err := pEven.resolveSlot(context.Background(), "/res/even-retry", QuorumMajority); err != nil {
+		t.Fatalf("expected 4-node QuorumMajority contention retry to succeed, got %v", err)
+	}
+	evMu.Lock()
+	c0, c1 := evCalls[0], evCalls[1]
+	evMu.Unlock()
+	if c0 < 2 || c1 < 2 {
+		t.Fatalf("expected 4-node QuorumMajority contention retry to run >=2 attempts, got calls=[%d,%d]", c0, c1)
+	}
+
+	// 12. Phase 2 reachable contention with 1 fast-error offline peer (self rejects Accept after concurrent bump, p1 replies slowly after 15ms).
+	var p2rMu sync.Mutex
+	p2rAccCalls := 0
+	p2rPeer := &hookPeer{
+		mockPeer: mockPeer{agentID: "p1"},
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			p2rMu.Lock()
+			first := p2rAccCalls == 0
+			p2rMu.Unlock()
+			if first {
+				if err := store.SetPromisedID(req.Key, &paxosv1.ProposalID{Number: req.ProposalId.Number + 1, AgentId: "other"}); err != nil {
+					return nil, err
+				}
+			}
+			return &paxosv1.PromiseResponse{
+				AgentId:              "p1",
+				Promised:             true,
+				HighestAcceptedId:    &paxosv1.ProposalID{Number: 1, AgentId: "other"},
+				HighestAcceptedValue: wrapSlotValue("op-1", []byte("repaired-p2")),
+			}, nil
+		},
+		acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+			p2rMu.Lock()
+			p2rAccCalls++
+			n := p2rAccCalls
+			p2rMu.Unlock()
+			if n == 1 {
+				time.Sleep(15 * time.Millisecond)
+			}
+			return &paxosv1.AcceptedResponse{AgentId: "p1", Accepted: true, HighestPromisedId: req.ProposalId}, nil
+		},
+	}
+	p2rOffline := &mockPeer{agentID: "p2", err: errors.New("offline")}
+	p2r := NewProposer("proposer-agent", nil, []PeerClient{p2rPeer, p2rOffline}, acceptor)
+	if decided, got, err := p2r.resolveSlot(context.Background(), "/res/p2-slow-reach", QuorumMajority); err != nil || !decided {
+		t.Fatalf("expected Phase 2 contention retry with 1 offline peer to succeed, got decided=%v err=%v", decided, err)
+	} else if _, payload := unwrapSlotValue(got); string(payload) != "repaired-p2" {
+		t.Fatalf("expected repaired-p2, got %q", payload)
+	}
+	p2rMu.Lock()
+	gotP2R := p2rAccCalls
+	p2rMu.Unlock()
+	if gotP2R < 2 {
+		t.Fatalf("expected >=2 Phase 2 attempts after waiting for slow peer, got %d", gotP2R)
 	}
 }

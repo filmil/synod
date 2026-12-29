@@ -1173,17 +1173,8 @@ func TestJepsen_HighLatencyContentionAndCleanStop(t *testing.T) {
 				DurationMs: 15_000,
 			})
 			if err != nil {
-				// Tracked in https://github.com/filmil/synod/issues/146: losing AcquireLock
-				// workers can observe transient ReadRepair Phase 1/2 preemption until
-				// https://github.com/filmil/synod/issues/146 lands.
-				msg := err.Error()
-				if strings.Contains(msg, "failed to reach quorum in Phase 1") ||
-					strings.Contains(msg, "failed to reach quorum in Phase 2") {
-					t.Logf("AcquireLock worker %d hit tracked transient preemption (#146): %v", idx, err)
-					return
-				}
 				lockErrs.Add(1)
-				t.Errorf("AcquireLock worker %d returned unexpected RPC error: %v", idx, err)
+				t.Errorf("AcquireLock worker %d returned RPC error: %v", idx, err)
 				return
 			}
 			if resp.GetSuccess() {
@@ -1194,7 +1185,7 @@ func TestJepsen_HighLatencyContentionAndCleanStop(t *testing.T) {
 	close(startLock)
 	wg.Wait()
 	if lockErrs.Load() != 0 || lockWins.Load() != 1 {
-		t.Fatalf("expected exactly 1 concurrent AcquireLock winner with 0 unexpected RPC errors under 120ms delay, got wins=%d errs=%d",
+		t.Fatalf("expected exactly 1 concurrent AcquireLock winner with 0 RPC errors under 120ms delay, got wins=%d errs=%d",
 			lockWins.Load(), lockErrs.Load())
 	}
 

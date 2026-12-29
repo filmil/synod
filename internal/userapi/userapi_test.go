@@ -1359,3 +1359,334 @@ func TestUserAPI_ReadPrefix_SyncsPeersAndChecksContext(t *testing.T) {
 		t.Fatalf("expected ReadPrefix canceled during SyncWithPeers to return context.Canceled, got %v", err)
 	}
 }
+
+func TestUserAPI_AcquireLock_RetriesResolveContentionAndFailsFastOnPartition(t *testing.T) {
+	t.Run("RetriesContention", func(t *testing.T) {
+		api, store, cleanup := setupTest(t)
+		defer cleanup()
+
+		var mu sync.Mutex
+		prepCalls := 0
+		peer1 := &mockPeer{
+			agentID: "peer-1",
+			prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+				if req.Key == "/contend/_lockable@1" {
+					mu.Lock()
+					prepCalls++
+					n := prepCalls
+					mu.Unlock()
+					if n <= 6 {
+						return &paxosv1.PromiseResponse{
+							AgentId:           "peer-1",
+							Promised:          false,
+							HighestPromisedId: &paxosv1.ProposalID{Number: req.ProposalId.Number + 1, AgentId: "other"},
+						}, nil
+					}
+				}
+				return &paxosv1.PromiseResponse{
+					AgentId:           "peer-1",
+					Promised:          true,
+					HighestPromisedId: req.ProposalId,
+				}, nil
+			},
+		}
+		peer2 := &mockPeer{agentID: "peer-2", err: errors.New("offline")}
+		_ = store.AddMember(peer1.agentID, state.PeerInfo{ShortName: "P1", GRPCAddr: "127.0.0.1:1"})
+		_ = store.AddMember(peer2.agentID, state.PeerInfo{ShortName: "P2", GRPCAddr: "127.0.0.1:2"})
+		api.cell.SetPeers([]paxos.PeerClient{peer1, peer2})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		resp, err := api.AcquireLock(ctx, &paxosv1.AcquireLockRequest{
+			KeyPath:    "/contend/_lockable/item",
+			DurationMs: 10_000,
+		})
+		if err != nil || !resp.GetSuccess() {
+			t.Fatalf("expected AcquireLock to retry ErrResolveSlotContention and succeed, got resp=%+v err=%v", resp, err)
+		}
+		mu.Lock()
+		gotCalls := prepCalls
+		mu.Unlock()
+		if gotCalls < 7 {
+			t.Fatalf("expected at least 7 Prepare calls across retry, got %d", gotCalls)
+		}
+	})
+
+	t.Run("FailsFastOnUnreachableQuorum", func(t *testing.T) {
+		api, store, cleanup := setupTest(t)
+		defer cleanup()
+
+		var mu sync.Mutex
+		prepCalls := 0
+		mkOffline := func(id string) *mockPeer {
+			return &mockPeer{
+				agentID: id,
+				prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+					mu.Lock()
+					prepCalls++
+					mu.Unlock()
+					return nil, errors.New("offline")
+				},
+			}
+		}
+		peer1 := mkOffline("peer-1")
+		peer2 := mkOffline("peer-2")
+		_ = store.AddMember(peer1.agentID, state.PeerInfo{ShortName: "P1", GRPCAddr: "127.0.0.1:1"})
+		_ = store.AddMember(peer2.agentID, state.PeerInfo{ShortName: "P2", GRPCAddr: "127.0.0.1:2"})
+		api.cell.SetPeers([]paxos.PeerClient{peer1, peer2})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := api.AcquireLock(ctx, &paxosv1.AcquireLockRequest{
+			KeyPath:    "/part/_lockable/item",
+			DurationMs: 10_000,
+		})
+		if err == nil {
+			t.Fatalf("expected AcquireLock to fail when quorum is unreachable")
+		}
+		if errors.Is(err, paxos.ErrResolveSlotContention) || errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected unwrapped unreachable-quorum error without retrying, got %v", err)
+		}
+		mu.Lock()
+		gotCalls := prepCalls
+		mu.Unlock()
+		if gotCalls > 2 {
+			t.Fatalf("expected at most 2 Prepare calls (1 per peer, no retry), got %d", gotCalls)
+		}
+	})
+
+	t.Run("FailsFastOnPartialPartitionWithRejection", func(t *testing.T) {
+		api, store, cleanup := setupTest(t)
+		defer cleanup()
+
+		// 5-node QuorumMajority (need 3): self promises, p1 rejects, p2/p3 fail fast, p4 blackholes.
+		var mu sync.Mutex
+		p1Calls := 0
+		emptySync := func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+			return &paxosv1.SyncResponse{AgentId: "ok"}, nil
+		}
+		peer1 := &mockPeer{
+			agentID: "peer-1",
+			syncFn:  emptySync,
+			prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+				mu.Lock()
+				p1Calls++
+				mu.Unlock()
+				return &paxosv1.PromiseResponse{
+					AgentId:           "peer-1",
+					Promised:          false,
+					HighestPromisedId: &paxosv1.ProposalID{Number: req.ProposalId.Number + 1, AgentId: "other"},
+				}, nil
+			},
+		}
+		peer2 := &mockPeer{
+			agentID: "peer-2",
+			syncFn:  emptySync,
+			prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+				return nil, errors.New("connection reset")
+			},
+		}
+		peer3 := &mockPeer{
+			agentID: "peer-3",
+			syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+				return nil, errors.New("connection reset")
+			},
+			prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+				return nil, errors.New("connection reset")
+			},
+		}
+		peer4 := &mockPeer{
+			agentID: "peer-4",
+			syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+			prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		}
+		for i, p := range []*mockPeer{peer1, peer2, peer3, peer4} {
+			_ = store.AddMember(p.agentID, state.PeerInfo{ShortName: fmt.Sprintf("P%d", i+1), GRPCAddr: fmt.Sprintf("127.0.0.1:%d", i+1)})
+		}
+		api.cell.SetPeers([]paxos.PeerClient{peer1, peer2, peer3, peer4})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := api.AcquireLock(ctx, &paxosv1.AcquireLockRequest{
+			KeyPath:    "/part2/_lockable/item",
+			DurationMs: 10_000,
+		})
+		if err == nil {
+			t.Fatalf("expected AcquireLock to fail on partial partition")
+		}
+		if errors.Is(err, paxos.ErrResolveSlotContention) || errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected unwrapped non-retryable error on partial partition, got %v", err)
+		}
+		mu.Lock()
+		gotP1Calls := p1Calls
+		mu.Unlock()
+		if gotP1Calls != 1 {
+			t.Fatalf("expected exactly 1 Prepare call to peer-1 (no retry), got %d", gotP1Calls)
+		}
+	})
+
+	t.Run("CancelsDuringContentionRetry", func(t *testing.T) {
+		api, store, cleanup := setupTest(t)
+		defer cleanup()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var mu sync.Mutex
+		syncCalls := 0
+		prepCalls := 0
+		peer1 := &mockPeer{
+			agentID: "peer-1",
+			syncFn: func(rCtx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+				mu.Lock()
+				syncCalls++
+				n := syncCalls
+				mu.Unlock()
+				if n == 2 {
+					cancel()
+				}
+				return &paxosv1.SyncResponse{AgentId: "peer-1"}, nil
+			},
+			prepareFn: func(rCtx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+				if req.Key == "/cancel/_lockable@1" {
+					mu.Lock()
+					prepCalls++
+					mu.Unlock()
+					return &paxosv1.PromiseResponse{
+						AgentId:           "peer-1",
+						Promised:          false,
+						HighestPromisedId: &paxosv1.ProposalID{Number: req.ProposalId.Number + 1, AgentId: "other"},
+					}, nil
+				}
+				return &paxosv1.PromiseResponse{AgentId: "peer-1", Promised: true, HighestPromisedId: req.ProposalId}, nil
+			},
+		}
+		peer2 := &mockPeer{agentID: "peer-2", err: errors.New("offline")}
+		_ = store.AddMember(peer1.agentID, state.PeerInfo{ShortName: "P1", GRPCAddr: "127.0.0.1:1"})
+		_ = store.AddMember(peer2.agentID, state.PeerInfo{ShortName: "P2", GRPCAddr: "127.0.0.1:2"})
+		api.cell.SetPeers([]paxos.PeerClient{peer1, peer2})
+
+		_, err := api.AcquireLock(ctx, &paxosv1.AcquireLockRequest{
+			KeyPath:    "/cancel/_lockable/item",
+			DurationMs: 10_000,
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled during contention retry, got %v", err)
+		}
+		mu.Lock()
+		gotCalls := prepCalls
+		gotSync := syncCalls
+		mu.Unlock()
+		if gotCalls != 6 || gotSync != 2 {
+			t.Fatalf("expected retry loop to stop after 6 Prepare calls and 2 Sync calls, got prep=%d sync=%d", gotCalls, gotSync)
+		}
+	})
+
+	t.Run("RetriesPhase2Contention", func(t *testing.T) {
+		api, store, cleanup := setupTest(t)
+		defer cleanup()
+
+		var mu sync.Mutex
+		accCalls := 0
+		peer1 := &mockPeer{
+			agentID: "peer-1",
+			prepareFn: func(rCtx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+				if req.Key == "/p2contend/_lockable@1" {
+					return &paxosv1.PromiseResponse{
+						AgentId:              "peer-1",
+						Promised:             true,
+						HighestAcceptedId:    &paxosv1.ProposalID{Number: 2, AgentId: "other"},
+						HighestAcceptedValue: []byte("\x00synod-slot-v1:op-old\x00"),
+					}, nil
+				}
+				return &paxosv1.PromiseResponse{AgentId: "peer-1", Promised: true, HighestPromisedId: req.ProposalId}, nil
+			},
+			acceptFn: func(rCtx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+				if req.Key == "/p2contend/_lockable@1" {
+					mu.Lock()
+					accCalls++
+					n := accCalls
+					mu.Unlock()
+					if n <= 6 {
+						return &paxosv1.AcceptedResponse{
+							AgentId:           "peer-1",
+							Accepted:          false,
+							HighestPromisedId: &paxosv1.ProposalID{Number: req.ProposalId.Number + 1, AgentId: "other"},
+						}, nil
+					}
+				}
+				return &paxosv1.AcceptedResponse{AgentId: "peer-1", Accepted: true, HighestPromisedId: req.ProposalId}, nil
+			},
+		}
+		peer2 := &mockPeer{agentID: "peer-2", err: errors.New("offline")}
+		_ = store.AddMember(peer1.agentID, state.PeerInfo{ShortName: "P1", GRPCAddr: "127.0.0.1:1"})
+		_ = store.AddMember(peer2.agentID, state.PeerInfo{ShortName: "P2", GRPCAddr: "127.0.0.1:2"})
+		api.cell.SetPeers([]paxos.PeerClient{peer1, peer2})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		resp, err := api.AcquireLock(ctx, &paxosv1.AcquireLockRequest{
+			KeyPath:    "/p2contend/_lockable/item",
+			DurationMs: 10_000,
+		})
+		if err != nil || !resp.GetSuccess() {
+			t.Fatalf("expected AcquireLock to retry Phase 2 ErrResolveSlotContention and succeed, got resp=%+v err=%v", resp, err)
+		}
+		mu.Lock()
+		gotAcc := accCalls
+		mu.Unlock()
+		if gotAcc < 7 {
+			t.Fatalf("expected at least 7 Phase 2 Accept calls across retry, got %d", gotAcc)
+		}
+	})
+
+	t.Run("ExhaustsContentionRetriesAndSurfacesSentinel", func(t *testing.T) {
+		api, store, cleanup := setupTest(t)
+		defer cleanup()
+
+		var mu sync.Mutex
+		prepCalls := 0
+		peer1 := &mockPeer{
+			agentID: "peer-1",
+			prepareFn: func(rCtx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+				if req.Key == "/exhaust/_lockable@1" {
+					mu.Lock()
+					prepCalls++
+					mu.Unlock()
+					return &paxosv1.PromiseResponse{
+						AgentId:           "peer-1",
+						Promised:          false,
+						HighestPromisedId: &paxosv1.ProposalID{Number: req.ProposalId.Number + 1, AgentId: "other"},
+					}, nil
+				}
+				return &paxosv1.PromiseResponse{AgentId: "peer-1", Promised: true, HighestPromisedId: req.ProposalId}, nil
+			},
+		}
+		peer2 := &mockPeer{agentID: "peer-2", err: errors.New("offline")}
+		_ = store.AddMember(peer1.agentID, state.PeerInfo{ShortName: "P1", GRPCAddr: "127.0.0.1:1"})
+		_ = store.AddMember(peer2.agentID, state.PeerInfo{ShortName: "P2", GRPCAddr: "127.0.0.1:2"})
+		api.cell.SetPeers([]paxos.PeerClient{peer1, peer2})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		_, err := api.AcquireLock(ctx, &paxosv1.AcquireLockRequest{
+			KeyPath:    "/exhaust/_lockable/item",
+			DurationMs: 10_000,
+		})
+		if !errors.Is(err, paxos.ErrResolveSlotContention) {
+			t.Fatalf("expected exhausted readLockValue retries to surface ErrResolveSlotContention, got %v", err)
+		}
+		mu.Lock()
+		gotCalls := prepCalls
+		mu.Unlock()
+		if gotCalls != maxReadLockContentionAttempts*6 {
+			t.Fatalf("expected %d Prepare calls across %d outer attempts, got %d", maxReadLockContentionAttempts*6, maxReadLockContentionAttempts, gotCalls)
+		}
+	})
+}
