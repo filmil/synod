@@ -166,7 +166,7 @@ Synod includes a hermetic Jepsen-style adversarial fault-injection suite under
   distributed lock lease overlap verification, and Knossos/Jepsen EDN history
   export to `TEST_UNDECLARED_OUTPUTS_DIR`.
 
-Run all 12 Jepsen workloads unconditionally (as in CI) with:
+Run all 18 Jepsen workloads unconditionally (as in CI) with:
 
 ```bash
 bazel test //test/jepsen:jepsen_test
