@@ -75,9 +75,14 @@ type Cell struct {
 	acceptor *Acceptor
 	proposer *Proposer
 
-	mu          sync.Mutex
-	peers       map[string]PeerClient
-	peerFactory PeerFactory
+	refreshMu         sync.Mutex
+	mu                sync.Mutex
+	peers             map[string]PeerClient
+	peerFactory       PeerFactory
+	manualPeers       bool
+	electorateSize    int
+	selfExcluded      bool
+	electorateUnknown bool
 
 	selfGRPCAddr string
 	selfHTTPURL  string
@@ -99,6 +104,7 @@ func NewCell(agentID string, store *state.Store, ident *identity.Identity, accep
 		acceptor:            acceptor,
 		peers:               make(map[string]PeerClient),
 		peerFactory:         factory,
+		electorateSize:      1,
 		selfGRPCAddr:        selfGRPCAddr,
 		selfHTTPURL:         selfHTTPURL,
 		ShutdownChan:        make(chan struct{}),
@@ -106,6 +112,9 @@ func NewCell(agentID string, store *state.Store, ident *identity.Identity, accep
 		missedEndpointCount: make(map[string]int),
 	}
 	c.acceptor.SetValidator(c.validateAccept)
+	if factory != nil {
+		c.refreshPeers(context.Background())
+	}
 	return c
 }
 
@@ -277,15 +286,100 @@ func (c *Cell) SetSelfAddress(grpcAddr, httpURL string) {
 	c.selfHTTPURL = httpURL
 }
 
-// SetPeers directly sets the internal list of connected peers.
+// SetPeers directly sets the internal list of connected peers for tests,
+// disables automatic peerFactory refreshes in ensurePeers and refreshPeers,
+// and fixes the electorate size to len(peers)+1.
 func (c *Cell) SetPeers(peers []PeerClient) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.manualPeers = true
+	c.selfExcluded = false
+	c.electorateUnknown = false
 	c.peers = make(map[string]PeerClient)
 	for _, p := range peers {
 		c.peers[p.AgentID()] = p
 	}
-	c.proposer.SetPeers(peers)
+	c.electorateSize = len(peers) + 1
+	c.proposer.setSelfExcluded(false)
+	c.proposer.SetElectorate(peers, c.electorateSize)
+}
+
+func (c *Cell) committedElectorateSize() (total int, isMember bool, err error) {
+	val, _, ver, deleted, err := c.store.GetKVEntry(constants.PeersKey)
+	if err != nil {
+		glog.Warningf("Cell(%s): failed to read %s for electorate sizing: %v", c.agentID, constants.PeersKey, err)
+		return 0, false, err
+	}
+	if ver == 0 || deleted || len(val) == 0 {
+		return 1, true, nil
+	}
+	var committed map[string]state.PeerInfo
+	if err := json.Unmarshal(val, &committed); err != nil {
+		glog.Warningf("Cell(%s): failed to unmarshal %s for electorate sizing: %v", c.agentID, constants.PeersKey, err)
+		return 0, false, err
+	}
+	if len(committed) == 0 {
+		return 1, true, nil
+	}
+	_, isMember = committed[c.agentID]
+	return len(committed), isMember, nil
+}
+
+func (c *Cell) ensurePeers(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	shouldRefresh := c.peerFactory != nil && !c.manualPeers
+	c.mu.Unlock()
+	if shouldRefresh {
+		c.refreshPeers(ctx)
+	}
+	c.mu.Lock()
+	unknown := c.electorateUnknown
+	c.mu.Unlock()
+	if unknown {
+		return fmt.Errorf("committed electorate state is unavailable")
+	}
+	return nil
+}
+
+// ActivePeersSnapshot optionally refreshes peers using ctx (when a PeerFactory
+// is configured and peers were not fixed via SetPeers) and atomically returns a
+// snapshot of connected peers, the voting electorate size used for quorum
+// checks, whether this node is counted as a voting member, and any error if the
+// committed electorate state could not be loaded (fail closed).
+func (c *Cell) ActivePeersSnapshot(ctx context.Context) ([]PeerClient, int, bool, error) {
+	if err := c.ensurePeers(ctx); err != nil {
+		return nil, 0, false, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	peers := make([]PeerClient, 0, len(c.peers))
+	for _, p := range c.peers {
+		peers = append(peers, p)
+	}
+	total := len(peers) + 1
+	if c.selfExcluded {
+		total = len(peers)
+	}
+	if c.electorateSize > total {
+		total = c.electorateSize
+	}
+	return peers, total, !c.selfExcluded, nil
+}
+
+// VotingMemberCount returns the voting electorate size used for quorum checks.
+// When a PeerFactory is configured and SetPeers has not been called, it
+// refreshes from store first and returns max(committed electorate size,
+// connected voter count) (or 0 if committed electorate state is unavailable);
+// otherwise it returns len(active peers)+1.
+func (c *Cell) VotingMemberCount() int {
+	_, total, _, err := c.ActivePeersSnapshot(context.Background())
+	if err != nil {
+		return 0
+	}
+	return total
 }
 
 const slotEnvelopeMagic = "\x00synod-slot-v1:"
@@ -347,6 +441,9 @@ func (c *Cell) ProposeSlot(ctx context.Context, key string, targetVersion uint64
 		if err := checker(ctx, key); err != nil {
 			return false, false, backoff.Permanent(fmt.Errorf("write refused by lock policy: %w", err))
 		}
+	}
+	if err := c.ensurePeers(ctx); err != nil {
+		return false, false, err
 	}
 
 	instanceKey := fmt.Sprintf("%s@%d", key, targetVersion)
@@ -418,6 +515,9 @@ func (c *Cell) ResolveSlot(ctx context.Context, key string, targetVersion uint64
 		}
 		return nil
 	}
+	if err := c.ensurePeers(ctx); err != nil {
+		return false, err
+	}
 	chosenRaw, _, err := c.proposer.proposeTracked(ctx, fmt.Sprintf("%s@%d", key, targetVersion), wrapSlotValue(opID, value), nil, beforeFreshAccept, qt)
 	if err != nil {
 		return false, err
@@ -445,6 +545,9 @@ func (c *Cell) ResolveSlot(ctx context.Context, key string, targetVersion uint64
 func (c *Cell) ReadRepair(ctx context.Context, key string, qt QuorumType) (uint64, error) {
 	if err := state.ValidateKey(key); err != nil {
 		return 0, backoff.Permanent(err)
+	}
+	if err := c.ensurePeers(ctx); err != nil {
+		return 0, err
 	}
 	const maxReadRepairSlots = 32
 	var lastVersion uint64
@@ -498,6 +601,9 @@ func (c *Cell) VerifyAcceptedSlotQuorum(ctx context.Context, key string, version
 	}
 	if version == 0 {
 		return false, nil
+	}
+	if err := c.ensurePeers(ctx); err != nil {
+		return false, err
 	}
 	decided, chosenRaw, err := c.proposer.resolveSlot(ctx, fmt.Sprintf("%s@%d", key, version), qt)
 	if err != nil {
@@ -566,6 +672,9 @@ func (c *Cell) updateMembership(ctx context.Context, opName string, mutate func(
 	bo.MaxElapsedTime = 2 * time.Minute
 
 	return bo.Retry(ctx, opName, func() error {
+		if err := c.ensurePeers(ctx); err != nil {
+			return err
+		}
 		val, _, version, _, err := c.store.GetKVEntry(key)
 		if err != nil {
 			return fmt.Errorf("failed to get KV entry for peers: %w", err)
@@ -677,14 +786,38 @@ func (c *Cell) ApplyMembershipChange(value []byte) {
 }
 
 func (c *Cell) refreshPeers(ctx context.Context) {
-	members, err := c.store.GetMembers()
-	if err != nil {
-		glog.Errorf("Cell(%s): Failed to get members: %v", c.agentID, err)
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+
+	c.mu.Lock()
+	skip := c.manualPeers
+	c.mu.Unlock()
+	if skip {
 		return
 	}
 
+	members, err := c.store.GetMembers()
+	if err != nil {
+		glog.Errorf("Cell(%s): Failed to get members: %v", c.agentID, err)
+		c.mu.Lock()
+		if c.peerFactory != nil && !c.manualPeers {
+			c.electorateUnknown = true
+		}
+		c.mu.Unlock()
+		return
+	}
+	committedTotal, isMember, committedErr := c.committedElectorateSize()
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.manualPeers {
+		return
+	}
+	if c.peerFactory != nil && committedErr != nil {
+		// Fail closed on store/unmarshal errors without shrinking prior electorateSize.
+		c.electorateUnknown = true
+		return
+	}
 
 	newPeers := make(map[string]PeerClient)
 	var peerList []PeerClient
@@ -721,7 +854,19 @@ func (c *Cell) refreshPeers(ctx context.Context) {
 	}
 
 	c.peers = newPeers
-	c.proposer.SetPeers(peerList)
+	selfExcluded := c.peerFactory != nil && !isMember
+	total := len(peerList) + 1
+	if selfExcluded {
+		total = len(peerList)
+	}
+	if c.peerFactory != nil && committedTotal > total {
+		total = committedTotal
+	}
+	c.electorateUnknown = false
+	c.selfExcluded = selfExcluded
+	c.electorateSize = total
+	c.proposer.setSelfExcluded(selfExcluded)
+	c.proposer.SetElectorate(peerList, total)
 }
 
 // StartSyncLoop periodically triggers synchronization of state with all active peers.
@@ -824,12 +969,22 @@ func (c *Cell) SyncKeyQuorum(ctx context.Context, key string, qt QuorumType) err
 const syncStragglerGraceTimeout = 250 * time.Millisecond
 
 func (c *Cell) syncQuorum(ctx context.Context, targetKey string, qt QuorumType) error {
-	c.refreshPeers(ctx)
+	if err := c.ensurePeers(ctx); err != nil {
+		return fmt.Errorf("failed to sync with quorum: %w", err)
+	}
 
 	c.mu.Lock()
 	peers := make([]PeerClient, 0, len(c.peers))
 	for _, p := range c.peers {
 		peers = append(peers, p)
+	}
+	selfExcluded := c.selfExcluded
+	total := len(peers) + 1
+	if selfExcluded {
+		total = len(peers)
+	}
+	if c.electorateSize > total {
+		total = c.electorateSize
 	}
 	c.mu.Unlock()
 
@@ -839,9 +994,16 @@ func (c *Cell) syncQuorum(ctx context.Context, targetKey string, qt QuorumType) 
 		return fmt.Errorf("failed to get local KV state: %w", err)
 	}
 
-	required := requiredWithPeers(peers, qt)
+	required := requiredForTotal(total, qt)
+	syncedNodes := 1 // self
+	if selfExcluded {
+		syncedNodes = 0
+	}
 	if len(peers) == 0 {
-		return nil
+		if syncedNodes >= required {
+			return nil
+		}
+		return fmt.Errorf("failed to sync with quorum: got %d, need %d", syncedNodes, required)
 	}
 
 	type syncResult struct {
@@ -881,7 +1043,10 @@ func (c *Cell) syncQuorum(ctx context.Context, targetKey string, qt QuorumType) 
 		}
 	}()
 
-	syncedNodes := 1 // self
+	syncedNodes = 1 // self
+	if selfExcluded {
+		syncedNodes = 0
+	}
 	for remaining := len(peers); remaining > 0; remaining-- {
 		var res syncResult
 		// Check ctx.Err() first so canceled peers returning resp==nil do not

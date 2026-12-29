@@ -254,6 +254,56 @@ func joinCluster(
 	}
 }
 
+func bootstrapOrResumeMembership(
+	ctx context.Context,
+	agentID string,
+	selfInfo state.PeerInfo,
+	trustedDir string,
+	store *state.Store,
+	cell *paxos.Cell,
+) (needsAsyncSelfUpdate bool, err error) {
+	rawPeers, _, peersVer, peersDeleted, err := store.GetKVEntry(constants.PeersKey)
+	if err != nil {
+		return false, fmt.Errorf("failed to read persisted %s: %w", constants.PeersKey, err)
+	}
+	if peersVer == 0 || peersDeleted || len(rawPeers) == 0 {
+		if err := store.AddMember(agentID, selfInfo); err != nil {
+			return false, fmt.Errorf("failed to add self to membership: %w", err)
+		}
+		loadTrustedCerts(trustedDir, agentID, store)
+		glog.Infof("Bootstrapping new cluster, proposing self to /_internal/peers")
+		if err := cell.ProposeMembership(ctx, agentID, selfInfo); err != nil {
+			return false, fmt.Errorf("failed to bootstrap membership: %w", err)
+		}
+		return false, nil
+	}
+
+	var committed map[string]state.PeerInfo
+	if err := json.Unmarshal(rawPeers, &committed); err != nil {
+		return false, fmt.Errorf("failed to unmarshal persisted %s: %w", constants.PeersKey, err)
+	}
+	if len(committed) == 0 {
+		if err := store.AddMember(agentID, selfInfo); err != nil {
+			return false, fmt.Errorf("failed to add self to membership: %w", err)
+		}
+		loadTrustedCerts(trustedDir, agentID, store)
+		glog.Infof("Bootstrapping new cluster (empty %s), proposing self", constants.PeersKey)
+		if err := cell.ProposeMembership(ctx, agentID, selfInfo); err != nil {
+			return false, fmt.Errorf("failed to bootstrap membership: %w", err)
+		}
+		return false, nil
+	}
+	cell.ApplyMembershipChange(rawPeers)
+	existing, ok := committed[agentID]
+	if ok {
+		if err := store.AddMember(agentID, selfInfo); err != nil {
+			return false, fmt.Errorf("failed to update local self membership: %w", err)
+		}
+	}
+	loadTrustedCerts(trustedDir, agentID, store)
+	return ok && !existing.Equal(selfInfo), nil
+}
+
 func main() {
 	flag.Parse()
 
@@ -338,34 +388,41 @@ func main() {
 	glog.Infof("Starting Synod agent with ID: %s, Name: %s", agentID, shortName)
 
 	selfInfo := buildSelfInfo(shortName, finalGrpcAddr, httpURL, ident)
-	if err := store.AddMember(agentID, selfInfo); err != nil {
-		glog.Errorf("Failed to add self to membership: %v", err)
-		os.Exit(1)
-	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
-	loadTrustedCerts(*trustedCertsDir, agentID, store)
-
+	var needsAsyncSelfUpdate bool
 	if activePeerAddr != "" {
+		if err := store.AddMember(agentID, selfInfo); err != nil {
+			glog.Errorf("Failed to add self to membership: %v", err)
+			os.Exit(1)
+		}
+		loadTrustedCerts(*trustedCertsDir, agentID, store)
 		if joinClient != nil {
 			joinCluster(joinClient, activePeerAddr, agentID, finalGrpcAddr, httpURL, len(existingPeers), &selfInfo, ident, store, cell)
 		}
 	} else {
-		glog.Infof("Bootstrapping new cluster, proposing self to /_internal/peers")
-		if err := cell.ProposeMembership(context.Background(), agentID, selfInfo); err != nil {
-			glog.Errorf("Failed to bootstrap membership: %v", err)
+		needsAsyncSelfUpdate, err = bootstrapOrResumeMembership(ctx, agentID, selfInfo, *trustedCertsDir, store, cell)
+		if err != nil {
+			glog.Errorf("%v", err)
 			os.Exit(1)
 		}
 	}
 
 	cell.SetSelfInfo(selfInfo)
-	cell.StartSyncLoop(context.Background(), 5*time.Second)
-	cell.StartPingLoop(context.Background(), *pingInterval)
-	cell.StartEndpointSyncLoop(context.Background(), 30*time.Second)
-	cell.StartSelfCheckLoop(context.Background(), 30*time.Second)
+	if needsAsyncSelfUpdate {
+		go func() {
+			if err := cell.ProposeMembership(ctx, agentID, selfInfo); err != nil {
+				glog.Warningf("Background self-membership update deferred: %v", err)
+			}
+		}()
+	}
+	cell.StartSyncLoop(ctx, 5*time.Second)
+	cell.StartPingLoop(ctx, *pingInterval)
+	cell.StartEndpointSyncLoop(ctx, 30*time.Second)
+	cell.StartSelfCheckLoop(ctx, 30*time.Second)
 
 	errChan := make(chan error, 2)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 
 	go func() {
 		var srvOpts []grpc.ServerOption
