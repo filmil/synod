@@ -275,9 +275,13 @@ func (s *PaxosServer) Shutdown(ctx context.Context, req *paxosv1.ShutdownRequest
 // Watch performs a best-effort peer sync and streams updates for keys matching
 // req.Prefix. On initial catch-up it emits entries with version > req.SinceVersion
 // (including deletion tombstones only when req.SinceVersion > 0 so fresh
-// watches do not replay historical deletes). Once caught up, it streams all
-// newer per-key updates including newly created keys at version 1. It returns
-// nil when the stream context is canceled.
+// watches do not load or replay historical deletes). Once caught up, it streams
+// all newer per-key updates including newly created keys at version 1. If the
+// subscriber channel overflows during bursts or catch-up, queued events are
+// discarded non-blockingly and SQLite is rescanned to converge each key to its
+// latest committed version (intermediate overwritten versions coalesce; on
+// SinceVersion=0 tombstones are emitted for keys previously sent live). It
+// returns nil when the stream context is canceled.
 func (s *PaxosServer) Watch(req *paxosv1.WatchRequest, stream paxosv1.UserService_WatchServer) error {
 	if err := state.ValidateKey(req.Prefix); err != nil {
 		return err
@@ -294,18 +298,81 @@ func (s *PaxosServer) Watch(req *paxosv1.WatchRequest, stream paxosv1.UserServic
 		}
 	}
 
-	ch, unsub := s.store.Subscribe(req.Prefix)
+	ch, overflowCh, unsub := s.store.SubscribeWithOverflow(req.Prefix)
 	defer unsub()
 
 	includeDeleted := req.SinceVersion > 0
 	lastSent := make(map[string]uint64)
+	liveSent := make(map[string]bool)
+	sendEvent := func(ev state.KVEntry) error {
+		// Versions are per-key starting at 1, so only compare against lastSent
+		// for the same key (never drop brand-new live keys via req.SinceVersion).
+		if prev, seen := lastSent[ev.Key]; seen && ev.Version <= prev {
+			return nil
+		}
+		if err := stream.Send(&paxosv1.WatchEvent{
+			Key:     ev.Key,
+			Value:   ev.Value,
+			Type:    ev.Type,
+			Version: ev.Version,
+			Deleted: ev.Deleted,
+		}); err != nil {
+			return err
+		}
+		lastSent[ev.Key] = ev.Version
+		if ev.Deleted {
+			delete(liveSent, ev.Key)
+		} else {
+			liveSent[ev.Key] = true
+		}
+		return nil
+	}
+	resyncFromStore := func() (bool, error) {
+		// Discard queued items non-blockingly without calling stream.Send so
+		// sustained bursts cannot livelock recovery; the SQLite scan below
+		// observes every committed key at its latest version.
+	drain:
+		for {
+			select {
+			case _, ok := <-ch:
+				if !ok {
+					return true, nil
+				}
+			default:
+				break drain
+			}
+		}
+		if ctx.Err() != nil {
+			return true, nil
+		}
+		curEntries, err := s.store.GetKVEntriesByPrefix(req.Prefix, true)
+		if err != nil {
+			return false, err
+		}
+		for _, e := range curEntries {
+			if ctx.Err() != nil {
+				return true, nil
+			}
+			// On SinceVersion=0, skip historical tombstones (and unseen
+			// create+delete pairs) without retaining deleted keys in lastSent,
+			// while still delivering tombstones for keys previously sent live.
+			if !includeDeleted && e.Deleted && !liveSent[e.Key] {
+				continue
+			}
+			if err := sendEvent(e); err != nil {
+				return false, err
+			}
+		}
+		return false, nil
+	}
+
 	entries, err := s.store.GetKVEntriesByPrefix(req.Prefix, includeDeleted)
 	if err != nil {
 		return err
 	}
 	for _, e := range entries {
 		// Record every snapshot version (including <= SinceVersion) so older
-		// buffered channel duplicates cannot regress or leak through later.
+		// buffered duplicates or rescans cannot regress or leak through later.
 		lastSent[e.Key] = e.Version
 		if e.Version <= req.SinceVersion {
 			continue
@@ -319,6 +386,19 @@ func (s *PaxosServer) Watch(req *paxosv1.WatchRequest, stream paxosv1.UserServic
 		}); err != nil {
 			return err
 		}
+		if !e.Deleted {
+			liveSent[e.Key] = true
+		}
+	}
+
+	// Recover immediately if a burst overflowed while streaming the initial snapshot.
+	select {
+	case <-overflowCh:
+		closed, err := resyncFromStore()
+		if err != nil || closed {
+			return err
+		}
+	default:
 	}
 
 	for {
@@ -329,21 +409,14 @@ func (s *PaxosServer) Watch(req *paxosv1.WatchRequest, stream paxosv1.UserServic
 			if !ok {
 				return nil
 			}
-			// Versions are per-key starting at 1, so only compare against lastSent
-			// for the same key (never drop brand-new live keys via req.SinceVersion).
-			if prev, seen := lastSent[ev.Key]; seen && ev.Version <= prev {
-				continue
-			}
-			if err := stream.Send(&paxosv1.WatchEvent{
-				Key:     ev.Key,
-				Value:   ev.Value,
-				Type:    ev.Type,
-				Version: ev.Version,
-				Deleted: ev.Deleted,
-			}); err != nil {
+			if err := sendEvent(ev); err != nil {
 				return err
 			}
-			lastSent[ev.Key] = ev.Version
+		case <-overflowCh:
+			closed, err := resyncFromStore()
+			if err != nil || closed {
+				return err
+			}
 		}
 	}
 }
