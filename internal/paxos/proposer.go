@@ -142,9 +142,14 @@ func (p *Proposer) isProvablyUnchosenRejectedMembership(ctx context.Context, key
 	return err != nil
 }
 
-// NewProposer constructs a new Proposer.
+// NewProposer constructs a new Proposer, seeding nextNum strictly above any
+// proposal number persisted in acceptor's backing store so crash-restarted
+// nodes avoid regressing to ballot 1 (capped below math.MaxInt64). If querying
+// acceptor_state fails, it logs a warning and falls back to nextNum = 1; only
+// proposal numbers persisted locally are seeded (unpersisted in-memory
+// fast-forwards are not preserved).
 func NewProposer(agentID string, ident *identity.Identity, peers []PeerClient, acceptor *Acceptor) *Proposer {
-	return &Proposer{
+	p := &Proposer{
 		agentID:        agentID,
 		ident:          ident,
 		peers:          peers,
@@ -152,6 +157,14 @@ func NewProposer(agentID string, ident *identity.Identity, peers []PeerClient, a
 		acceptor:       acceptor,
 		nextNum:        1,
 	}
+	if acceptor != nil {
+		if maxNum, err := acceptor.maxProposalNumber(); err != nil {
+			glog.Warningf("Proposer(%s): Failed to seed nextNum from persisted acceptor state: %v", agentID, err)
+		} else if maxNum > 0 {
+			p.fastForwardNextNum(maxNum, "persisted acceptor state")
+		}
+	}
+	return p
 }
 
 // QuorumType indicates the required level of agreement for a successful proposal.
@@ -511,6 +524,10 @@ func (p *Proposer) sendPrepare(ctx context.Context, peers []PeerClient, key stri
 	return p.sendPrepareWithReachability(ctx, peers, key, id, nonce, required, false)
 }
 
+func hasHigherPromised(highest, cur *paxosv1.ProposalID) bool {
+	return highest != nil && isGreater(highest, cur)
+}
+
 func (p *Proposer) sendPrepareWithReachability(ctx context.Context, peers []PeerClient, key string, id *paxosv1.ProposalID, nonce string, required int, confirmReachable bool) ([]*paxosv1.PromiseResponse, []*paxosv1.PromiseResponse, int) {
 	if ctx.Err() != nil {
 		return nil, nil, 0
@@ -593,6 +610,9 @@ func (p *Proposer) sendPrepareWithReachability(ctx context.Context, peers []Peer
 	if confirmReachable && len(rejections) > 0 && len(promises)+len(peers) < required {
 		graceTimer = time.NewTimer(contentionReachGraceTimeout)
 		graceC = graceTimer.C
+	} else if len(rejections) > 0 && len(peers) > 0 && hasHigherPromised(rejections[0].HighestPromisedId, id) {
+		graceTimer = time.NewTimer(contentionReachGraceTimeout)
+		graceC = graceTimer.C
 	}
 
 	for remaining := len(peers); remaining > 0; remaining-- {
@@ -637,6 +657,10 @@ func (p *Proposer) sendPrepareWithReachability(ctx context.Context, peers []Peer
 				}
 			} else {
 				rejections = append(rejections, res.resp)
+				if graceTimer == nil && remaining > 1 && hasHigherPromised(res.resp.HighestPromisedId, id) {
+					graceTimer = time.NewTimer(contentionReachGraceTimeout)
+					graceC = graceTimer.C
+				}
 			}
 		} else {
 			errCount++

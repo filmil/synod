@@ -52,6 +52,15 @@ func (a *Acceptor) promisedID(key string) (*paxosv1.ProposalID, error) {
 	return promisedID, err
 }
 
+func (a *Acceptor) maxProposalNumber() (uint64, error) {
+	if a == nil || a.store == nil {
+		return 0, nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.store.MaxAcceptorProposalNumber()
+}
+
 // Prepare processes a PrepareRequest (Phase 1a) and determines whether to issue a promise (Phase 1b).
 func (a *Acceptor) Prepare(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
 	a.mu.Lock()

@@ -671,3 +671,61 @@ func TestStoreWALAndAtomicAcceptorLogging(t *testing.T) {
 		t.Fatalf("expected 5 message_log entries, got %d (err=%v)", len(msgs), err)
 	}
 }
+
+func TestStore_MaxAcceptorProposalNumber(t *testing.T) {
+	s, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer s.Close()
+
+	// Empty acceptor_state returns 0.
+	if got, err := s.MaxAcceptorProposalNumber(); err != nil || got != 0 {
+		t.Fatalf("expected 0 on empty store, got %d (err=%v)", got, err)
+	}
+
+	// Tracks max across promised_id_num and accepted_id_num on distinct keys.
+	if err := s.SetPromisedID("/m/a@1", &paxosv1.ProposalID{Number: 17, AgentId: "a"}); err != nil {
+		t.Fatalf("SetPromisedID: %v", err)
+	}
+	if got, err := s.MaxAcceptorProposalNumber(); err != nil || got != 17 {
+		t.Fatalf("expected 17 after SetPromisedID, got %d (err=%v)", got, err)
+	}
+	if err := s.SetAcceptedValue("/m/b@1", &paxosv1.ProposalID{Number: 42, AgentId: "b"}, []byte("v")); err != nil {
+		t.Fatalf("SetAcceptedValue: %v", err)
+	}
+	if got, err := s.MaxAcceptorProposalNumber(); err != nil || got != 42 {
+		t.Fatalf("expected 42 after SetAcceptedValue, got %d (err=%v)", got, err)
+	}
+
+	// Verify promised_id_num and accepted_id_num are both inspected independently.
+	if _, err := s.db.Exec(`INSERT INTO acceptor_state (key, promised_id_num, promised_id_agent, accepted_id_num, accepted_id_agent) VALUES ('/m/acc-hi@1', 10, 'a', 55, 'b')`); err != nil {
+		t.Fatalf("insert accepted > promised row: %v", err)
+	}
+	if got, err := s.MaxAcceptorProposalNumber(); err != nil || got != 55 {
+		t.Fatalf("expected 55 from accepted_id_num, got %d (err=%v)", got, err)
+	}
+	if _, err := s.db.Exec(`INSERT INTO acceptor_state (key, promised_id_num, promised_id_agent, accepted_id_num, accepted_id_agent) VALUES ('/m/prom-hi@1', 77, 'a', 20, 'b')`); err != nil {
+		t.Fatalf("insert promised > accepted row: %v", err)
+	}
+	if got, err := s.MaxAcceptorProposalNumber(); err != nil || got != 77 {
+		t.Fatalf("expected 77 from promised_id_num, got %d (err=%v)", got, err)
+	}
+
+	// Negative legacy SQLite values clamp to 0 when no positive rows exist.
+	if _, err := s.db.Exec(`DELETE FROM acceptor_state`); err != nil {
+		t.Fatalf("clear acceptor_state: %v", err)
+	}
+	if _, err := s.db.Exec(`INSERT INTO acceptor_state (key, promised_id_num, promised_id_agent, accepted_id_num, accepted_id_agent) VALUES ('/m/neg@1', -5, 'a', -9, 'b')`); err != nil {
+		t.Fatalf("insert negative row: %v", err)
+	}
+	if got, err := s.MaxAcceptorProposalNumber(); err != nil || got != 0 {
+		t.Fatalf("expected negative legacy values to clamp to 0, got %d (err=%v)", got, err)
+	}
+
+	// Closed store returns an error.
+	_ = s.Close()
+	if _, err := s.MaxAcceptorProposalNumber(); err == nil {
+		t.Fatalf("expected error on closed store")
+	}
+}

@@ -2493,3 +2493,99 @@ func TestJepsen_MultiNemesisCombinedChaosLinearizability(t *testing.T) {
 		t.Fatalf("lock mutual-exclusion violation during multi-nemesis chaos:\n%s", witness)
 	}
 }
+
+// TestJepsen_CrashRestartBallotMonotonicityAndBlackholePreemptionRecovery
+// verifies that a crashed-and-restarted Proposer seeds nextNum strictly above
+// persisted acceptor_state proposal numbers, and that receiving a higher-ballot
+// rejection recovers within contentionReachGraceTimeout instead of stalling the
+// full 1500ms maxPaxosRoundTimeout on a blackholed minority peer.
+func TestJepsen_CrashRestartBallotMonotonicityAndBlackholePreemptionRecovery(t *testing.T) {
+	c := NewJepsenCluster(t, ClusterOptions{
+		NumNodes:     3,
+		EnableMTLS:   false,
+		SyncInterval: 0,
+		PingInterval: 0,
+	})
+
+	// Drive 35 sequential writes through node 0 so persisted acceptor ballots >= 35.
+	var prev []byte
+	for i := 1; i <= 35; i++ {
+		next := []byte(fmt.Sprintf("seed-%d", i))
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		resp, err := c.UserClient[0].CompareAndWrite(ctx, &paxosv1.CompareAndWriteRequest{
+			Key:      "/jepsen/ballot/seed",
+			OldValue: prev,
+			NewValue: next,
+			Quorum:   paxosv1.WriteQuorum_WRITE_QUORUM_MAJORITY,
+		})
+		cancel()
+		if err != nil || !resp.GetSuccess() {
+			t.Fatalf("seed write %d failed: err=%v msg=%s", i, err, resp.GetMessage())
+		}
+		prev = next
+	}
+
+	// Restart node 0 on its existing SQLite state directory.
+	restarted := c.RestartNode(0)
+
+	// Check 1: next ballot proposed after restart must stay strictly above 35.
+	arCtx, arCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	arResp, arErr := c.UserClient[0].CompareAndWrite(arCtx, &paxosv1.CompareAndWriteRequest{
+		Key:      "/jepsen/ballot/after-restart",
+		OldValue: nil,
+		NewValue: []byte("monotonic"),
+		Quorum:   paxosv1.WriteQuorum_WRITE_QUORUM_MAJORITY,
+	})
+	arCancel()
+	if arErr != nil || !arResp.GetSuccess() {
+		t.Fatalf("post-restart CompareAndWrite failed: err=%v msg=%s", arErr, arResp.GetMessage())
+	}
+	_, accID, _, err := restarted.Store.GetAcceptorState("/jepsen/ballot/after-restart@1")
+	if err != nil || accID == nil {
+		t.Fatalf("GetAcceptorState(/jepsen/ballot/after-restart@1) failed: accID=%+v err=%v", accID, err)
+	}
+	if accID.GetNumber() < 36 {
+		t.Fatalf("Proposer ballot regressed after crash-restart: got ballot %d, want >= 36", accID.GetNumber())
+	}
+
+	// Check 2: preemption rejection from healthy node 2 while minority node 1 is
+	// blackholed must exit after contentionReachGraceTimeout (~500ms) instead of
+	// stalling >= 1500ms (maxPaxosRoundTimeout).
+	if err := c.Nodes[2].Store.SetPromisedID("/jepsen/ballot/preempt@1", &paxosv1.ProposalID{
+		Number:  200,
+		AgentId: c.Nodes[1].ID,
+	}); err != nil {
+		t.Fatalf("seed higher promise on node 2: %v", err)
+	}
+	c.Mesh.Isolate(1, ModeBlackhole)
+
+	roundStart := time.Now()
+	pSlotCtx, pSlotCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	won, _, slotErr := restarted.Cell.ProposeSlot(pSlotCtx, "/jepsen/ballot/preempt", 1, "op-preempt-probe", []byte("probe"), paxos.QuorumMajority)
+	pSlotCancel()
+	roundElapsed := time.Since(roundStart)
+	if slotErr == nil || won {
+		t.Fatalf("expected initial preempted ProposeSlot below ballot 200 to fail Phase 1, got won=%v err=%v", won, slotErr)
+	}
+	// Unpatched code stalls >= 1500ms (maxPaxosRoundTimeout) waiting on blackholed node 1;
+	// patched code exits after contentionReachGraceTimeout (500ms) + 2 SQLite fsyncs.
+	if roundElapsed >= 1400*time.Millisecond {
+		t.Fatalf("preempted ProposeSlot stalled %v waiting on blackholed minority peer (want < 1400ms)", roundElapsed)
+	}
+
+	pCtx, pCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	pResp, pErr := c.UserClient[0].CompareAndWrite(pCtx, &paxosv1.CompareAndWriteRequest{
+		Key:      "/jepsen/ballot/preempt",
+		OldValue: nil,
+		NewValue: []byte("fast-recovered"),
+		Quorum:   paxosv1.WriteQuorum_WRITE_QUORUM_MAJORITY,
+	})
+	pCancel()
+	if pErr != nil || !pResp.GetSuccess() {
+		t.Fatalf("preempted CompareAndWrite failed after fast-forward: err=%v msg=%s", pErr, pResp.GetMessage())
+	}
+	_, preemptAccID, _, err := restarted.Store.GetAcceptorState("/jepsen/ballot/preempt@1")
+	if err != nil || preemptAccID == nil || preemptAccID.GetNumber() < 201 {
+		t.Fatalf("expected post-preemption ballot >= 201, got accID=%+v err=%v", preemptAccID, err)
+	}
+}

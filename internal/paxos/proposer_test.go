@@ -881,6 +881,9 @@ func TestProposer_ResolveSlot_UndecidedAndPreemptionRetry(t *testing.T) {
 		},
 	}
 	pFF := NewProposer("proposer-agent", nil, []PeerClient{ffPeer}, acceptor)
+	// Reset nextNum after construction to isolate per-slot promisedID fast-forward
+	// from store-wide MaxAcceptorProposalNumber seeding populated by earlier subtests.
+	pFF.nextNum = 1
 	if _, _, err := pFF.resolveSlot(context.Background(), "/res/ff", QuorumMajority); err != nil {
 		t.Fatalf("resolveSlot /res/ff failed: %v", err)
 	}
@@ -905,6 +908,7 @@ func TestProposer_ResolveSlot_UndecidedAndPreemptionRetry(t *testing.T) {
 		},
 	}
 	pEx := NewProposer("proposer-agent", nil, []PeerClient{exPeer}, acceptor)
+	pEx.nextNum = 1
 	pEx.setSelfExcluded(true)
 	pEx.SetElectorate([]PeerClient{exPeer}, 1)
 	if _, _, err := pEx.resolveSlot(context.Background(), "/res/ff", QuorumMajority); err != nil {
@@ -1093,6 +1097,9 @@ func TestProposer_SameSlotSerializationAndLocalFastForward(t *testing.T) {
 		},
 	}
 	pEx := NewProposer("proposer-agent", nil, []PeerClient{exPeer}, acceptor)
+	// Reset nextNum after construction to isolate the per-slot !selfExcluded guard
+	// from store-wide MaxAcceptorProposalNumber seeding.
+	pEx.nextNum = 1
 	pEx.setSelfExcluded(true)
 	pEx.SetElectorate([]PeerClient{exPeer}, 1)
 	if _, err := pEx.Propose(context.Background(), "/ser/ff", []byte("v"), QuorumMajority); err != nil {
@@ -1240,5 +1247,80 @@ func TestProposer_SameSlotSerializationAndLocalFastForward(t *testing.T) {
 	pSer.slotMu.Unlock()
 	if remainingLocks != 0 {
 		t.Fatalf("expected pSer.slotLocks to be empty after release, got %d", remainingLocks)
+	}
+}
+
+func TestProposer_SeedsNextNumFromStoreAndPreemptionGrace(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	if err := store.SetPromisedID("/seed/k@1", &paxosv1.ProposalID{Number: 29, AgentId: "a"}); err != nil {
+		t.Fatalf("SetPromisedID: %v", err)
+	}
+	acceptor := NewAcceptor("self", nil, store)
+
+	// NewProposer seeds nextNum strictly above persisted max (30).
+	p := NewProposer("self", nil, []PeerClient{&mockPeer{agentID: "p1"}}, acceptor)
+	if p.nextNum != 30 {
+		t.Fatalf("expected seeded nextNum=30, got %d", p.nextNum)
+	}
+
+	// Phase 1 higher-ballot rejection exits on contentionReachGraceTimeout
+	// (~500ms) instead of stalling for maxPaxosRoundTimeout (1500ms) on a blackhole.
+	bhPeer := &hookPeer{
+		mockPeer: mockPeer{agentID: "bh"},
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+	rejPeer := &hookPeer{
+		mockPeer: mockPeer{agentID: "rej"},
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			return &paxosv1.PromiseResponse{
+				AgentId:           "rej",
+				Promised:          false,
+				HighestPromisedId: &paxosv1.ProposalID{Number: req.ProposalId.Number + 50, AgentId: "other"},
+			}, nil
+		},
+	}
+	p.SetPeers([]PeerClient{rejPeer, bhPeer})
+
+	p1Start := time.Now()
+	p1Prom, p1Rej, _ := p.sendPrepareWithReachability(context.Background(), []PeerClient{rejPeer, bhPeer}, "/grace/p1@1", &paxosv1.ProposalID{Number: 30, AgentId: "self"}, "n1", 2, false)
+	if elapsed := time.Since(p1Start); len(p1Prom) != 1 || len(p1Rej) != 1 || elapsed < 400*time.Millisecond || elapsed >= 1200*time.Millisecond {
+		t.Fatalf("sendPrepareWithReachability remote preemption grace mismatch: prom=%d rej=%d elapsed=%v", len(p1Prom), len(p1Rej), elapsed)
+	}
+
+	// Pre-loop branch: local acceptor higher-ballot rejection starts grace timer too.
+	if err := store.SetPromisedID("/grace/local@1", &paxosv1.ProposalID{Number: 90, AgentId: "other"}); err != nil {
+		t.Fatalf("SetPromisedID /grace/local@1: %v", err)
+	}
+	locStart := time.Now()
+	locProm, locRej, _ := p.sendPrepareWithReachability(context.Background(), []PeerClient{bhPeer}, "/grace/local@1", &paxosv1.ProposalID{Number: 31, AgentId: "self"}, "n2", 2, true)
+	if elapsed := time.Since(locStart); len(locProm) != 0 || len(locRej) != 1 || elapsed < 400*time.Millisecond || elapsed >= 1200*time.Millisecond {
+		t.Fatalf("sendPrepareWithReachability local preemption grace mismatch: prom=%d rej=%d elapsed=%v", len(locProm), len(locRej), elapsed)
+	}
+
+	// Negative case: rejection with HighestPromisedId <= id must NOT trigger grace timer.
+	nonHigherRej := &hookPeer{
+		mockPeer: mockPeer{agentID: "eq-rej"},
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			return &paxosv1.PromiseResponse{
+				AgentId:           "eq-rej",
+				Promised:          false,
+				HighestPromisedId: req.ProposalId,
+			}, nil
+		},
+	}
+	negCtx, negCancel := context.WithTimeout(context.Background(), 750*time.Millisecond)
+	defer negCancel()
+	negStart := time.Now()
+	_, negRej, _ := p.sendPrepareWithReachability(negCtx, []PeerClient{nonHigherRej, bhPeer}, "/grace/neg@1", &paxosv1.ProposalID{Number: 95, AgentId: "self"}, "n3", 2, false)
+	if elapsed := time.Since(negStart); len(negRej) != 1 || elapsed < 700*time.Millisecond {
+		t.Fatalf("expected non-higher rejection not to trigger 500ms grace timer, got rej=%d elapsed=%v", len(negRej), elapsed)
 	}
 }
