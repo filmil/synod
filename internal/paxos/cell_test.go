@@ -1548,3 +1548,179 @@ func TestCell_MembershipPoisonedOrphanAndDeferredSelfAccept(t *testing.T) {
 		}
 	})
 }
+
+type rejoinMockPeer struct {
+	syncHookPeer
+	joinFn  func(ctx context.Context, req *paxosv1.JoinClusterRequest) (*paxosv1.JoinClusterResponse, error)
+	closeFn func() error
+}
+
+func (r *rejoinMockPeer) JoinCluster(ctx context.Context, req *paxosv1.JoinClusterRequest) (*paxosv1.JoinClusterResponse, error) {
+	if r.joinFn != nil {
+		return r.joinFn(ctx, req)
+	}
+	return &paxosv1.JoinClusterResponse{AgentId: r.agentID, Success: true}, nil
+}
+
+func (r *rejoinMockPeer) Close() error {
+	if r.closeFn != nil {
+		return r.closeFn()
+	}
+	return nil
+}
+
+func TestCell_CheckAndRejoin_ViaJoinClusterAndShortNameCollision(t *testing.T) {
+	t.Run("FailoverNameCollisionAndVotingRestore", func(t *testing.T) {
+		store, err := state.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		defer store.Close()
+
+		if err := store.SetShortName("PendingName"); err != nil {
+			t.Fatalf("SetShortName: %v", err)
+		}
+		// Local store still thinks self is a member at v1, while p2 holds v2 evicting self.
+		v1Raw, _ := json.Marshal(map[string]state.PeerInfo{
+			"self": {ShortName: "PendingName", GRPCAddr: "127.0.0.1:10"},
+			"p1":   {ShortName: "TakenName", GRPCAddr: "127.0.0.1:11"},
+			"p2":   {ShortName: "p2", GRPCAddr: "127.0.0.1:12"},
+		})
+		if err := store.CommitKV(constants.PeersKey, v1Raw, "membership", 1); err != nil {
+			t.Fatalf("seed v1 peers: %v", err)
+		}
+
+		evictedRaw, _ := json.Marshal(map[string]state.PeerInfo{
+			"p1": {ShortName: "TakenName", GRPCAddr: "127.0.0.1:11"},
+			"p2": {ShortName: "p2", GRPCAddr: "127.0.0.1:12"},
+		})
+		rejoined := false
+		var seenReq *paxosv1.JoinClusterRequest
+		var p2Names []string
+		p1JoinCalls := 0
+		p1 := &rejoinMockPeer{
+			syncHookPeer: syncHookPeer{
+				mockPeer: mockPeer{agentID: "p1"},
+				syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+					return nil, errors.New("p1 offline")
+				},
+			},
+			joinFn: func(ctx context.Context, req *paxosv1.JoinClusterRequest) (*paxosv1.JoinClusterResponse, error) {
+				p1JoinCalls++
+				return nil, errors.New("p1 unreachable")
+			},
+		}
+		p2 := &rejoinMockPeer{
+			syncHookPeer: syncHookPeer{
+				mockPeer: mockPeer{agentID: "p2"},
+				syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+					ver := uint64(2)
+					if rejoined {
+						ver = 3
+					}
+					return &paxosv1.SyncResponse{AgentId: "p2", Keys: map[string]uint64{constants.PeersKey: ver}}, nil
+				},
+				getFn: func(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
+					if !rejoined {
+						return &paxosv1.GetKVEntryResponse{Key: constants.PeersKey, Value: evictedRaw, Type: "membership", Version: 2}, nil
+					}
+					v3Raw, _ := json.Marshal(map[string]state.PeerInfo{
+						"self": {ShortName: p2Names[len(p2Names)-1], GRPCAddr: "127.0.0.1:10"},
+						"p1":   {ShortName: "TakenName", GRPCAddr: "127.0.0.1:11"},
+						"p2":   {ShortName: "p2", GRPCAddr: "127.0.0.1:12"},
+					})
+					return &paxosv1.GetKVEntryResponse{Key: constants.PeersKey, Value: v3Raw, Type: "membership", Version: 3}, nil
+				},
+			},
+			joinFn: func(ctx context.Context, req *paxosv1.JoinClusterRequest) (*paxosv1.JoinClusterResponse, error) {
+				seenReq = req
+				p2Names = append(p2Names, req.GetShortName())
+				if len(p2Names) == 1 {
+					return &paxosv1.JoinClusterResponse{AgentId: "p2", Success: false, Message: "name rejected: already taken"}, nil
+				}
+				rejoined = true
+				return &paxosv1.JoinClusterResponse{AgentId: "p2", Success: true, Message: "Join accepted"}, nil
+			},
+		}
+
+		factory := func(id, addr string) (PeerClient, error) {
+			if id == "p1" {
+				return p1, nil
+			}
+			return p2, nil
+		}
+		cell := NewCell("self", store, nil, NewAcceptor("self", nil, store), factory, "127.0.0.1:10", "http://127.0.0.1:20")
+		cell.SetSelfInfo(state.PeerInfo{ShortName: "PendingName", GRPCAddr: "127.0.0.1:10", HTTPURL: "http://127.0.0.1:20"})
+
+		if err := cell.CheckAndRejoin(context.Background()); err != nil {
+			t.Fatalf("CheckAndRejoin failed: %v", err)
+		}
+		if p1JoinCalls != 1 {
+			t.Fatalf("expected sorted failover to try p1 before p2, got p1JoinCalls=%d", p1JoinCalls)
+		}
+		if len(p2Names) != 2 || p2Names[0] == "PendingName" || p2Names[0] == "TakenName" || p2Names[1] == p2Names[0] {
+			t.Fatalf("expected fresh non-colliding short-name retry, got p2Names=%v", p2Names)
+		}
+		if seenReq == nil || seenReq.GetAgentId() != "self" || seenReq.GetHostPort() != "127.0.0.1:10" || seenReq.GetHttpUrl() != "http://127.0.0.1:20" {
+			t.Fatalf("unexpected JoinClusterRequest fields: %+v", seenReq)
+		}
+		if gotSN, err := store.GetShortName(); err != nil || gotSN != p2Names[1] {
+			t.Fatalf("expected persisted short name %q, got %q (err=%v)", p2Names[1], gotSN, err)
+		}
+		if _, total, selfVoter, err := cell.ActivePeersSnapshot(context.Background()); err != nil || total != 3 || !selfVoter {
+			t.Fatalf("expected rejoined voting member snapshot (total=3, selfVoter=true), got total=%d selfVoter=%v err=%v", total, selfVoter, err)
+		}
+	})
+
+	t.Run("ShutdownNoOpAndCancelAndNonNameRejection", func(t *testing.T) {
+		store, err := state.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		defer store.Close()
+
+		evictedRaw, _ := json.Marshal(map[string]state.PeerInfo{
+			"p1": {ShortName: "p1", GRPCAddr: "127.0.0.1:11"},
+		})
+		if err := store.CommitKV(constants.PeersKey, evictedRaw, "membership", 1); err != nil {
+			t.Fatalf("seed evicted peers: %v", err)
+		}
+
+		syncCalls, joinCalls := 0, 0
+		p1 := &rejoinMockPeer{
+			syncHookPeer: syncHookPeer{
+				mockPeer: mockPeer{agentID: "p1"},
+				syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+					syncCalls++
+					return &paxosv1.SyncResponse{AgentId: "p1"}, nil
+				},
+			},
+			joinFn: func(ctx context.Context, req *paxosv1.JoinClusterRequest) (*paxosv1.JoinClusterResponse, error) {
+				joinCalls++
+				return &paxosv1.JoinClusterResponse{AgentId: "p1", Success: false, Message: "permission denied"}, nil
+			},
+		}
+		cell := NewCell("self", store, nil, NewAcceptor("self", nil, store), func(id, addr string) (PeerClient, error) {
+			return p1, nil
+		}, "127.0.0.1:10", "http://127.0.0.1:20")
+
+		// Pre-canceled context returns context.Canceled without calling peers.
+		canceled, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := cell.CheckAndRejoin(canceled); !errors.Is(err, context.Canceled) || syncCalls != 0 || joinCalls != 0 {
+			t.Fatalf("expected pre-canceled CheckAndRejoin to abort immediately, got err=%v sync=%d join=%d", err, syncCalls, joinCalls)
+		}
+
+		// Non-name rejection fails without retrying alternate short names.
+		if err := cell.CheckAndRejoin(context.Background()); err == nil || joinCalls != 1 {
+			t.Fatalf("expected single JoinCluster attempt on non-name rejection, got err=%v joinCalls=%d", err, joinCalls)
+		}
+
+		// Evicted cell with TriggerShutdown performs zero sync or JoinCluster calls.
+		syncCalls, joinCalls = 0, 0
+		cell.TriggerShutdown()
+		if err := cell.CheckAndRejoin(context.Background()); err != nil || syncCalls != 0 || joinCalls != 0 {
+			t.Fatalf("expected shutting-down evicted cell to skip sync/join, got err=%v sync=%d join=%d", err, syncCalls, joinCalls)
+		}
+	})
+}
