@@ -3094,3 +3094,239 @@ func TestJepsen_LockRenewExpiryFencingAndMinorityFaultRelease(t *testing.T) {
 		t.Fatalf("node 1 failed immediate AcquireLock after node 0 ReleaseLock under minority blackhole: err=%v msg=%s", handoffErr, handoffResp.GetMessage())
 	}
 }
+
+// TestJepsen_ZombieExpiredLockHolderFencedFromProtectedKey verifies that an
+// ex-lock-holder whose Phase 2 Accept or ResolveSlot orphan stalls past lease
+// expiry cannot overwrite a lock-protected key after another node acquires the
+// lock, while a legitimate 2-of-3 majority-accepted write made before expiry is
+// still preserved by ReadRepair (Paxos P2c).
+func TestJepsen_ZombieExpiredLockHolderFencedFromProtectedKey(t *testing.T) {
+	waitPeerPing := func(t *testing.T, c *JepsenCluster, fromIdx, toIdx int) {
+		t.Helper()
+		from, toID := c.Nodes[fromIdx], c.Nodes[toIdx].ID
+		var peer paxos.PeerClient
+		for _, p := range from.Cell.GetActivePeers() {
+			if p.AgentID() == toID {
+				peer = p
+				break
+			}
+		}
+		if peer == nil {
+			t.Fatalf("node %d has no cached peer client for node %d", fromIdx, toIdx)
+		}
+		members, _ := from.Store.GetMembers()
+		self := members[from.ID]
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			req := &paxosv1.PingRequest{
+				AgentId:  from.ID,
+				Nonce:    fmt.Sprintf("heal-%d-%d-%d", fromIdx, toIdx, time.Now().UnixNano()),
+				HostPort: self.GRPCAddr,
+				HttpUrl:  self.HTTPURL,
+			}
+			from.Ident.Authenticate(req)
+			pCtx, pCancel := context.WithTimeout(context.Background(), time.Second)
+			_, err := peer.Ping(pCtx, req)
+			pCancel()
+			if err == nil {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for node %d Ping to node %d after HealAll", fromIdx, toIdx)
+	}
+	t.Run("ResolveSlotAndDelayedAcceptFencedAfterExpiry", func(t *testing.T) {
+		c := NewJepsenCluster(t, ClusterOptions{
+			NumNodes:     3,
+			EnableMTLS:   true,
+			SyncInterval: 0,
+			PingInterval: 0,
+		})
+
+		lockPath := "/jepsen/fence/_lockable"
+		keyPath := lockPath + "/reg"
+		slotKey := keyPath + "@1"
+
+		// Node 0 acquires a 20000ms (unexpired) lease and replicates it to all 3 nodes.
+		acqCtx, acqCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		acqResp, acqErr := c.UserClient[0].AcquireLock(acqCtx, &paxosv1.AcquireLockRequest{
+			KeyPath:    lockPath,
+			DurationMs: 20000,
+		})
+		acqCancel()
+		if acqErr != nil || !acqResp.GetSuccess() {
+			t.Fatalf("node 0 AcquireLock failed: err=%v msg=%s", acqErr, acqResp.GetMessage())
+		}
+		syncCtx, syncCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		for i, n := range c.Nodes {
+			if err := n.Cell.SyncQuorum(syncCtx, paxos.QuorumMajority); err != nil {
+				syncCancel()
+				t.Fatalf("node %d initial SyncQuorum failed: %v", i, err)
+			}
+		}
+		syncCancel()
+
+		// Isolate node 2 so it retains node 0's stale unexpired lease at version 1.
+		c.Mesh.Isolate(2, ModeCutRST)
+
+		// While node 2 is isolated, node 0 releases the lock (QuorumMajority fallback
+		// on {0,1}) and node 1 acquires the lock on {0,1}.
+		relCtx, relCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		relResp, relErr := c.UserClient[0].ReleaseLock(relCtx, &paxosv1.ReleaseLockRequest{
+			KeyPath: lockPath,
+		})
+		relCancel()
+		if relErr != nil || !relResp.GetSuccess() {
+			t.Fatalf("node 0 ReleaseLock under minority isolation failed: err=%v msg=%s", relErr, relResp.GetMessage())
+		}
+		takeCtx, takeCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		takeResp, takeErr := c.UserClient[1].AcquireLock(takeCtx, &paxosv1.AcquireLockRequest{
+			KeyPath:    lockPath,
+			DurationMs: 20000,
+		})
+		takeCancel()
+		if takeErr != nil || !takeResp.GetSuccess() {
+			t.Fatalf("node 1 AcquireLock after release failed: err=%v msg=%s", takeErr, takeResp.GetMessage())
+		}
+
+		// Seed the 1-of-3 local v2 "fresh" orphan on node 0 as left behind by a stalled Phase 2.
+		if err := c.Nodes[0].Store.SetAcceptedValue(
+			slotKey,
+			&paxosv1.ProposalID{Number: 1, AgentId: c.Nodes[0].ID},
+			[]byte("\x00synod-slot-v1:\x01v2:fresh\x01"+c.Nodes[0].ID+"\x01op-zombie\x00zombie-v1"),
+		); err != nil {
+			t.Fatalf("seed 1-of-3 local orphan on node 0: %v", err)
+		}
+
+		// Heal and wait for cached gRPC peer clients to exit reconnect backoff
+		// without syncing node 2's stale lock version 1.
+		c.Mesh.HealAll()
+		waitPeerPing(t, c, 0, 2)
+		waitPeerPing(t, c, 1, 2)
+		waitPeerPing(t, c, 2, 1)
+
+		// 1. Node 0 retrying ResolveSlot on the 1-of-3 orphan must be refused by lock policy.
+		resCtx, resCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		won, resErr := c.Nodes[0].Cell.ResolveSlot(resCtx, keyPath, 1, "op-zombie", []byte("zombie-v1"), paxos.QuorumMajority)
+		resCancel()
+		if resErr == nil || won || !strings.Contains(resErr.Error(), "write refused by lock policy") {
+			t.Fatalf("expected permanent lock-policy refusal on ResolveSlot orphan, got won=%v err=%v", won, resErr)
+		}
+
+		// 2. Verify lagging node 2 still holds node 0's stale unexpired lease at version 1,
+		// then send a delayed fresh v2 Accept on @2 to node 2. validateAccept must refresh
+		// lockPath via SyncKeyQuorum (verAfter >= 2) and explicitly reject the Accept.
+		if _, _, verBefore, _, err := c.Nodes[2].Store.GetKVEntry(lockPath); err != nil || verBefore != 1 {
+			t.Fatalf("expected lagging node 2 to still hold stale lock version 1 before Accept, got ver=%d err=%v", verBefore, err)
+		}
+		delayedClient, err := server.NewPaxosClientWithTLS(c.Nodes[2].ID, c.Mesh.Link(0, 2).Addr(), c.mtls.ClientTLS)
+		if err != nil {
+			t.Fatalf("dial node 2 via mesh: %v", err)
+		}
+		defer delayedClient.Close()
+		delayedReq := &paxosv1.AcceptRequest{
+			AgentId:    c.Nodes[0].ID,
+			ProposalId: &paxosv1.ProposalID{Number: 9, AgentId: c.Nodes[0].ID},
+			Key:        keyPath + "@2",
+			Value:      []byte("\x00synod-slot-v1:\x01v2:fresh\x01" + c.Nodes[0].ID + "\x01op-delayed\x00delayed-zombie"),
+			Nonce:      "delayed-fresh-accept",
+		}
+		c.Nodes[0].Ident.Authenticate(delayedReq)
+		accCtx, accCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		accResp, accErr := delayedClient.Accept(accCtx, delayedReq)
+		accCancel()
+		if accErr != nil || accResp.GetAccepted() || accResp.GetHighestPromisedId() != nil {
+			t.Fatalf("expected explicit validateAccept rejection on lagging node 2 fresh slot @2, got resp=%+v err=%v", accResp, accErr)
+		}
+		if _, _, verAfter, _, err := c.Nodes[2].Store.GetKVEntry(lockPath); err != nil || verAfter < 2 {
+			t.Fatalf("expected lagging node 2 lock version refreshed to >= 2 by SyncKeyQuorum, got ver=%d err=%v", verAfter, err)
+		}
+
+		// Re-isolate node 2 to verify the scrubbed orphan on node 0 does not
+		// resurrect even under a subsequent minority fault, and version 1 stays free.
+		c.Mesh.Isolate(2, ModeCutRST)
+
+		rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		rResp, rErr := c.UserClient[1].Read(rCtx, &paxosv1.ReadRequest{
+			Key:    keyPath,
+			Quorum: paxosv1.ReadQuorum_READ_QUORUM_MAJORITY,
+		})
+		rCancel()
+		if rErr != nil {
+			t.Fatalf("node 1 majority Read failed: %v", rErr)
+		}
+		if rResp.GetVersion() != 0 || string(rResp.GetValue()) == "zombie-v1" || string(rResp.GetValue()) == "delayed-zombie" {
+			t.Fatalf("protected key %s expected empty v0 after scrubbed orphan, got %q at version %d", keyPath, string(rResp.GetValue()), rResp.GetVersion())
+		}
+
+		legitCtx, legitCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		legitResp, legitErr := c.UserClient[1].CompareAndWrite(legitCtx, &paxosv1.CompareAndWriteRequest{
+			Key:      keyPath,
+			OldValue: nil,
+			NewValue: []byte("holder1-legit"),
+			Quorum:   paxosv1.WriteQuorum_WRITE_QUORUM_MAJORITY,
+		})
+		legitCancel()
+		if legitErr != nil || !legitResp.GetSuccess() || legitResp.GetVersion() != 1 {
+			t.Fatalf("active lock holder node 1 write failed (want v1): err=%v resp=%+v", legitErr, legitResp)
+		}
+	})
+
+	t.Run("MajorityCommittedBeforeExpiryPreservedByReadRepair", func(t *testing.T) {
+		c := NewJepsenCluster(t, ClusterOptions{
+			NumNodes:     3,
+			EnableMTLS:   true,
+			SyncInterval: 0,
+			PingInterval: 0,
+		})
+		lockPath := "/jepsen/fence2/_lockable"
+		keyPath := lockPath + "/reg"
+
+		acqCtx, acqCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		acqResp, acqErr := c.UserClient[1].AcquireLock(acqCtx, &paxosv1.AcquireLockRequest{
+			KeyPath:    lockPath,
+			DurationMs: 2000,
+		})
+		acqCancel()
+		if acqErr != nil || !acqResp.GetSuccess() {
+			t.Fatalf("node 1 AcquireLock failed: err=%v msg=%s", acqErr, acqResp.GetMessage())
+		}
+		var lockData struct {
+			ExpiresAt int64 `json:"expires_at"`
+		}
+		rawLock, _, _, _, lErr := c.Nodes[1].Store.GetKVEntry(lockPath)
+		if lErr != nil || json.Unmarshal(rawLock, &lockData) != nil {
+			t.Fatalf("read node 1 lock expiry: err=%v raw=%q", lErr, string(rawLock))
+		}
+
+		// Isolate node 0 and seed an accepted-but-uncommitted 2-of-3 v2 "fresh"
+		// write on {1,2} without committing to kv_store so ReadRepair must adopt
+		// it via Paxos P2c (v2:fresh -> v2:p2c) after lease expiry.
+		c.Mesh.Isolate(0, ModeCutRST)
+		p2cBallot := &paxosv1.ProposalID{Number: 1, AgentId: c.Nodes[1].ID}
+		p2cRaw := []byte("\x00synod-slot-v1:\x01v2:fresh\x01" + c.Nodes[1].ID + "\x01op-p2c\x00holder1-committed")
+		for _, idx := range []int{1, 2} {
+			if err := c.Nodes[idx].Store.SetAcceptedValue(keyPath+"@1", p2cBallot, p2cRaw); err != nil {
+				t.Fatalf("seed uncommitted 2-of-3 accept on node %d: %v", idx, err)
+			}
+		}
+
+		// Wait until node 1's lease expires, then heal node 0 and read via ReadRepair.
+		if rem := time.Until(time.Unix(0, lockData.ExpiresAt).Add(150 * time.Millisecond)); rem > 0 {
+			time.Sleep(rem)
+		}
+		c.Mesh.HealAll()
+		waitPeerPing(t, c, 0, 1)
+		waitPeerPing(t, c, 0, 2)
+		rCtx, rCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		rResp, rErr := c.UserClient[0].Read(rCtx, &paxosv1.ReadRequest{
+			Key:    keyPath,
+			Quorum: paxosv1.ReadQuorum_READ_QUORUM_MAJORITY,
+		})
+		rCancel()
+		if rErr != nil || rResp.GetVersion() != 1 || string(rResp.GetValue()) != "holder1-committed" {
+			t.Fatalf("expected ReadRepair after expiry to adopt uncommitted 2-of-3 value %q at v1, got %q v%d (err=%v)",
+				"holder1-committed", string(rResp.GetValue()), rResp.GetVersion(), rErr)
+		}
+	})
+}

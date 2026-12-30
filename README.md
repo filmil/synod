@@ -113,8 +113,9 @@ wait $PID1 $PID2 $PID3
   are strictly rejected if the lock is held by another agent or expired.
 - **Robust Retries & Quorums:** Network and consensus operations utilize
   exponential backoff for transient failures. Lock acquisitions and writes
-  require a `QuorumMajority`, while releasing locks requires a `QuorumAll`
-  consensus to guarantee cell-wide consistency.
+  require a `QuorumMajority`, while releasing locks tries `QuorumAll` first
+  with a bounded timeout and falls back to `QuorumMajority` if a minority
+  replica is unreachable.
 - **Web UI & Introspection:** Includes an embedded HTTP dashboard to inspect
   participants, read the Key-Value Store, and examine the RPC message log. The
   UI features a dedicated User API panel with a real-time table of ongoing
@@ -166,7 +167,7 @@ Synod includes a hermetic Jepsen-style adversarial fault-injection suite under
   distributed lock lease overlap verification, and Knossos/Jepsen EDN history
   export to `TEST_UNDECLARED_OUTPUTS_DIR`.
 
-Run all 18 Jepsen workloads unconditionally (as in CI) with:
+Run all 23 Jepsen workloads unconditionally (as in CI) with:
 
 ```bash
 bazel test //test/jepsen:jepsen_test

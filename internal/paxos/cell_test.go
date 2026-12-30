@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -690,8 +691,16 @@ func TestCell_ResolveSlot_LockPolicyOnFreshVsAcceptedSlot(t *testing.T) {
 
 type syncHookPeer struct {
 	mockPeer
-	syncFn func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error)
-	getFn  func(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error)
+	syncFn   func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error)
+	getFn    func(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error)
+	acceptFn func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error)
+}
+
+func (s *syncHookPeer) Accept(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+	if s.acceptFn != nil {
+		return s.acceptFn(ctx, req)
+	}
+	return s.mockPeer.Accept(ctx, req)
 }
 
 func (s *syncHookPeer) Sync(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
@@ -1722,5 +1731,420 @@ func TestCell_CheckAndRejoin_ViaJoinClusterAndShortNameCollision(t *testing.T) {
 		if err := cell.CheckAndRejoin(context.Background()); err != nil || syncCalls != 0 || joinCalls != 0 {
 			t.Fatalf("expected shutting-down evicted cell to skip sync/join, got err=%v sync=%d join=%d", err, syncCalls, joinCalls)
 		}
+	})
+}
+
+func TestCell_ZombieLockHolderFencedOnFreshAcceptAndUnchosenOrphan(t *testing.T) {
+	t.Run("V2EnvelopeRoundTripAndAdoptionRewrite", func(t *testing.T) {
+		payloads := [][]byte{
+			nil,
+			{},
+			[]byte("data"),
+			[]byte(slotEnvelopeMagic + slotEnvelopeV2SubPrefix + "fresh\x01spoof\x01op\x00inner"),
+			[]byte(slotEnvelopeMagic + "op\x00inner"),
+		}
+		for _, p := range payloads {
+			wrapped := wrapAuthorSlotValue("fresh", "agent-a", "op-1", p)
+			mode, author, op, got, isV2 := unwrapSlotEnvelope(wrapped)
+			if !isV2 || mode != "fresh" || author != "agent-a" || op != "op-1" || !bytes.Equal(got, p) {
+				t.Fatalf("v2 round-trip mismatch for %q: mode=%q author=%q op=%q got=%q isV2=%v", p, mode, author, op, got, isV2)
+			}
+			// Pre-v2 legacy parser scanning to the first NUL must recover payload identically.
+			if !bytes.HasPrefix(wrapped, []byte(slotEnvelopeMagic)) {
+				t.Fatalf("v2 envelope missing legacy v1 magic prefix: %q", wrapped)
+			}
+			rest := wrapped[len(slotEnvelopeMagic):]
+			sep := bytes.IndexByte(rest, 0)
+			if sep < 0 || !bytes.Equal(rest[sep+1:], p) {
+				t.Fatalf("legacy v1 parser failed to extract payload %q from v2 envelope %q", p, wrapped)
+			}
+			adopted := markSlotEnvelopeAdopted(wrapped)
+			aMode, aAuthor, aOp, aGot, aV2 := unwrapSlotEnvelope(adopted)
+			if !aV2 || aMode != "p2c" || aAuthor != "agent-a" || aOp != "op-1" || !bytes.Equal(aGot, p) {
+				t.Fatalf("markSlotEnvelopeAdopted mismatch: mode=%q author=%q op=%q got=%q isV2=%v", aMode, aAuthor, aOp, aGot, aV2)
+			}
+		}
+		nulWrapped := wrapAuthorSlotValue("fr\x00esh", "ag\x01ent", "op\x001\x01", []byte("safe"))
+		if nMode, nAuthor, nOp, nGot, nV2 := unwrapSlotEnvelope(nulWrapped); !nV2 || nMode != "fresh" || nAuthor != "agent" || nOp != "op1" || string(nGot) != "safe" {
+			t.Fatalf("expected delimiter-sanitized v2 envelope, got mode=%q author=%q op=%q got=%q isV2=%v", nMode, nAuthor, nOp, nGot, nV2)
+		}
+		for _, bad := range []string{"/a//_lockable", "/a/_lockable/", "/a/_lockable", "a/_lockable/reg"} {
+			if got := ancestorLockPaths(bad); len(got) != 0 {
+				t.Fatalf("ancestorLockPaths(%q) = %v, want empty", bad, got)
+			}
+		}
+		if got := ancestorLockPaths("/a/_lockable/b/_lockable"); len(got) != 1 || got[0] != "/a/_lockable" {
+			t.Fatalf("ancestorLockPaths(/a/_lockable/b/_lockable) = %v, want [/a/_lockable]", got)
+		}
+	})
+
+	t.Run("ValidateAcceptRejectsDelayedFreshButAllowsP2CAndV1", func(t *testing.T) {
+		store, err := state.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		defer store.Close()
+
+		lockPath := "/z/_lockable"
+		dataKey := lockPath + "/reg"
+		slotKey := dataKey + "@1"
+		holder1Raw, _ := json.Marshal(lockLeaseRecord{AgentID: "holder-1", ExpiresAt: time.Now().Add(30 * time.Second).UnixNano()})
+		if err := store.CommitKV(lockPath, holder1Raw, "data", 1); err != nil {
+			t.Fatalf("seed holder-1 lock: %v", err)
+		}
+		cell := NewCell("holder-1", store, nil, NewAcceptor("holder-1", nil, store), nil, "127.0.0.1:1", "http://127.0.0.1:2")
+		cell.SetLockChecker(func(ctx context.Context, key string) error { return nil })
+
+		// Delayed fresh v2 Accept from ex-holder-0 must be rejected.
+		if err := cell.validateAccept(context.Background(), &paxosv1.AcceptRequest{
+			AgentId:    "ex-holder-0",
+			ProposalId: &paxosv1.ProposalID{Number: 1, AgentId: "ex-holder-0"},
+			Key:        slotKey,
+			Value:      wrapAuthorSlotValue("fresh", "ex-holder-0", "op-z", []byte("zombie")),
+		}); err == nil {
+			t.Fatalf("expected validateAccept to reject delayed fresh Accept from ex-holder-0")
+		}
+
+		// Fresh v2 Accept from active holder-1 must pass.
+		if err := cell.validateAccept(context.Background(), &paxosv1.AcceptRequest{
+			AgentId:    "holder-1",
+			ProposalId: &paxosv1.ProposalID{Number: 2, AgentId: "holder-1"},
+			Key:        slotKey,
+			Value:      wrapAuthorSlotValue("fresh", "holder-1", "op-1", []byte("legit")),
+		}); err != nil {
+			t.Fatalf("expected validateAccept to allow fresh Accept from active holder-1, got %v", err)
+		}
+
+		// P2c adoption and legacy v1 envelopes must pass unconditionally (Paxos P2c).
+		if err := cell.validateAccept(context.Background(), &paxosv1.AcceptRequest{
+			AgentId:    "ex-holder-0",
+			ProposalId: &paxosv1.ProposalID{Number: 3, AgentId: "ex-holder-0"},
+			Key:        slotKey,
+			Value:      wrapAuthorSlotValue("p2c", "ex-holder-0", "op-old", []byte("committed")),
+		}); err != nil {
+			t.Fatalf("expected validateAccept to allow p2c Accept, got %v", err)
+		}
+		if err := cell.validateAccept(context.Background(), &paxosv1.AcceptRequest{
+			AgentId:    "ex-holder-0",
+			ProposalId: &paxosv1.ProposalID{Number: 4, AgentId: "ex-holder-0"},
+			Key:        slotKey,
+			Value:      wrapSlotValue("op-v1", []byte("legacy")),
+		}); err != nil {
+			t.Fatalf("expected validateAccept to allow legacy v1 Accept, got %v", err)
+		}
+	})
+
+	t.Run("ResolveSlotDiscardsUnchosenExpiredOrphanButPreservesMajorityAndCatchUp", func(t *testing.T) {
+		store, err := state.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		defer store.Close()
+
+		lockPath := "/zo/_lockable"
+		dataKey := lockPath + "/reg"
+		slotKey := dataKey + "@1"
+		holder1Raw, _ := json.Marshal(lockLeaseRecord{AgentID: "holder-1", ExpiresAt: time.Now().Add(30 * time.Second).UnixNano()})
+		_ = store.CommitKV(lockPath, holder1Raw, "data", 1)
+
+		// Seed 1-of-3 local orphan from expired ex-holder-0.
+		if err := store.SetAcceptedValue(slotKey, &paxosv1.ProposalID{Number: 1, AgentId: "ex-holder-0"}, wrapAuthorSlotValue("fresh", "ex-holder-0", "op-z", []byte("zombie"))); err != nil {
+			t.Fatalf("seed orphan: %v", err)
+		}
+		cell := NewCell("ex-holder-0", store, nil, NewAcceptor("ex-holder-0", nil, store), nil, "127.0.0.1:1", "http://127.0.0.1:2")
+		lockErr := errors.New("lock held by holder-1")
+		cell.SetLockChecker(func(ctx context.Context, key string) error { return lockErr })
+		cell.SetPeers([]PeerClient{&syncHookPeer{mockPeer: mockPeer{agentID: "p1"}}, &syncHookPeer{mockPeer: mockPeer{agentID: "p2"}}})
+
+		if won, err := cell.ResolveSlot(context.Background(), dataKey, 1, "op-z", []byte("zombie"), QuorumMajority); !backoff.IsPermanent(err) || won {
+			t.Fatalf("expected 1-of-3 expired-holder orphan to be discarded and blocked by lock checker, got won=%v err=%v", won, err)
+		}
+		// Even after a subsequent minority fault (p2 offline), the scrubbed orphan must not resurrect.
+		cell.SetPeers([]PeerClient{&syncHookPeer{mockPeer: mockPeer{agentID: "p1"}}, &mockPeer{agentID: "p2", err: errors.New("offline")}})
+		if decided, _, rErr := cell.proposer.resolveSlot(context.Background(), slotKey, QuorumMajority); rErr != nil || decided {
+			t.Fatalf("expected scrubbed orphan to stay undecided under subsequent minority fault, got decided=%v err=%v", decided, rErr)
+		}
+
+		// 2-of-3 majority-accepted value MUST still be preserved despite expired lock.
+		majKey := lockPath + "/maj"
+		majSlot := majKey + "@1"
+		majVal := wrapAuthorSlotValue("fresh", "ex-holder-0", "op-maj", []byte("committed"))
+		_ = store.SetAcceptedValue(majSlot, &paxosv1.ProposalID{Number: 1, AgentId: "ex-holder-0"}, majVal)
+		p1Maj := &mockPeer{
+			agentID: "p1",
+			prepareResp: &paxosv1.PromiseResponse{
+				AgentId:              "p1",
+				Promised:             true,
+				HighestAcceptedId:    &paxosv1.ProposalID{Number: 1, AgentId: "ex-holder-0"},
+				HighestAcceptedValue: majVal,
+			},
+		}
+		cell.SetPeers([]PeerClient{p1Maj, &mockPeer{agentID: "p2"}})
+		if won, err := cell.ResolveSlot(context.Background(), majKey, 1, "op-maj", []byte("committed"), QuorumMajority); err != nil || !won {
+			t.Fatalf("expected 2-of-3 majority-accepted value preserved via P2c, got won=%v err=%v", won, err)
+		}
+
+		// Synthetic CatchUp ballot 0 must never be discarded by unchosen certificate.
+		cuKey := lockPath + "/cu"
+		cuSlot := cuKey + "@1"
+		_ = store.SetAcceptedValue(cuSlot, &paxosv1.ProposalID{Number: 0, AgentId: "p1"}, wrapAuthorSlotValue("p2c", "", "", []byte("caught")))
+		cell.SetPeers([]PeerClient{&mockPeer{agentID: "p1"}, &mockPeer{agentID: "p2"}})
+		if won, err := cell.ResolveSlot(context.Background(), cuKey, 1, "op-other", []byte("other"), QuorumMajority); err != nil || won {
+			t.Fatalf("expected CatchUp ballot 0 preserved (won=false, err=nil), got won=%v err=%v", won, err)
+		}
+		if got, _, _, _, _ := store.GetKVEntry(cuKey); string(got) != "caught" {
+			t.Fatalf("expected CatchUp value \"caught\", got %q", got)
+		}
+	})
+
+	t.Run("StaleLocalLeaseRefreshedAndTimeoutFailOpenOnAdoptAndNoP2CLaundering", func(t *testing.T) {
+		store, err := state.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		defer store.Close()
+
+		outerLock := "/n/_lockable"
+		innerLock := outerLock + "/inner/_lockable"
+		dataKey := innerLock + "/reg"
+		slotKey := dataKey + "@1"
+		// Local minority replica still has stale unexpired lease for ex-holder-0.
+		staleRaw, _ := json.Marshal(lockLeaseRecord{AgentID: "ex-holder-0", ExpiresAt: time.Now().Add(30 * time.Second).UnixNano()})
+		_ = store.CommitKV(outerLock, staleRaw, "data", 1)
+		_ = store.CommitKV(innerLock, staleRaw, "data", 1)
+
+		// Peer p1 reflects QuorumMajority release (empty tombstone v2) on innerLock.
+		p1Released := &syncHookPeer{
+			mockPeer: mockPeer{agentID: "p1"},
+			syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+				return &paxosv1.SyncResponse{AgentId: "p1", Keys: map[string]uint64{innerLock: 2}}, nil
+			},
+			getFn: func(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
+				if req.Key == innerLock {
+					return &paxosv1.GetKVEntryResponse{Key: innerLock, Value: nil, Type: "data", Version: 2}, nil
+				}
+				return &paxosv1.GetKVEntryResponse{}, nil
+			},
+		}
+		cell := NewCell("holder-1", store, nil, NewAcceptor("holder-1", nil, store), nil, "127.0.0.1:1", "http://127.0.0.1:2")
+		cell.SetLockChecker(func(ctx context.Context, key string) error { return nil })
+		cell.SetPeers([]PeerClient{p1Released})
+
+		// validateAccept must refresh innerLock via SyncKeyQuorum and reject ex-holder-0's delayed fresh Accept.
+		if err := cell.validateAccept(context.Background(), &paxosv1.AcceptRequest{
+			AgentId:    "ex-holder-0",
+			ProposalId: &paxosv1.ProposalID{Number: 1, AgentId: "ex-holder-0"},
+			Key:        slotKey,
+			Value:      wrapAuthorSlotValue("fresh", "ex-holder-0", "op-z", []byte("zombie")),
+		}); err == nil {
+			t.Fatalf("expected validateAccept to refresh stale local nested lock and reject ex-holder-0")
+		}
+
+		// Transient SyncKeyQuorum failure in validateAdopt must NOT falsely discard an active holder's orphan.
+		_ = store.CommitKV(innerLock, staleRaw, "data", 3)
+		timeoutPeer := &syncHookPeer{
+			mockPeer: mockPeer{agentID: "p1"},
+			syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+				return nil, context.DeadlineExceeded
+			},
+		}
+		cell.SetPeers([]PeerClient{timeoutPeer, &mockPeer{agentID: "p2", err: context.DeadlineExceeded}})
+		if err := cell.validateAdopt(context.Background(), slotKey, &paxosv1.ProposalID{Number: 1, AgentId: "ex-holder-0"}, wrapAuthorSlotValue("fresh", "ex-holder-0", "op-ok", []byte("ok"))); err != nil {
+			t.Fatalf("expected validateAdopt to fail open on transient sync timeout, got %v", err)
+		}
+
+		// Provably-unchosen "fresh" orphan whose author lease is still active must NOT be laundered into "p2c".
+		// Seed the 1-of-3 orphan locally so Phase 1 deterministically observes it alongside two empty promises.
+		seenCh := make(chan []byte, 2)
+		recordAccept := func(agentID string) func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+			return func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+				seenCh <- req.Value
+				return &paxosv1.AcceptedResponse{AgentId: agentID, Accepted: true, HighestPromisedId: req.ProposalId}, nil
+			}
+		}
+		p1Active := &syncHookPeer{
+			mockPeer: mockPeer{agentID: "p1"},
+			acceptFn: recordAccept("p1"),
+		}
+		p2Empty := &syncHookPeer{
+			mockPeer: mockPeer{agentID: "p2"},
+			acceptFn: recordAccept("p2"),
+		}
+		activeStore, err := state.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewStore active: %v", err)
+		}
+		defer activeStore.Close()
+		_ = activeStore.CommitKV(outerLock, staleRaw, "data", 1)
+		_ = activeStore.CommitKV(innerLock, staleRaw, "data", 1)
+		_ = activeStore.SetAcceptedValue(slotKey, &paxosv1.ProposalID{Number: 1, AgentId: "ex-holder-0"}, wrapAuthorSlotValue("fresh", "ex-holder-0", "op-1", []byte("v1")))
+		activeCell := NewCell("ex-holder-0", activeStore, nil, NewAcceptor("ex-holder-0", nil, activeStore), nil, "127.0.0.1:1", "http://127.0.0.1:2")
+		activeCell.SetLockChecker(func(ctx context.Context, key string) error { return nil })
+		activeCell.SetPeers([]PeerClient{p1Active, p2Empty})
+		if _, _, err := activeCell.proposer.resolveSlot(context.Background(), slotKey, QuorumMajority); err != nil {
+			t.Fatalf("resolveSlot on unchosen active-lease orphan failed: %v", err)
+		}
+		var seenAcceptVal []byte
+		select {
+		case seenAcceptVal = <-seenCh:
+		default:
+			t.Fatalf("expected at least one remote Accept carrying the surviving unchosen orphan")
+		}
+		if mode, _, _, _, isV2 := unwrapSlotEnvelope(seenAcceptVal); !isV2 || mode != "fresh" {
+			t.Fatalf("expected unchosen surviving value to remain tagged \"fresh\" (not laundered to \"p2c\"), got mode=%q isV2=%v", mode, isV2)
+		}
+
+		// Nested outer-lock transient sync failure must NOT skip verifying innerLock in validateAdopt.
+		holder1Raw, _ := json.Marshal(lockLeaseRecord{AgentID: "holder-1", ExpiresAt: time.Now().Add(30 * time.Second).UnixNano()})
+		var p1SyncCalls, p2SyncCalls atomic.Int32
+		p1Nested := &syncHookPeer{
+			mockPeer: mockPeer{agentID: "p1"},
+			syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+				if p1SyncCalls.Add(1) == 1 {
+					return nil, context.DeadlineExceeded
+				}
+				return &paxosv1.SyncResponse{AgentId: "p1", Keys: map[string]uint64{innerLock: 4}}, nil
+			},
+			getFn: func(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
+				if req.Key == innerLock {
+					return &paxosv1.GetKVEntryResponse{Key: innerLock, Value: holder1Raw, Type: "data", Version: 4}, nil
+				}
+				return &paxosv1.GetKVEntryResponse{}, nil
+			},
+		}
+		p2Nested := &syncHookPeer{
+			mockPeer: mockPeer{agentID: "p2"},
+			syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+				if p2SyncCalls.Add(1) == 1 {
+					return nil, context.DeadlineExceeded
+				}
+				return &paxosv1.SyncResponse{AgentId: "p2"}, nil
+			},
+		}
+		cell.SetPeers([]PeerClient{p1Nested, p2Nested})
+		if err := cell.validateAdopt(context.Background(), slotKey, &paxosv1.ProposalID{Number: 1, AgentId: "ex-holder-0"}, wrapAuthorSlotValue("fresh", "ex-holder-0", "op-z", []byte("zombie"))); err == nil {
+			t.Fatalf("expected validateAdopt to continue past outerLock sync timeout and reject ex-holder-0 on innerLock")
+		}
+
+		// 5-node cluster with unchosen certificate (3 empty + 2 non-empty): rejecting higher-ballot
+		// expired "fresh" orphan must fall back to the lower-ballot CatchUp/p2c promise.
+		committedVal := wrapAuthorSlotValue("p2c", "holder-1", "op-c", []byte("committed-5n"))
+		promises5 := []*paxosv1.PromiseResponse{
+			{AgentId: "self", Promised: true},
+			{AgentId: "p3", Promised: true},
+			{AgentId: "p4", Promised: true},
+			{
+				AgentId:              "p1",
+				Promised:             true,
+				HighestAcceptedId:    &paxosv1.ProposalID{Number: 0, AgentId: "p1"},
+				HighestAcceptedValue: committedVal,
+			},
+			{
+				AgentId:              "p2",
+				Promised:             true,
+				HighestAcceptedId:    &paxosv1.ProposalID{Number: 9, AgentId: "ex-holder-0"},
+				HighestAcceptedValue: wrapAuthorSlotValue("fresh", "ex-holder-0", "op-z", []byte("zombie")),
+			},
+		}
+		gotID, gotVal, needScrub := cell.proposer.selectSurvivingAdoptedValue(context.Background(), slotKey, promises5, 5)
+		if gotID == nil || gotID.GetNumber() != 0 || needScrub {
+			t.Fatalf("expected fallback to CatchUp ballot 0 in 5-node unchosen certificate (needScrub=false), got id=%+v needScrub=%v", gotID, needScrub)
+		}
+		if _, gotPayload := unwrapSlotValue(gotVal); string(gotPayload) != "committed-5n" {
+			t.Fatalf("expected fallback payload %q, got %q", "committed-5n", string(gotPayload))
+		}
+	})
+
+	t.Run("ProposeSlotBeforeFreshAcceptAndDeferSelfAccept", func(t *testing.T) {
+		store, err := state.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		defer store.Close()
+
+		lockPath := "/bf/_lockable"
+		dataKey := lockPath + "/reg"
+		slotKey := dataKey + "@1"
+		cell := NewCell("self", store, nil, NewAcceptor("self", nil, store), nil, "127.0.0.1:1", "http://127.0.0.1:2")
+		checks := 0
+		lockErr := errors.New("lease expired during Phase 1")
+		cell.SetLockChecker(func(ctx context.Context, key string) error {
+			checks++
+			if checks >= 2 {
+				return lockErr
+			}
+			return nil
+		})
+		var acceptCalled atomic.Bool
+		p1 := &hookPeer{
+			mockPeer: mockPeer{agentID: "p1"},
+			acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+				acceptCalled.Store(true)
+				return &paxosv1.AcceptedResponse{AgentId: "p1", Accepted: false, HighestPromisedId: req.ProposalId}, nil
+			},
+		}
+		p2 := &hookPeer{
+			mockPeer: mockPeer{agentID: "p2"},
+			acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+				acceptCalled.Store(true)
+				return &paxosv1.AcceptedResponse{AgentId: "p2", Accepted: false, HighestPromisedId: req.ProposalId}, nil
+			},
+		}
+		cell.SetPeers([]PeerClient{p1, p2})
+		if won, uncertain, err := cell.ProposeSlot(context.Background(), "/unlocked/k", 1, "op\x01bad", []byte("v"), QuorumMajority); !backoff.IsPermanent(err) || won || uncertain {
+			t.Fatalf("expected unlocked ProposeSlot to reject opID with SOH delimiter permanently, got won=%v uncertain=%v err=%v", won, uncertain, err)
+		}
+		// Transient lockChecker errors must remain retryable (not wrapped in backoff.Permanent).
+		cell.SetLockChecker(func(ctx context.Context, key string) error {
+			return fmt.Errorf("failed to read lock at %s: %w", lockPath, context.DeadlineExceeded)
+		})
+		if won, uncertain, err := cell.ProposeSlot(context.Background(), dataKey, 1, "op-trans", []byte("v"), QuorumMajority); err == nil || backoff.IsPermanent(err) || won || uncertain {
+			t.Fatalf("expected transient lockChecker error to remain retryable, got won=%v uncertain=%v err=%v", won, uncertain, err)
+		}
+		// Verify beforeFreshAccept runs after Phase 1 Prepare and aborts Phase 2 permanently.
+		checks = 0
+		cell.SetLockChecker(func(ctx context.Context, key string) error {
+			checks++
+			if checks >= 2 {
+				return lockErr
+			}
+			return nil
+		})
+		p1.mu.Lock()
+		p1.calls = nil
+		p1.mu.Unlock()
+		p2.mu.Lock()
+		p2.calls = nil
+		p2.mu.Unlock()
+		if won, uncertain, err := cell.ProposeSlot(context.Background(), dataKey, 1, "op-exp", []byte("v"), QuorumMajority); !backoff.IsPermanent(err) || won || uncertain || acceptCalled.Load() {
+			t.Fatalf("expected beforeFreshAccept to abort Phase 2 permanently, got won=%v uncertain=%v acceptCalled=%v err=%v", won, uncertain, acceptCalled.Load(), err)
+		}
+		var gotCalls []string
+		p1.mu.Lock()
+		gotCalls = append(gotCalls, p1.calls...)
+		p1.mu.Unlock()
+		p2.mu.Lock()
+		gotCalls = append(gotCalls, p2.calls...)
+		p2.mu.Unlock()
+		if len(gotCalls) == 0 {
+			t.Fatalf("expected at least one Phase 1 Prepare before beforeFreshAccept abort, got calls=[]")
+		}
+		for _, c := range gotCalls {
+			if c != "Prepare" {
+				t.Fatalf("expected only Phase 1 Prepare calls before beforeFreshAccept abort, got calls=%v", gotCalls)
+			}
+		}
+
+		// deferSelfAccept keeps local acceptor_state unpoisoned when remote peers reject.
+		cell.SetLockChecker(func(ctx context.Context, key string) error { return nil })
+		p2Cut := &mockPeer{agentID: "p2", err: errors.New("cut")}
+		cell.SetPeers([]PeerClient{p1, p2Cut})
+		if _, _, err := cell.ProposeSlot(context.Background(), dataKey, 2, "op-rej", []byte("v"), QuorumMajority); err == nil {
+			t.Fatalf("expected rejected Phase 2 to fail")
+		}
+		if _, accID, _, _ := store.GetAcceptorState(dataKey + "@2"); accID != nil {
+			t.Fatalf("expected local acceptor_state on %s@2 unpoisoned due to deferSelfAccept, got %+v", dataKey, accID)
+		}
+		_ = slotKey
 	})
 }
