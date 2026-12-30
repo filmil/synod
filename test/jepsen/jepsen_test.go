@@ -2589,3 +2589,254 @@ func TestJepsen_CrashRestartBallotMonotonicityAndBlackholePreemptionRecovery(t *
 		t.Fatalf("expected post-preemption ballot >= 201, got accID=%+v err=%v", preemptAccID, err)
 	}
 }
+
+// TestJepsen_WatchLosslessBurstAndPartitionCatchUpOverflow verifies that a
+// connected Watch client converges to the latest committed value per key when
+// more than 256 matching updates and deletions (with 4 KiB payloads to saturate
+// HTTP/2 flow control) burst in during partition catch-up, while still
+// suppressing pre-Watch historical tombstones on SinceVersion=0.
+func TestJepsen_WatchLosslessBurstAndPartitionCatchUpOverflow(t *testing.T) {
+	c := NewJepsenCluster(t, ClusterOptions{
+		NumNodes:     3,
+		EnableMTLS:   false,
+		SyncInterval: 0,
+		PingInterval: 0,
+	})
+
+	prefix := "/jepsen/watchburst/"
+	writeKey := func(nodeIdx int, key string, oldVal, newVal []byte) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		resp, err := c.UserClient[nodeIdx].CompareAndWrite(ctx, &paxosv1.CompareAndWriteRequest{
+			Key:      key,
+			OldValue: oldVal,
+			NewValue: newVal,
+			Quorum:   paxosv1.WriteQuorum_WRITE_QUORUM_MAJORITY,
+		})
+		if err != nil {
+			return fmt.Errorf("CompareAndWrite(%s) on node %d: %w", key, nodeIdx, err)
+		}
+		if !resp.GetSuccess() {
+			return fmt.Errorf("CompareAndWrite(%s) on node %d failed: %s", key, nodeIdx, resp.GetMessage())
+		}
+		return nil
+	}
+
+	// Seed a historical deleted key and 10 live keys before opening Watch.
+	histKey := prefix + "hist-del"
+	if err := writeKey(0, histKey, nil, []byte("gone")); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeKey(0, histKey, []byte("gone"), nil); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 10; i++ {
+		if err := writeKey(0, fmt.Sprintf("%sk%03d", prefix, i), nil, []byte("v1")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	syncCtx, syncCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	if err := c.Nodes[2].Cell.SyncQuorum(syncCtx, paxos.QuorumMajority); err != nil {
+		syncCancel()
+		t.Fatalf("node 2 initial SyncQuorum failed: %v", err)
+	}
+	syncCancel()
+
+	watchCtx, watchCancel := context.WithCancel(context.Background())
+	defer watchCancel()
+	stream, err := c.UserClient[2].Watch(watchCtx, &paxosv1.WatchRequest{
+		Prefix:       prefix,
+		SinceVersion: 0,
+	})
+	if err != nil {
+		t.Fatalf("open Watch on node 2 failed: %v", err)
+	}
+
+	var mu sync.Mutex
+	mirror := make(map[string]string)
+	versions := make(map[string]uint64)
+	sawHistDel := false
+	var versionErr error
+	initialReady := make(chan struct{})
+	resumeRead := make(chan struct{})
+	var resumeOnce sync.Once
+	releaseReader := func() { resumeOnce.Do(func() { close(resumeRead) }) }
+	defer releaseReader()
+	readerDone := make(chan error, 1)
+	go func() {
+		paused := false
+		for {
+			ev, rErr := stream.Recv()
+			if rErr != nil {
+				readerDone <- rErr
+				return
+			}
+			mu.Lock()
+			if ev.GetKey() == histKey {
+				sawHistDel = true
+			}
+			if prev, seen := versions[ev.GetKey()]; seen && ev.GetVersion() <= prev {
+				if versionErr == nil {
+					versionErr = fmt.Errorf("duplicate or regressed Watch version for %s: got %d after %d", ev.GetKey(), ev.GetVersion(), prev)
+				}
+			} else {
+				versions[ev.GetKey()] = ev.GetVersion()
+				if ev.GetDeleted() {
+					delete(mirror, ev.GetKey())
+				} else {
+					mirror[ev.GetKey()] = string(ev.GetValue())
+				}
+			}
+			curLen := len(mirror)
+			mu.Unlock()
+			if !paused && curLen == 10 {
+				paused = true
+				close(initialReady)
+				<-resumeRead
+			}
+		}
+	}()
+
+	select {
+	case <-initialReady:
+	case rErr := <-readerDone:
+		t.Fatalf("Watch closed before initial snapshot arrived: %v", rErr)
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for initial 10 Watch keys")
+	}
+
+	// Partition node 2 and commit 270 4-KiB creates + 30 updates + 25 deletes
+	// (325 events > 256 buffer; >1.1 MiB payload saturates HTTP/2 flow control
+	// to backpressure server stream.Send while client Recv is paused).
+	pad := strings.Repeat("x", 4096)
+	v1Val := []byte("v1-" + pad)
+	v2Val := []byte("v2-" + pad)
+	c.Mesh.Isolate(2, ModeCutRST)
+	runSeq := func(lo, hi int, fn func(i int) error) {
+		t.Helper()
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, 16)
+		errCh := make(chan error, hi-lo)
+		for i := lo; i < hi; i++ {
+			sem <- struct{}{}
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				if wErr := fn(idx); wErr != nil {
+					errCh <- wErr
+				}
+			}(i)
+		}
+		wg.Wait()
+		close(errCh)
+		for wErr := range errCh {
+			t.Fatal(wErr)
+		}
+	}
+	runSeq(10, 280, func(i int) error { return writeKey(0, fmt.Sprintf("%sk%03d", prefix, i), nil, v1Val) })
+	runSeq(0, 30, func(i int) error {
+		old := v1Val
+		if i < 10 {
+			old = []byte("v1")
+		}
+		return writeKey(0, fmt.Sprintf("%sk%03d", prefix, i), old, v2Val)
+	})
+	runSeq(5, 30, func(i int) error { return writeKey(0, fmt.Sprintf("%sk%03d", prefix, i), v2Val, nil) })
+
+	// Heal node 2 and burst catch-up all 280 keys while Watch reader is paused.
+	// Catching up 280 keys executes ~560 sequential SQLite fsyncs on node 2, so
+	// allow a generous timeout and check SyncQuorum's error explicitly.
+	c.Mesh.HealAll()
+	healSyncCtx, healSyncCancel := context.WithTimeout(context.Background(), 120*time.Second)
+	healErr := c.Nodes[2].Cell.SyncQuorum(healSyncCtx, paxos.QuorumMajority)
+	healSyncCancel()
+	if healErr != nil {
+		t.Fatalf("node 2 post-heal SyncQuorum failed: %v", healErr)
+	}
+	time.Sleep(150 * time.Millisecond)
+	releaseReader()
+
+	// Continue live writes after resuming the Watch reader and sync node 2 so
+	// quorum-accepted entries commit into node 2's kv_store (SyncInterval=0).
+	for i := 280; i < 285; i++ {
+		if err := writeKey(0, fmt.Sprintf("%sk%03d", prefix, i), nil, []byte("v1")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	postSyncCtx, postSyncCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	postErr := c.Nodes[2].Cell.SyncQuorum(postSyncCtx, paxos.QuorumMajority)
+	postSyncCancel()
+	if postErr != nil {
+		t.Fatalf("node 2 post-write SyncQuorum failed: %v", postErr)
+	}
+
+	rpCtx, rpCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	rpResp, rpErr := c.UserClient[0].ReadPrefix(rpCtx, &paxosv1.ReadPrefixRequest{Prefix: prefix})
+	rpCancel()
+	if rpErr != nil {
+		t.Fatalf("ReadPrefix failed: %v", rpErr)
+	}
+	want := make(map[string]string, len(rpResp.GetEntries()))
+	for _, e := range rpResp.GetEntries() {
+		want[e.GetKey()] = string(e.GetValue())
+	}
+	if len(want) != 260 {
+		t.Fatalf("unexpected authoritative live key count: got %d, want 260", len(want))
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case rErr := <-readerDone:
+			t.Fatalf("Watch stream exited before mirror converged: %v", rErr)
+		default:
+		}
+		mu.Lock()
+		vErr := versionErr
+		match := len(mirror) == len(want)
+		if match {
+			for k, wv := range want {
+				if mv, ok := mirror[k]; !ok || mv != wv {
+					match = false
+					break
+				}
+			}
+		}
+		mu.Unlock()
+		if vErr != nil {
+			t.Fatal(vErr)
+		}
+		if match {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if versionErr != nil {
+		t.Fatal(versionErr)
+	}
+	if sawHistDel {
+		t.Fatalf("Watch(SinceVersion=0) unexpectedly emitted pre-Watch tombstone %s", histKey)
+	}
+	missing, mismatched, extra := 0, 0, 0
+	for k, wv := range want {
+		mv, ok := mirror[k]
+		if !ok {
+			missing++
+		} else if mv != wv {
+			mismatched++
+		}
+	}
+	for k := range mirror {
+		if _, ok := want[k]; !ok {
+			extra++
+		}
+	}
+	if missing != 0 || mismatched != 0 || extra != 0 {
+		t.Fatalf("Watch mirror permanently diverged after burst overflow: got=%d want=%d missing=%d mismatched=%d extra=%d",
+			len(mirror), len(want), missing, mismatched, extra)
+	}
+}

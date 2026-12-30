@@ -64,9 +64,13 @@ type Store struct {
 	watchers      map[uint64]*kvWatcher
 }
 
+const defaultWatchBufferSize = 256
+
 type kvWatcher struct {
-	prefix string
-	ch     chan KVEntry
+	prefix            string
+	ch                chan KVEntry
+	overflowCh        chan struct{}
+	hasOverflowReader bool
 }
 
 // NewStore initializes a new Store, creating the necessary database files and schema.
@@ -730,15 +734,48 @@ func (s *Store) GetMembers() (map[string]PeerInfo, error) {
 }
 
 // Subscribe registers a watcher for committed KV updates matching prefix.
-// The returned cancel function unsubscribes and closes the channel.
+// Events that arrive while the defaultWatchBufferSize (256) channel is full are
+// dropped with a warning; callers that need overflow recovery should use
+// SubscribeWithOverflow instead. The returned cancel function unsubscribes and
+// closes the channel.
 func (s *Store) Subscribe(prefix string) (<-chan KVEntry, func()) {
+	ch, _, unsub := s.subscribe(prefix, false)
+	return ch, unsub
+}
+
+// SubscribeWithOverflow registers a watcher for committed KV updates matching
+// prefix with a bounded channel plus a coalesced overflow notification channel.
+// Whenever the events channel is full, notifyWatchers signals overflow without
+// blocking so callers such as Watch can rescan SQLite and converge to the
+// latest committed version per key (intermediate overwritten versions during an
+// overflow burst coalesce to the latest version).
+//
+// Parameters:
+//   - prefix: key prefix matched via strings.HasPrefix on committed keys.
+//
+// Returns:
+//   - events: buffered channel (capacity defaultWatchBufferSize) of committed
+//     KVEntry values, closed when cancel is invoked.
+//   - overflow: buffer-1 channel signaled non-blockingly whenever an event
+//     could not fit in events. It is left open on cancel so callers terminate
+//     on context cancellation or closure of events.
+//   - cancel: idempotent function removing the watcher and closing events.
+func (s *Store) SubscribeWithOverflow(prefix string) (events <-chan KVEntry, overflow <-chan struct{}, cancel func()) {
+	return s.subscribe(prefix, true)
+}
+
+func (s *Store) subscribe(prefix string, hasOverflowReader bool) (events <-chan KVEntry, overflow <-chan struct{}, cancel func()) {
 	s.watchMu.Lock()
 	defer s.watchMu.Unlock()
 	id := s.nextWatcherID
 	s.nextWatcherID++
 	w := &kvWatcher{
-		prefix: prefix,
-		ch:     make(chan KVEntry, 64),
+		prefix:            prefix,
+		ch:                make(chan KVEntry, defaultWatchBufferSize),
+		hasOverflowReader: hasOverflowReader,
+	}
+	if hasOverflowReader {
+		w.overflowCh = make(chan struct{}, 1)
 	}
 	s.watchers[id] = w
 	unsub := func() {
@@ -749,7 +786,7 @@ func (s *Store) Subscribe(prefix string) (<-chan KVEntry, func()) {
 			close(existing.ch)
 		}
 	}
-	return w.ch, unsub
+	return w.ch, w.overflowCh, unsub
 }
 
 func (s *Store) notifyWatchers(entry KVEntry) {
@@ -760,7 +797,15 @@ func (s *Store) notifyWatchers(entry KVEntry) {
 			select {
 			case w.ch <- entry:
 			default:
-				glog.Warningf("Store: dropping watch event for %s (slow subscriber on %s)", entry.Key, w.prefix)
+				if w.hasOverflowReader {
+					select {
+					case w.overflowCh <- struct{}{}:
+					default:
+					}
+					glog.V(2).Infof("Store: watch buffer full for %s on %s; signaled overflow resync", entry.Key, w.prefix)
+				} else {
+					glog.Warningf("Store: dropping watch event for %s (slow subscriber on %s)", entry.Key, w.prefix)
+				}
 			}
 		}
 	}
