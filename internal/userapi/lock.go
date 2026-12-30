@@ -15,6 +15,7 @@ import (
 	"github.com/filmil/synod/internal/backoff"
 	"github.com/filmil/synod/internal/constants"
 	"github.com/filmil/synod/internal/paxos"
+	"github.com/filmil/synod/internal/state"
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
 	"github.com/golang/glog"
 )
@@ -253,54 +254,133 @@ func (a *UserAPI) rollbackAcquiredLocks(ctx context.Context, entries []acquiredL
 	}
 }
 
-// ReleaseLock releases locks for all lockable segments in a key path that are held by this agent.
+// ReleaseLock releases locks for all lockable segments in a key path that are
+// held by this agent. Each segment tries QuorumAll first with a bounded 1500ms
+// timeout for immediate cell-wide visibility and falls back to QuorumMajority
+// if a minority replica is unreachable (without clobbering another agent that
+// took over after expiry).
 func (a *UserAPI) ReleaseLock(ctx context.Context, req *paxosv1.ReleaseLockRequest) (*paxosv1.ReleaseLockResponse, error) {
+	if err := state.ValidateKey(req.KeyPath); err != nil {
+		return &paxosv1.ReleaseLockResponse{Success: false, Message: err.Error()}, nil
+	}
 	lockPaths := extractLockPaths(req.KeyPath, true)
 	agentID, err := a.cell.GetStore().GetAgentID()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get agent ID: %w", err)
 	}
 
+	preferMajority := false
 	for i := len(lockPaths) - 1; i >= 0; i-- {
 		lockPath := lockPaths[i]
-		val, err := a.readLockValue(ctx, lockPath)
-		if err != nil {
-			return nil, fmt.Errorf("failed to read lock at %s: %w", lockPath, err)
-		}
-
-		if len(val) > 0 {
-			var currentLock LockData
-			if err := json.Unmarshal(val, &currentLock); err == nil {
-				// Only release if we own it.
-				if currentLock.AgentID == agentID {
-					var releaseCtx context.Context
-					var cancel context.CancelFunc
-					if currentLock.ExpiresAt <= time.Now().UnixNano() {
-						// Use a short bounded timeout for expired tombstones instead
-						// of an already-past deadline.
-						releaseCtx, cancel = context.WithTimeout(ctx, 5*time.Second)
-					} else {
-						releaseCtx, cancel = context.WithDeadline(ctx, time.Unix(0, currentLock.ExpiresAt))
-					}
-					resp, err := a.CompareAndWrite(releaseCtx, lockPath, val, []byte{}, paxos.QuorumAll)
-					cancel()
-
-					if err != nil {
-						return &paxosv1.ReleaseLockResponse{Success: false, Message: fmt.Sprintf("failed to release lock at %s: %v", lockPath, err)}, nil
-					}
-					if !resp.Success {
-						return &paxosv1.ReleaseLockResponse{Success: false, Message: fmt.Sprintf("failed to release lock at %s: %s", lockPath, resp.Message)}, nil
-					}
-				}
-			}
+		var resp *paxosv1.ReleaseLockResponse
+		preferMajority, resp, err = a.releaseSingleLock(ctx, lockPath, agentID, preferMajority)
+		if err != nil || resp != nil {
+			return resp, err
 		}
 	}
 
 	return &paxosv1.ReleaseLockResponse{Success: true, Message: "Locks released"}, nil
 }
 
-// RenewLock attempts to renew the lease duration for all lockable segments in a key path.
+func (a *UserAPI) releaseSingleLock(ctx context.Context, lockPath, agentID string, preferMajority bool) (bool, *paxosv1.ReleaseLockResponse, error) {
+	val, err := a.readLockValue(ctx, lockPath)
+	if err != nil {
+		return preferMajority, nil, fmt.Errorf("failed to read lock at %s: %w", lockPath, err)
+	}
+	if len(val) == 0 {
+		return preferMajority, nil, nil
+	}
+	var currentLock LockData
+	if err := json.Unmarshal(val, &currentLock); err != nil || currentLock.AgentID != agentID {
+		return preferMajority, nil, nil
+	}
+
+	now := time.Now().UnixNano()
+	var releaseCtx context.Context
+	var cancel context.CancelFunc
+	if currentLock.ExpiresAt <= now || currentLock.ExpiresAt-now < int64(5*time.Second) {
+		// Use a short bounded timeout for expired or nearly-expired leases
+		// instead of an already-past or imminently expiring deadline.
+		releaseCtx, cancel = context.WithTimeout(ctx, 5*time.Second)
+	} else {
+		releaseCtx, cancel = context.WithDeadline(ctx, time.Unix(0, currentLock.ExpiresAt))
+	}
+	defer cancel()
+
+	var resp *paxosv1.CompareAndWriteResponse
+	curVal := val
+	if !preferMajority {
+		// Fast-path QuorumAll bounded to 1500ms so an unreachable minority peer
+		// cannot stall release until lease expiry.
+		allCtx, allCancel := context.WithTimeout(releaseCtx, 1500*time.Millisecond)
+		resp, err = a.CompareAndWrite(allCtx, lockPath, val, []byte{}, paxos.QuorumAll)
+		allCancel()
+		if err == nil && resp.GetSuccess() {
+			return false, nil, nil
+		}
+		if ctx.Err() != nil {
+			return true, &paxosv1.ReleaseLockResponse{Success: false, Message: fmt.Sprintf("failed to release lock at %s: %v", lockPath, ctx.Err())}, nil
+		}
+		// Only switch remaining outer segments to QuorumMajority on an actual
+		// reachability/timeout failure, not on a healthy-cluster CAS mismatch.
+		if err != nil || !strings.Contains(resp.GetMessage(), "old value mismatch") {
+			preferMajority = true
+		}
+
+		// Re-read before falling back to QuorumMajority: the QuorumAll attempt may
+		// have already committed []byte{} to a majority, another agent may have
+		// taken over (including under minor clock skew), or this agent may have
+		// concurrently renewed/re-acquired the lock.
+		var rErr error
+		curVal, rErr = a.readLockValue(releaseCtx, lockPath)
+		if rErr != nil {
+			if err != nil {
+				return preferMajority, &paxosv1.ReleaseLockResponse{Success: false, Message: fmt.Sprintf("failed to release lock at %s: %v", lockPath, err)}, nil
+			}
+			return preferMajority, &paxosv1.ReleaseLockResponse{Success: false, Message: fmt.Sprintf("failed to release lock at %s: %s", lockPath, resp.GetMessage())}, nil
+		}
+		if len(curVal) == 0 {
+			return preferMajority, nil, nil
+		}
+		var curLock LockData
+		if uErr := json.Unmarshal(curVal, &curLock); uErr != nil {
+			return preferMajority, &paxosv1.ReleaseLockResponse{Success: false, Message: fmt.Sprintf("invalid lock data at %s", lockPath)}, nil
+		}
+		if curLock.AgentID != agentID || !bytes.Equal(curVal, val) {
+			return preferMajority, nil, nil
+		}
+	}
+
+	fbResp, fbErr := a.CompareAndWrite(releaseCtx, lockPath, curVal, []byte{}, paxos.QuorumMajority)
+	if fbErr != nil {
+		return preferMajority, &paxosv1.ReleaseLockResponse{Success: false, Message: fmt.Sprintf("failed to release lock at %s: %v", lockPath, fbErr)}, nil
+	}
+	if !fbResp.GetSuccess() {
+		if strings.Contains(fbResp.GetMessage(), "old value mismatch") {
+			if reVal, rErr := a.readLockValue(releaseCtx, lockPath); rErr == nil {
+				if len(reVal) == 0 {
+					return preferMajority, nil, nil
+				}
+				var reLock LockData
+				if json.Unmarshal(reVal, &reLock) == nil && (reLock.AgentID != agentID || !bytes.Equal(reVal, curVal)) {
+					return preferMajority, nil, nil
+				}
+			}
+		}
+		return preferMajority, &paxosv1.ReleaseLockResponse{Success: false, Message: fmt.Sprintf("failed to release lock at %s: %s", lockPath, fbResp.GetMessage())}, nil
+	}
+	return preferMajority, nil, nil
+}
+
+// RenewLock extends the lease duration for all lockable segments in a key path
+// currently held and unexpired by this agent. It pre-validates every segment
+// before mutating any outer segment, refuses expired or foreign locks, bounds
+// each renewal write by its existing lease expiry, never shrinks an active
+// lease, and retries/handles concurrent same-agent renewals idempotently.
 func (a *UserAPI) RenewLock(ctx context.Context, req *paxosv1.RenewLockRequest) (*paxosv1.RenewLockResponse, error) {
+	if err := state.ValidateKey(req.KeyPath); err != nil {
+		return &paxosv1.RenewLockResponse{Success: false, Message: err.Error()}, nil
+	}
 	duration, err := validateLockDuration(req.DurationMs)
 	if err != nil {
 		return &paxosv1.RenewLockResponse{Success: false, Message: err.Error()}, nil
@@ -312,40 +392,80 @@ func (a *UserAPI) RenewLock(ctx context.Context, req *paxosv1.RenewLockRequest) 
 		return nil, fmt.Errorf("failed to get agent ID: %w", err)
 	}
 
+	type lockSnapshot struct {
+		path string
+		raw  []byte
+		data LockData
+	}
+	snaps := make([]lockSnapshot, 0, len(lockPaths))
 	for _, lockPath := range lockPaths {
 		val, err := a.readLockValue(ctx, lockPath)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read lock at %s: %w", lockPath, err)
 		}
-		now := time.Now().UnixNano()
-		expiresAt := now + int64(duration)
-
-		if len(val) > 0 {
-			var currentLock LockData
-			if err := json.Unmarshal(val, &currentLock); err == nil {
-				if currentLock.AgentID != agentID && currentLock.ExpiresAt > now {
-					return &paxosv1.RenewLockResponse{Success: false, Message: fmt.Sprintf("cannot renew lock at %s: owned by %s", lockPath, currentLock.AgentID)}, nil
-				}
-
-				if currentLock.ExpiresAt < now {
-					glog.Warningf("Renewing expired lock at %s", lockPath)
-				}
-
-				newLock := LockData{
-					AgentID:   agentID,
-					ExpiresAt: expiresAt,
-				}
-				newVal, _ := json.Marshal(newLock)
-
-				resp, err := a.CompareAndWrite(ctx, lockPath, val, newVal, paxos.QuorumMajority)
-				if err != nil || !resp.Success {
-					return &paxosv1.RenewLockResponse{Success: false, Message: fmt.Sprintf("failed to renew lock at %s", lockPath)}, nil
-				}
-			} else {
-				return &paxosv1.RenewLockResponse{Success: false, Message: fmt.Sprintf("invalid lock data at %s", lockPath)}, nil
-			}
-		} else {
+		if len(val) == 0 {
 			return &paxosv1.RenewLockResponse{Success: false, Message: fmt.Sprintf("lock at %s does not exist", lockPath)}, nil
+		}
+		var currentLock LockData
+		if err := json.Unmarshal(val, &currentLock); err != nil {
+			return &paxosv1.RenewLockResponse{Success: false, Message: fmt.Sprintf("invalid lock data at %s", lockPath)}, nil
+		}
+		if currentLock.AgentID != agentID {
+			return &paxosv1.RenewLockResponse{Success: false, Message: fmt.Sprintf("cannot renew lock at %s: owned by %s", lockPath, currentLock.AgentID)}, nil
+		}
+		checkNow := time.Now().UnixNano()
+		if currentLock.ExpiresAt <= checkNow {
+			return &paxosv1.RenewLockResponse{Success: false, Message: fmt.Sprintf("cannot renew lock at %s: lock has expired", lockPath)}, nil
+		}
+		snaps = append(snaps, lockSnapshot{path: lockPath, raw: val, data: currentLock})
+	}
+
+	writeNow := time.Now().UnixNano()
+	expiresAt := int64(math.MaxInt64)
+	if writeNow <= math.MaxInt64-int64(duration) {
+		expiresAt = writeNow + int64(duration)
+	}
+	for _, snap := range snaps {
+		stepNow := time.Now().UnixNano()
+		if snap.data.ExpiresAt <= stepNow {
+			return &paxosv1.RenewLockResponse{Success: false, Message: fmt.Sprintf("cannot renew lock at %s: lock has expired", snap.path)}, nil
+		}
+		if snap.data.ExpiresAt >= expiresAt {
+			continue
+		}
+		newLock := LockData{
+			AgentID:   agentID,
+			ExpiresAt: expiresAt,
+		}
+		newVal, _ := json.Marshal(newLock)
+
+		stepCtx, stepCancel := context.WithDeadline(ctx, time.Unix(0, snap.data.ExpiresAt))
+		resp, err := a.CompareAndWrite(stepCtx, snap.path, snap.raw, newVal, paxos.QuorumMajority)
+		stepCancel()
+		if err != nil {
+			return &paxosv1.RenewLockResponse{Success: false, Message: fmt.Sprintf("failed to renew lock at %s: %v", snap.path, err)}, nil
+		}
+		if !resp.GetSuccess() {
+			if strings.Contains(resp.GetMessage(), "old value mismatch") {
+				curVal, rErr := a.readLockValue(ctx, snap.path)
+				if rErr == nil && len(curVal) > 0 {
+					var curLock LockData
+					if json.Unmarshal(curVal, &curLock) == nil &&
+						curLock.AgentID == agentID &&
+						curLock.ExpiresAt > time.Now().UnixNano() {
+						if curLock.ExpiresAt >= expiresAt {
+							continue
+						}
+						retryCtx, retryCancel := context.WithDeadline(ctx, time.Unix(0, curLock.ExpiresAt))
+						retryResp, retryErr := a.CompareAndWrite(retryCtx, snap.path, curVal, newVal, paxos.QuorumMajority)
+						retryCancel()
+						if retryErr == nil && retryResp.GetSuccess() {
+							continue
+						}
+					}
+				}
+			}
+			return &paxosv1.RenewLockResponse{Success: false, Message: fmt.Sprintf("failed to renew lock at %s: %s", snap.path, resp.GetMessage())}, nil
 		}
 	}
 
