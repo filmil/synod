@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/filmil/synod/internal/constants"
+	"github.com/filmil/synod/internal/identity"
 	"github.com/filmil/synod/internal/paxos"
 	"github.com/filmil/synod/internal/server"
 	"github.com/filmil/synod/internal/state"
@@ -527,5 +528,125 @@ func TestResolveShortNameAndFetchExistingPeersValidation(t *testing.T) {
 	defer cli.Close()
 	if got := fetchExistingPeers(cli, ident); len(got) != 0 {
 		t.Fatalf("expected fetchExistingPeers to ignore unknown-field peers map, got %+v", got)
+	}
+}
+
+type scriptedJoinServer struct {
+	paxosv1.UnimplementedPaxosServiceServer
+	ident *identity.Identity
+	fn    func(req *paxosv1.JoinClusterRequest) *paxosv1.JoinClusterResponse
+}
+
+func (s *scriptedJoinServer) JoinCluster(ctx context.Context, req *paxosv1.JoinClusterRequest) (*paxosv1.JoinClusterResponse, error) {
+	resp := s.fn(req)
+	s.ident.Authenticate(resp)
+	return resp, nil
+}
+
+func (s *scriptedJoinServer) GetKVEntry(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
+	resp := &paxosv1.GetKVEntryResponse{Key: req.Key, Version: 0}
+	s.ident.Authenticate(resp)
+	return resp, nil
+}
+
+func TestJoinCluster_RotatesShortNameOnlyOnNameRejected(t *testing.T) {
+	startServer := func(t *testing.T, fn func(req *paxosv1.JoinClusterRequest) *paxosv1.JoinClusterResponse) (string, *identity.Identity, func()) {
+		t.Helper()
+		srvIdent, err := identity.Generate("join-srv")
+		if err != nil {
+			t.Fatalf("identity.Generate: %v", err)
+		}
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		gs := grpc.NewServer()
+		paxosv1.RegisterPaxosServiceServer(gs, &scriptedJoinServer{ident: srvIdent, fn: fn})
+		go gs.Serve(lis)
+		return lis.Addr().String(), srvIdent, func() {
+			gs.Stop()
+			_ = lis.Close()
+		}
+	}
+
+	// 1. Permanent non-name rejection stops on the first call without mutating ShortName.
+	permCalls := 0
+	var srvIdent1 *identity.Identity
+	addr1, srvIdent1, stop1 := startServer(t, func(req *paxosv1.JoinClusterRequest) *paxosv1.JoinClusterResponse {
+		permCalls++
+		return &paxosv1.JoinClusterResponse{AgentId: srvIdent1.AgentID(), Success: false, Message: "duplicate endpoint"}
+	})
+	defer stop1()
+
+	store1, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store1.Close()
+	id1, _, err := store1.InitializeAgentID("")
+	if err != nil {
+		t.Fatalf("InitializeAgentID: %v", err)
+	}
+	ident1, err := store1.GetIdentity("")
+	if err != nil {
+		t.Fatalf("GetIdentity: %v", err)
+	}
+	if err := store1.SetShortName("OriginalName"); err != nil {
+		t.Fatalf("SetShortName: %v", err)
+	}
+	self1 := buildSelfInfo("OriginalName", "127.0.0.1:50111", "http://127.0.0.1:18111", ident1)
+	cell1 := paxos.NewCell(id1, store1, ident1, paxos.NewAcceptor(id1, ident1, store1), nil, "127.0.0.1:50111", "http://127.0.0.1:18111")
+	cli1, err := server.NewBootstrapPaxosClient(addr1)
+	if err != nil {
+		t.Fatalf("NewBootstrapPaxosClient: %v", err)
+	}
+	joinCluster(cli1, addr1, id1, "127.0.0.1:50111", "http://127.0.0.1:18111", 0, &self1, ident1, store1, cell1)
+	if permCalls != 1 {
+		t.Fatalf("expected permanent rejection to stop after 1 call, got %d", permCalls)
+	}
+	if gotSN, _ := store1.GetShortName(); gotSN != "OriginalName" || self1.ShortName != "OriginalName" {
+		t.Fatalf("expected ShortName untouched on permanent rejection, got self=%q store=%q", self1.ShortName, gotSN)
+	}
+
+	// 2. "name rejected" rotates ShortName to a new index and retries until accepted.
+	var seenNames []string
+	var srvIdent2 *identity.Identity
+	addr2, srvIdent2, stop2 := startServer(t, func(req *paxosv1.JoinClusterRequest) *paxosv1.JoinClusterResponse {
+		seenNames = append(seenNames, req.GetShortName())
+		if len(seenNames) == 1 {
+			return &paxosv1.JoinClusterResponse{AgentId: srvIdent2.AgentID(), Success: false, Message: "name rejected: already taken"}
+		}
+		return &paxosv1.JoinClusterResponse{AgentId: srvIdent2.AgentID(), Success: true, Message: "Join accepted"}
+	})
+	defer stop2()
+
+	store2, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore2: %v", err)
+	}
+	defer store2.Close()
+	id2, _, err := store2.InitializeAgentID("")
+	if err != nil {
+		t.Fatalf("InitializeAgentID2: %v", err)
+	}
+	ident2, err := store2.GetIdentity("")
+	if err != nil {
+		t.Fatalf("GetIdentity2: %v", err)
+	}
+	if err := store2.SetShortName("Taken"); err != nil {
+		t.Fatalf("SetShortName2: %v", err)
+	}
+	self2 := buildSelfInfo("Taken", "127.0.0.1:50112", "http://127.0.0.1:18112", ident2)
+	cell2 := paxos.NewCell(id2, store2, ident2, paxos.NewAcceptor(id2, ident2, store2), nil, "127.0.0.1:50112", "http://127.0.0.1:18112")
+	cli2, err := server.NewBootstrapPaxosClient(addr2)
+	if err != nil {
+		t.Fatalf("NewBootstrapPaxosClient2: %v", err)
+	}
+	joinCluster(cli2, addr2, id2, "127.0.0.1:50112", "http://127.0.0.1:18112", 0, &self2, ident2, store2, cell2)
+	if len(seenNames) != 2 || seenNames[0] != "Taken" || seenNames[1] == "Taken" || seenNames[1] == "" {
+		t.Fatalf("expected ShortName rotation on name rejected, got %v", seenNames)
+	}
+	if gotSN, _ := store2.GetShortName(); gotSN != seenNames[1] || self2.ShortName != seenNames[1] {
+		t.Fatalf("expected rotated ShortName persisted (%q), got self=%q store=%q", seenNames[1], self2.ShortName, gotSN)
 	}
 }

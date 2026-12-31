@@ -3963,3 +3963,231 @@ func TestJepsen_LockRecordProtectionTrailingSlashAndConsensusLockSlotFencing(t *
 		t.Fatalf("valid ReleaseLock failed: (%+v, %v)", rel, err)
 	}
 }
+
+// TestJepsen_DynamicEndpointRotationReconnectionAndNoFalseEviction verifies on
+// a 3-node direct-TCP cluster that rotating a live peer's gRPC listener to a
+// new port causes refreshPeers to close stale connections and reconnect rather
+// than falsely evicting the live peer during PingPeers, keeping READ_QUORUM_ALL
+// and CompareAndWrite linearizable.
+func TestJepsen_DynamicEndpointRotationReconnectionAndNoFalseEviction(t *testing.T) {
+	type rotNode struct {
+		idx       int
+		dir       string
+		shortName string
+		httpURL   string
+		id        string
+		addr      string
+		store     *state.Store
+		ident     *identity.Identity
+		cell      *paxos.Cell
+		cancel    context.CancelFunc
+		lis       net.Listener
+		done      chan struct{}
+		conn      *grpc.ClientConn
+		userCli   paxosv1.UserServiceClient
+	}
+	boot := func(idx int, dir, fixedAddr string) *rotNode {
+		t.Helper()
+		if fixedAddr == "" {
+			fixedAddr = "127.0.0.1:0"
+		}
+		lis, err := net.Listen("tcp", fixedAddr)
+		if err != nil {
+			t.Fatalf("listen node %d: %v", idx, err)
+		}
+		addr := lis.Addr().String()
+		store, err := state.NewStore(dir)
+		if err != nil {
+			_ = lis.Close()
+			t.Fatalf("NewStore node %d: %v", idx, err)
+		}
+		id, _, err := store.InitializeAgentID("")
+		if err != nil {
+			_ = store.Close()
+			_ = lis.Close()
+			t.Fatalf("InitializeAgentID node %d: %v", idx, err)
+		}
+		sn := fmt.Sprintf("rot-%d", idx)
+		if err := store.SetShortName(sn); err != nil {
+			_ = store.Close()
+			_ = lis.Close()
+			t.Fatalf("SetShortName node %d: %v", idx, err)
+		}
+		ident, err := store.GetIdentity("")
+		if err != nil {
+			_ = store.Close()
+			_ = lis.Close()
+			t.Fatalf("GetIdentity node %d: %v", idx, err)
+		}
+		httpURL := fmt.Sprintf("http://127.0.0.1:%d", 19080+idx)
+		factory := func(targetID, rawAddr string) (paxos.PeerClient, error) {
+			return server.NewPaxosClient(targetID, rawAddr)
+		}
+		acc := paxos.NewAcceptor(id, ident, store)
+		cell := paxos.NewCell(id, store, ident, acc, factory, addr, httpURL)
+		cell.SetSelfInfo(state.PeerInfo{
+			ShortName:   sn,
+			GRPCAddr:    addr,
+			HTTPURL:     httpURL,
+			Certificate: ident.Certificate.Raw,
+		})
+		srv := server.NewPaxosServer(id, ident, store, acc, cell)
+		runCtx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = server.RunGRPCServerWithOptions(runCtx, lis, srv)
+		}()
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			cancel()
+			_ = lis.Close()
+			<-done
+			_ = store.Close()
+			t.Fatalf("dial user client %d: %v", idx, err)
+		}
+		return &rotNode{
+			idx: idx, dir: dir, shortName: sn, httpURL: httpURL,
+			id: id, addr: addr, store: store, ident: ident, cell: cell,
+			cancel: cancel, lis: lis, done: done, conn: conn,
+			userCli: paxosv1.NewUserServiceClient(conn),
+		}
+	}
+	stop := func(n *rotNode) {
+		if n == nil {
+			return
+		}
+		if n.conn != nil {
+			_ = n.conn.Close()
+			n.conn = nil
+		}
+		n.cancel()
+		_ = n.lis.Close()
+		<-n.done
+		_ = n.store.Close()
+	}
+
+	nodes := make([]*rotNode, 3)
+	for i := 0; i < 3; i++ {
+		nodes[i] = boot(i, t.TempDir(), "127.0.0.1:0")
+	}
+	defer func() {
+		for _, n := range nodes {
+			stop(n)
+		}
+	}()
+
+	peers := make(map[string]state.PeerInfo, 3)
+	for _, n := range nodes {
+		peers[n.id] = state.PeerInfo{
+			ShortName:   n.shortName,
+			GRPCAddr:    n.addr,
+			HTTPURL:     n.httpURL,
+			Certificate: n.ident.Certificate.Raw,
+		}
+	}
+	peersRaw, err := json.Marshal(peers)
+	if err != nil {
+		t.Fatalf("marshal peers: %v", err)
+	}
+	for _, n := range nodes {
+		if err := n.store.CommitKV(constants.PeersKey, peersRaw, "membership", 1); err != nil {
+			t.Fatalf("seed peers node %d: %v", n.idx, err)
+		}
+		n.cell.SyncWithPeers(context.Background())
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	var history []HistoryOp
+	// Warm peer connection caches on all 3 nodes with an initial CAS + READ_QUORUM_ALL.
+	inv1 := time.Now().UnixNano()
+	w1, err := nodes[0].userCli.CompareAndWrite(ctx, &paxosv1.CompareAndWriteRequest{
+		Key: "/jepsen/w29", NewValue: []byte("v1"),
+	})
+	done1 := time.Now().UnixNano()
+	if err != nil || !w1.GetSuccess() {
+		t.Fatalf("initial CAS failed: (%+v, %v)", w1, err)
+	}
+	history = append(history, HistoryOp{
+		ID: 1, Client: 0, Type: OpCAS, Expected: "", Value: "v1",
+		Outcome: OpOk, InvokeNs: inv1, CompleteNs: done1, Note: "pre-rotation",
+	})
+	for i := 0; i < 2; i++ {
+		if r, rErr := nodes[i].userCli.Read(ctx, &paxosv1.ReadRequest{
+			Key: "/jepsen/w29", Quorum: paxosv1.ReadQuorum_READ_QUORUM_ALL,
+		}); rErr != nil || string(r.GetValue()) != "v1" {
+			t.Fatalf("pre-rotation READ_QUORUM_ALL on node %d failed: (%+v, %v)", i, r, rErr)
+		}
+	}
+
+	// Rotate live Node 2 to a brand-new TCP listener port (old port is closed).
+	oldAddr2 := nodes[2].addr
+	dir2 := nodes[2].dir
+	stop(nodes[2])
+	nodes[2] = boot(2, dir2, "127.0.0.1:0")
+	newAddr2 := nodes[2].addr
+	if newAddr2 == oldAddr2 {
+		t.Fatalf("expected rotated Node 2 address to differ from %s", oldAddr2)
+	}
+	newInfo2 := state.PeerInfo{
+		ShortName:   nodes[2].shortName,
+		GRPCAddr:    newAddr2,
+		HTTPURL:     nodes[2].httpURL,
+		Certificate: nodes[2].ident.Certificate.Raw,
+	}
+	if err := nodes[2].cell.ProposeMembership(ctx, nodes[2].id, newInfo2); err != nil {
+		t.Fatalf("ProposeMembership for rotated Node 2 failed: %v", err)
+	}
+
+	// Nodes 0 and 1 must sync the updated membership, close stale oldAddr2 clients,
+	// reconnect to newAddr2, and keep live Node 2 in membership during PingPeers.
+	for i := 0; i < 2; i++ {
+		if err := nodes[i].cell.SyncKeyQuorum(ctx, constants.PeersKey, paxos.QuorumMajority); err != nil {
+			t.Fatalf("node %d SyncKeyQuorum(peers): %v", i, err)
+		}
+		nodes[i].cell.PingPeers(ctx)
+	}
+
+	for i, n := range nodes {
+		m, mErr := n.store.GetMembers()
+		if mErr != nil {
+			t.Fatalf("node %d GetMembers: %v", i, mErr)
+		}
+		if got := m[nodes[2].id].GRPCAddr; got != newAddr2 {
+			t.Fatalf("live rotated peer N2 evicted or stale on node %d: got=%q want=%q", i, got, newAddr2)
+		}
+	}
+
+	// Verify CAS and READ_QUORUM_ALL succeed across the rotated endpoint.
+	inv2 := time.Now().UnixNano()
+	w2, err := nodes[1].userCli.CompareAndWrite(ctx, &paxosv1.CompareAndWriteRequest{
+		Key: "/jepsen/w29", OldValue: []byte("v1"), NewValue: []byte("v2"),
+	})
+	done2 := time.Now().UnixNano()
+	if err != nil || !w2.GetSuccess() {
+		t.Fatalf("post-rotation CAS failed: (%+v, %v)", w2, err)
+	}
+	history = append(history, HistoryOp{
+		ID: 2, Client: 1, Type: OpCAS, Expected: "v1", Value: "v2",
+		Outcome: OpOk, InvokeNs: inv2, CompleteNs: done2, Note: "post-rotation",
+	})
+	for i := 0; i < 3; i++ {
+		invR := time.Now().UnixNano()
+		r, rErr := nodes[i].userCli.Read(ctx, &paxosv1.ReadRequest{
+			Key: "/jepsen/w29", Quorum: paxosv1.ReadQuorum_READ_QUORUM_ALL,
+		})
+		doneR := time.Now().UnixNano()
+		if rErr != nil || string(r.GetValue()) != "v2" {
+			t.Fatalf("post-rotation READ_QUORUM_ALL on node %d failed: (%+v, %v)", i, r, rErr)
+		}
+		history = append(history, HistoryOp{
+			ID: 3 + i, Client: i, Type: OpRead, Value: string(r.GetValue()),
+			Outcome: OpOk, InvokeNs: invR, CompleteNs: doneR, Note: fmt.Sprintf("post-rotation-read-%d", i),
+		})
+	}
+	if ok, witness := CheckLinearizableRegister("", history); !ok {
+		t.Fatalf("linearizability violation in workload 29:\n%s", witness)
+	}
+}
