@@ -354,6 +354,7 @@ func joinCluster(
 	defer joinClient.Close()
 
 	var joinedAgentID string
+	nameAttempt := 0
 	bo := backoff.New()
 	bo.MaxElapsedTime = 2 * time.Minute
 
@@ -374,9 +375,15 @@ func joinCluster(
 			return fmt.Errorf("JoinCluster failed: %w", err)
 		}
 		if !resp.Success {
+			if !strings.Contains(resp.Message, "name rejected") {
+				return backoff.Permanent(fmt.Errorf("JoinCluster rejected: %s", resp.Message))
+			}
+			nameAttempt++
 			glog.Warningf("JoinCluster rejected: %s. Generating new name and retrying...", resp.Message)
-			selfInfo.ShortName = names.GenerateForIndex(index)
-			store.SetShortName(selfInfo.ShortName)
+			selfInfo.ShortName = names.GenerateForIndex(index + nameAttempt)
+			if sErr := store.SetShortName(selfInfo.ShortName); sErr != nil {
+				glog.Warningf("Failed to persist rotated short name %q: %v", selfInfo.ShortName, sErr)
+			}
 			glog.V(2).Infof("Returns error to trigger backoff retry: JoinCluster rejected: %s", resp.Message)
 			return fmt.Errorf("JoinCluster rejected: %s", resp.Message)
 		}

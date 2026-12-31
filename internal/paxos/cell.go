@@ -84,6 +84,7 @@ type Cell struct {
 	rejoinMu          sync.Mutex
 	mu                sync.Mutex
 	peers             map[string]PeerClient
+	peerAddrs         map[string]string
 	peerFactory       PeerFactory
 	manualPeers       bool
 	electorateSize    int
@@ -109,6 +110,7 @@ func NewCell(agentID string, store *state.Store, ident *identity.Identity, accep
 		ident:               ident,
 		acceptor:            acceptor,
 		peers:               make(map[string]PeerClient),
+		peerAddrs:           make(map[string]string),
 		peerFactory:         factory,
 		electorateSize:      1,
 		selfGRPCAddr:        selfGRPCAddr,
@@ -478,6 +480,10 @@ func (c *Cell) pingNode(ctx context.Context, id string, info state.PeerInfo) err
 
 	c.mu.Lock()
 	client, ok := c.peers[id]
+	if ok && !c.manualPeers && (info.GRPCAddr == "" || c.peerAddrs[id] != info.GRPCAddr) {
+		client = nil
+		ok = false
+	}
 	c.mu.Unlock()
 
 	var tempClient bool
@@ -625,8 +631,11 @@ func (c *Cell) CheckAndRejoin(ctx context.Context) error {
 	if selfInfo.HTTPURL == "" {
 		selfInfo.HTTPURL = selfHTTPURL
 	}
+	if validate.ValidateShortName(selfInfo.ShortName) != nil {
+		selfInfo.ShortName = ""
+	}
 	if selfInfo.ShortName == "" || selfInfo.ShortName == "PendingName" {
-		if sn, snErr := c.store.GetShortName(); snErr == nil && sn != "" && sn != "PendingName" {
+		if sn, snErr := c.store.GetShortName(); snErr == nil && sn != "" && sn != "PendingName" && validate.ValidateShortName(sn) == nil {
 			selfInfo.ShortName = sn
 		} else {
 			selfInfo.ShortName = ""
@@ -666,7 +675,7 @@ func (c *Cell) CheckAndRejoin(ctx context.Context) error {
 			} else {
 				name = names.Generate()
 			}
-			if name != "" && name != "PendingName" && !takenNames[name] && !tried[name] {
+			if name != "" && name != "PendingName" && !takenNames[name] && !tried[name] && validate.ValidateShortName(name) == nil {
 				return name
 			}
 		}
@@ -691,6 +700,10 @@ func (c *Cell) CheckAndRejoin(ctx context.Context) error {
 		}
 		c.mu.Lock()
 		client, ok := c.peers[peerID]
+		if ok && !c.manualPeers && c.peerAddrs[peerID] != members[peerID].GRPCAddr {
+			client = nil
+			ok = false
+		}
 		c.mu.Unlock()
 		tempClient := false
 		if !ok {
@@ -845,6 +858,7 @@ func (c *Cell) SetPeers(peers []PeerClient) {
 	c.selfExcluded = false
 	c.electorateUnknown = false
 	c.peers = make(map[string]PeerClient)
+	c.peerAddrs = make(map[string]string)
 	for _, p := range peers {
 		c.peers[p.AgentID()] = p
 	}
@@ -1641,33 +1655,34 @@ func (c *Cell) refreshPeers(ctx context.Context) {
 	}
 
 	newPeers := make(map[string]PeerClient)
+	newPeerAddrs := make(map[string]string)
 	var peerList []PeerClient
 
 	for id, info := range members {
 		if id == c.agentID {
 			continue
 		}
-		if p, ok := c.peers[id]; ok {
+		if p, ok := c.peers[id]; ok && info.GRPCAddr != "" && c.peerAddrs[id] == info.GRPCAddr {
 			newPeers[id] = p
+			newPeerAddrs[id] = info.GRPCAddr
 			peerList = append(peerList, p)
-		} else if c.peerFactory != nil {
-			if info.GRPCAddr != "" {
-				glog.Infof("Cell(%s): Creating new client for peer %s at %s", c.agentID, id, info.GRPCAddr)
-				p, err := c.peerFactory(id, info.GRPCAddr)
-				if err != nil {
-					glog.Errorf("Cell(%s): Failed to create peer client for %s: %v", c.agentID, id, err)
-					continue
-				}
-				newPeers[id] = p
-				peerList = append(peerList, p)
+		} else if c.peerFactory != nil && info.GRPCAddr != "" {
+			glog.Infof("Cell(%s): Creating new client for peer %s at %s", c.agentID, id, info.GRPCAddr)
+			p, err := c.peerFactory(id, info.GRPCAddr)
+			if err != nil {
+				glog.Errorf("Cell(%s): Failed to create peer client for %s: %v", c.agentID, id, err)
+				continue
 			}
+			newPeers[id] = p
+			newPeerAddrs[id] = info.GRPCAddr
+			peerList = append(peerList, p)
 		}
 	}
 
-	// Close old peers that are no longer active
+	// Close old peers that were removed, cleared, rotated, or failed redial.
 	for id, p := range c.peers {
-		if _, ok := newPeers[id]; !ok {
-			glog.Infof("Cell(%s): Closing connection to removed peer %s", c.agentID, id)
+		if newP, keep := newPeers[id]; !keep || newP != p {
+			glog.Infof("Cell(%s): Closing stale or removed client for peer %s", c.agentID, id)
 			if err := p.Close(); err != nil {
 				glog.Errorf("Cell(%s): Error closing connection to peer %s: %v", c.agentID, id, err)
 			}
@@ -1675,6 +1690,7 @@ func (c *Cell) refreshPeers(ctx context.Context) {
 	}
 
 	c.peers = newPeers
+	c.peerAddrs = newPeerAddrs
 	selfExcluded := c.peerFactory != nil && !isMember
 	total := len(peerList) + 1
 	if selfExcluded {
