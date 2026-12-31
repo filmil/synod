@@ -108,13 +108,23 @@ func validateAgentFlags(
 		return validatedFlags{}, fmt.Errorf("--tls_cert, --tls_key, and --tls_ca must all be set together")
 	}
 	if tlsSet == 3 {
-		for _, spec := range []struct{ flagName, path string }{
-			{"--tls_cert", rawTLSCert},
-			{"--tls_key", rawTLSKey},
-			{"--tls_ca", rawTLSCA},
+		for _, spec := range []struct {
+			flagName string
+			path     string
+			isKey    bool
+		}{
+			{"--tls_cert", rawTLSCert, false},
+			{"--tls_key", rawTLSKey, true},
+			{"--tls_ca", rawTLSCA, false},
 		} {
-			if _, err := validate.ReadFileSafe(spec.path); err != nil {
-				return validatedFlags{}, fmt.Errorf("invalid %s: %w", spec.flagName, err)
+			var rErr error
+			if spec.isKey {
+				_, rErr = validate.ReadPrivateKeyFileSafe(spec.path)
+			} else {
+				_, rErr = validate.ReadFileSafe(spec.path)
+			}
+			if rErr != nil {
+				return validatedFlags{}, fmt.Errorf("invalid %s: %w", spec.flagName, rErr)
 			}
 		}
 	}
@@ -165,28 +175,28 @@ func resolveShortName(agentID, current string, existingPeers map[string]state.Pe
 	}
 }
 
-func loadTrustedCerts(dir, selfAgentID string, store *state.Store) error {
+type pendingTrustedPeer struct {
+	id   string
+	info state.PeerInfo
+}
+
+func readTrustedCertsDir(dir string) ([]pendingTrustedPeer, error) {
 	if dir == "" {
-		return nil
+		return nil, nil
 	}
 	absDir, err := validate.VerifyDirSafe(dir, false)
 	if err != nil {
-		return fmt.Errorf("unsafe trusted certs dir %q: %w", dir, err)
+		return nil, fmt.Errorf("unsafe trusted certs dir %q: %w", dir, err)
 	}
-	glog.Infof("Loading trusted certificates from: %s", absDir)
 	entries, err := os.ReadDir(absDir)
 	if err != nil {
-		return fmt.Errorf("read trusted certs dir %s: %w", absDir, err)
+		return nil, fmt.Errorf("read trusted certs dir %s: %w", absDir, err)
 	}
-	type pendingPeer struct {
-		id   string
-		info state.PeerInfo
-	}
-	var pending []pendingPeer
 	now := time.Now()
+	var pending []pendingTrustedPeer
 	for _, entry := range entries {
 		if entry.Type()&os.ModeSymlink != 0 {
-			return fmt.Errorf("symlink not allowed in trusted certs dir: %s", filepath.Join(absDir, entry.Name()))
+			return nil, fmt.Errorf("symlink not allowed in trusted certs dir: %s", filepath.Join(absDir, entry.Name()))
 		}
 		if entry.IsDir() {
 			continue
@@ -194,27 +204,40 @@ func loadTrustedCerts(dir, selfAgentID string, store *state.Store) error {
 		path := filepath.Join(absDir, entry.Name())
 		certBytes, err := validate.ReadFileSafe(path)
 		if err != nil {
-			return fmt.Errorf("read trusted cert %s: %w", path, err)
+			return nil, fmt.Errorf("read trusted cert %s: %w", path, err)
 		}
 		cert, err := identity.UnmarshalCertificate(certBytes)
 		if err != nil {
-			return fmt.Errorf("unmarshal trusted cert %s: %w", path, err)
+			return nil, fmt.Errorf("unmarshal trusted cert %s: %w", path, err)
 		}
 		if err := validate.VerifyAgentIdentityCert(cert, now); err != nil {
-			return fmt.Errorf("verify trusted cert %s: %w", path, err)
+			return nil, fmt.Errorf("verify trusted cert %s: %w", path, err)
 		}
 		peerID := (&identity.Identity{Certificate: cert}).AgentID()
-		if peerID != selfAgentID {
-			pending = append(pending, pendingPeer{
-				id: peerID,
-				info: state.PeerInfo{
-					ShortName:   "TrustedPeer-" + peerID[:8],
-					Certificate: cert.Raw,
-				},
-			})
-		}
+		pending = append(pending, pendingTrustedPeer{
+			id: peerID,
+			info: state.PeerInfo{
+				ShortName:   "TrustedPeer-" + peerID[:8],
+				Certificate: cert.Raw,
+			},
+		})
+	}
+	return pending, nil
+}
+
+func loadTrustedCerts(dir, selfAgentID string, store *state.Store) error {
+	if dir == "" {
+		return nil
+	}
+	glog.Infof("Loading trusted certificates from: %s", dir)
+	pending, err := readTrustedCertsDir(dir)
+	if err != nil {
+		return err
 	}
 	for _, p := range pending {
+		if p.id == selfAgentID {
+			continue
+		}
 		glog.Infof("Trusting peer %s", p.id)
 		if err := store.AddMember(p.id, p.info); err != nil {
 			return fmt.Errorf("add trusted peer %s: %w", p.id, err)
@@ -463,7 +486,7 @@ func main() {
 		os.Exit(2)
 	}
 	if *trustedCertsDir != "" {
-		if _, err := validate.VerifyDirSafe(*trustedCertsDir, false); err != nil {
+		if _, err := readTrustedCertsDir(*trustedCertsDir); err != nil {
 			fmt.Fprintf(os.Stderr, "invalid --trusted_certs_dir: %v\n", err)
 			os.Exit(2)
 		}
