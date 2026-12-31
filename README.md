@@ -52,8 +52,8 @@ echo "Starting Agent 1 (Bootstrap)..."
 timeout 5m "${_agent_bin}" \
   --logtostderr \
   --state_dir="$STATE_BASE/agent1" \
-  --grpc_addr=":50101" \
-  --http_addr=":8081" &
+  --grpc_addr="127.0.0.1:50101" \
+  --http_addr="127.0.0.1:8081" &
 PID1=$!
 
 # Give the first agent a moment to start
@@ -63,16 +63,18 @@ echo "Starting Agent 2..."
 timeout 5m "${_agent_bin}" \
   --logtostderr \
   --state_dir="$STATE_BASE/agent2" \
-  --peer=":50101" &
+  --grpc_addr="127.0.0.1:50102" \
+  --http_addr="127.0.0.1:8082" \
+  --peer="127.0.0.1:50101" &
 PID2=$!
 
 echo "Starting Agent 3..."
 timeout 5m "${_agent_bin}" \
   --logtostderr \
   --state_dir="$STATE_BASE/agent3" \
-  --grpc_addr=":50103" \
-  --http_addr=":8083" \
-  --peer=":50101" &
+  --grpc_addr="127.0.0.1:50103" \
+  --http_addr="127.0.0.1:8083" \
+  --peer="127.0.0.1:50101" &
 PID3=$!
 
 echo ""
@@ -137,8 +139,8 @@ directory for the SQLite state.
 ```bash
 bazel run //cmd/agent -- \
   --state_dir="$(pwd)/local/agent1" \
-  --grpc_addr=":50101" \
-  --http_addr=":8081"
+  --grpc_addr="127.0.0.1:50101" \
+  --http_addr="127.0.0.1:8081"
 ```
 
 **Start a second agent and join the cell:**
@@ -146,7 +148,9 @@ bazel run //cmd/agent -- \
 ```bash
 bazel run //cmd/agent -- \
   --state_dir="$(pwd)/local/agent2" \
-  --peer=":50101"
+  --grpc_addr="127.0.0.1:50102" \
+  --http_addr="127.0.0.1:8082" \
+  --peer="127.0.0.1:50101"
 ```
 
 Once running, you can monitor the local state of the first node by navigating
