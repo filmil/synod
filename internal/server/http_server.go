@@ -403,10 +403,13 @@ func (s *HTTPServer) getConsensusMembers() (map[string]state.PeerInfo, error) {
 		return nil, fmt.Errorf("failed to get peers from KV store: %w", err)
 	}
 	members := make(map[string]state.PeerInfo)
-	if val != nil {
-		if err := json.Unmarshal(val, &members); err != nil {
-			glog.Errorf("Failed to unmarshal peers map: %v", err)
+	if len(val) > 0 {
+		parsed, err := state.ParsePeersMap(val)
+		if err != nil {
+			glog.Errorf("Failed to parse peers map: %v", err)
+			return members, nil
 		}
+		members = parsed
 	}
 	return members, nil
 }
@@ -870,7 +873,7 @@ func (s *HTTPServer) handleUserAPI(w http.ResponseWriter, r *http.Request) {
 			Value string `json:"value"`
 		}
 		var resEntries []PrefixResEntry
-		if err := json.Unmarshal([]byte(prefixResult), &resEntries); err != nil {
+		if err := validate.DecodeJSONStrict([]byte(prefixResult), 64<<10, &resEntries); err != nil {
 			// Fallback if not valid JSON (e.g. error message)
 			statusMsg = fmt.Sprintf(`<div class="alert alert-info mb-4" role="alert"><h6 class="alert-heading">Prefix Read Result:</h6>%s</div>`, html.EscapeString(prefixResult))
 		} else {

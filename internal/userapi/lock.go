@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"strings"
 	"time"
 
@@ -16,6 +15,7 @@ import (
 	"github.com/filmil/synod/internal/constants"
 	"github.com/filmil/synod/internal/paxos"
 	"github.com/filmil/synod/internal/state"
+	"github.com/filmil/synod/internal/validate"
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
 	"github.com/golang/glog"
 )
@@ -84,14 +84,16 @@ func (a *UserAPI) readLockValue(ctx context.Context, lockPath string) ([]byte, e
 }
 
 func validateLockDuration(durationMs int64) (time.Duration, error) {
-	if durationMs <= 0 {
-		return 0, fmt.Errorf("duration_ms must be a positive millisecond duration")
+	dur, _, err := validate.ValidateLockDuration(durationMs, time.Now())
+	return dur, err
+}
+
+func decodeLockData(raw []byte, now time.Time) (LockData, error) {
+	agentID, expiresAt, err := validate.DecodeLockLease(raw, now)
+	if err != nil {
+		return LockData{}, err
 	}
-	remainingNs := math.MaxInt64 - time.Now().UnixNano()
-	if remainingNs <= 0 || durationMs > remainingNs/int64(time.Millisecond) {
-		return 0, fmt.Errorf("duration_ms exceeds representable lease expiry")
-	}
-	return time.Duration(durationMs) * time.Millisecond, nil
+	return LockData{AgentID: agentID, ExpiresAt: expiresAt}, nil
 }
 
 type acquiredLockEntry struct {
@@ -105,6 +107,9 @@ type acquiredLockEntry struct {
 // reverse order only if their stored value still matches the lease written by
 // this call, without releasing pre-existing outer locks or concurrent renewals.
 func (a *UserAPI) AcquireLock(ctx context.Context, req *paxosv1.AcquireLockRequest) (*paxosv1.AcquireLockResponse, error) {
+	if err := state.ValidateKey(req.KeyPath); err != nil {
+		return &paxosv1.AcquireLockResponse{Success: false, Message: err.Error()}, nil
+	}
 	duration, err := validateLockDuration(req.DurationMs)
 	if err != nil {
 		return &paxosv1.AcquireLockResponse{Success: false, Message: err.Error()}, nil
@@ -158,26 +163,28 @@ func (a *UserAPI) acquireSingleLock(ctx context.Context, lockPath, agentID strin
 		return false, false, false, nil, "", fmt.Errorf("failed to read lock path %s: %w", lockPath, err)
 	}
 
-	now := time.Now().UnixNano()
+	nowTime := time.Now()
+	now := nowTime.UnixNano()
 	expiresAt := now + int64(duration)
 	wasActiveOwner := false
 
 	if len(val) > 0 {
-		var currentLock LockData
-		if err := json.Unmarshal(val, &currentLock); err == nil {
-			// Check if lock is active and held by someone else.
-			if currentLock.AgentID != agentID && currentLock.ExpiresAt > now {
-				return false, false, false, nil, "", nil
+		currentLock, err := decodeLockData(val, nowTime)
+		if err != nil {
+			return false, false, false, nil, fmt.Sprintf("invalid lock data at %s: %v", lockPath, err), nil
+		}
+		// Check if lock is active and held by someone else.
+		if currentLock.AgentID != agentID && currentLock.ExpiresAt > now {
+			return false, false, false, nil, "", nil
+		}
+		if currentLock.AgentID == agentID && currentLock.ExpiresAt > now {
+			// Avoid a redundant CAS (and spurious contention with concurrent
+			// RenewLock/AcquireLock on the same agent) if our active lease
+			// already covers expiresAt.
+			if currentLock.ExpiresAt >= expiresAt {
+				return true, false, false, nil, "", nil
 			}
-			if currentLock.AgentID == agentID && currentLock.ExpiresAt > now {
-				// Avoid a redundant CAS (and spurious contention with concurrent
-				// RenewLock/AcquireLock on the same agent) if our active lease
-				// already covers expiresAt.
-				if currentLock.ExpiresAt >= expiresAt {
-					return true, false, false, nil, "", nil
-				}
-				wasActiveOwner = true
-			}
+			wasActiveOwner = true
 		}
 	}
 
@@ -214,7 +221,7 @@ func (a *UserAPI) rollbackAcquiredLocks(ctx context.Context, entries []acquiredL
 	rbCtx := ctx
 	var cancel context.CancelFunc
 	deadline, hasDeadline := ctx.Deadline()
-	minBudget := time.Duration(len(entries)) * 5 * time.Second
+	minBudget := time.Duration(len(entries)) * 15 * time.Second
 	if ctx.Err() != nil || !hasDeadline || time.Until(deadline) < minBudget {
 		rbCtx, cancel = context.WithTimeout(context.Background(), minBudget)
 		defer cancel()
@@ -290,8 +297,11 @@ func (a *UserAPI) releaseSingleLock(ctx context.Context, lockPath, agentID strin
 	if len(val) == 0 {
 		return preferMajority, nil, nil
 	}
-	var currentLock LockData
-	if err := json.Unmarshal(val, &currentLock); err != nil || currentLock.AgentID != agentID {
+	currentLock, err := decodeLockData(val, time.Now())
+	if err != nil {
+		return preferMajority, &paxosv1.ReleaseLockResponse{Success: false, Message: fmt.Sprintf("invalid lock data at %s: %v", lockPath, err)}, nil
+	}
+	if currentLock.AgentID != agentID {
 		return preferMajority, nil, nil
 	}
 
@@ -342,8 +352,8 @@ func (a *UserAPI) releaseSingleLock(ctx context.Context, lockPath, agentID strin
 		if len(curVal) == 0 {
 			return preferMajority, nil, nil
 		}
-		var curLock LockData
-		if uErr := json.Unmarshal(curVal, &curLock); uErr != nil {
+		curLock, uErr := decodeLockData(curVal, time.Now())
+		if uErr != nil {
 			return preferMajority, &paxosv1.ReleaseLockResponse{Success: false, Message: fmt.Sprintf("invalid lock data at %s", lockPath)}, nil
 		}
 		if curLock.AgentID != agentID || !bytes.Equal(curVal, val) {
@@ -361,8 +371,7 @@ func (a *UserAPI) releaseSingleLock(ctx context.Context, lockPath, agentID strin
 				if len(reVal) == 0 {
 					return preferMajority, nil, nil
 				}
-				var reLock LockData
-				if json.Unmarshal(reVal, &reLock) == nil && (reLock.AgentID != agentID || !bytes.Equal(reVal, curVal)) {
+				if reLock, rUErr := decodeLockData(reVal, time.Now()); rUErr == nil && (reLock.AgentID != agentID || !bytes.Equal(reVal, curVal)) {
 					return preferMajority, nil, nil
 				}
 			}
@@ -381,8 +390,7 @@ func (a *UserAPI) RenewLock(ctx context.Context, req *paxosv1.RenewLockRequest) 
 	if err := state.ValidateKey(req.KeyPath); err != nil {
 		return &paxosv1.RenewLockResponse{Success: false, Message: err.Error()}, nil
 	}
-	duration, err := validateLockDuration(req.DurationMs)
-	if err != nil {
+	if _, err := validateLockDuration(req.DurationMs); err != nil {
 		return &paxosv1.RenewLockResponse{Success: false, Message: err.Error()}, nil
 	}
 
@@ -406,8 +414,8 @@ func (a *UserAPI) RenewLock(ctx context.Context, req *paxosv1.RenewLockRequest) 
 		if len(val) == 0 {
 			return &paxosv1.RenewLockResponse{Success: false, Message: fmt.Sprintf("lock at %s does not exist", lockPath)}, nil
 		}
-		var currentLock LockData
-		if err := json.Unmarshal(val, &currentLock); err != nil {
+		currentLock, err := decodeLockData(val, time.Now())
+		if err != nil {
 			return &paxosv1.RenewLockResponse{Success: false, Message: fmt.Sprintf("invalid lock data at %s", lockPath)}, nil
 		}
 		if currentLock.AgentID != agentID {
@@ -420,10 +428,10 @@ func (a *UserAPI) RenewLock(ctx context.Context, req *paxosv1.RenewLockRequest) 
 		snaps = append(snaps, lockSnapshot{path: lockPath, raw: val, data: currentLock})
 	}
 
-	writeNow := time.Now().UnixNano()
-	expiresAt := int64(math.MaxInt64)
-	if writeNow <= math.MaxInt64-int64(duration) {
-		expiresAt = writeNow + int64(duration)
+	writeNow := time.Now()
+	_, expiresAt, err := validate.ValidateLockDuration(req.DurationMs, writeNow)
+	if err != nil {
+		return &paxosv1.RenewLockResponse{Success: false, Message: err.Error()}, nil
 	}
 	for _, snap := range snaps {
 		stepNow := time.Now().UnixNano()
@@ -449,8 +457,7 @@ func (a *UserAPI) RenewLock(ctx context.Context, req *paxosv1.RenewLockRequest) 
 			if strings.Contains(resp.GetMessage(), "old value mismatch") {
 				curVal, rErr := a.readLockValue(ctx, snap.path)
 				if rErr == nil && len(curVal) > 0 {
-					var curLock LockData
-					if json.Unmarshal(curVal, &curLock) == nil &&
+					if curLock, dErr := decodeLockData(curVal, time.Now()); dErr == nil &&
 						curLock.AgentID == agentID &&
 						curLock.ExpiresAt > time.Now().UnixNano() {
 						if curLock.ExpiresAt >= expiresAt {
@@ -494,8 +501,8 @@ func (a *UserAPI) CheckLocks(ctx context.Context, keyPath string) error {
 			return fmt.Errorf("lock required at %s but is empty", lockPath)
 		}
 
-		var currentLock LockData
-		if err := json.Unmarshal(val, &currentLock); err != nil {
+		currentLock, err := decodeLockData(val, time.Now())
+		if err != nil {
 			return fmt.Errorf("invalid lock data at %s", lockPath)
 		}
 

@@ -6,7 +6,10 @@ go_library(
     name = "validate",
     srcs = [
         "fs.go",
+        "json.go",
         "network.go",
+        "text.go",
+        "time.go",
         "x509.go",
     ],
     importpath = "github.com/filmil/synod/internal/validate",

@@ -28,10 +28,14 @@ func New(cell *paxos.Cell) *UserAPI {
 	return &UserAPI{cell: cell}
 }
 
-// Read implements linearizable quorum reads by syncing with peers, repairing
-// any uncommitted majority-accepted slots for quorum reads, and confirming
-// agreement across peers (or accepted Paxos slots for lagging replicas).
+// Read implements linearizable quorum reads by validating key before any peer
+// sync, repairing any uncommitted majority-accepted slots for quorum reads, and
+// confirming agreement across peers (or accepted Paxos slots for lagging
+// replicas).
 func (a *UserAPI) Read(ctx context.Context, key string, quorum paxosv1.ReadQuorum) (*paxosv1.ReadResponse, error) {
+	if err := state.ValidateKey(key); err != nil {
+		return nil, err
+	}
 	// First sync to ensure we are as fresh as possible before evaluating quorum locally
 	a.cell.SyncWithPeers(ctx)
 
