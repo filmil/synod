@@ -444,36 +444,61 @@ func joinCluster(
 		glog.Errorf("Refusing invalid joined agent ID %q: %v", joinedAgentID, err)
 		return
 	}
-	if err := store.AddMember(joinedAgentID, state.PeerInfo{ShortName: "Unknown", GRPCAddr: peerAddress}); err != nil {
-		glog.Errorf("Failed to add join peer to membership: %v", err)
-	}
 
+	// Verify the host's membership view through a pinned client BEFORE adding
+	// the peer locally or proposing self into /_internal/peers; fail closed on
+	// any dial, signer, type, or membership validation error.
 	pinnedClient, dialErr := server.NewPaxosClientWithTLS(joinedAgentID, peerAddress, clientTLS)
 	if dialErr != nil {
 		glog.Errorf("Failed to dial pinned join peer %s at %s: %v", joinedAgentID, peerAddress, dialErr)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	req := &paxosv1.GetKVEntryRequest{Key: constants.PeersKey}
+	ident.Authenticate(req)
+	kvResp, err := pinnedClient.GetKVEntry(ctx, req)
+	cancel()
+	_ = pinnedClient.Close()
+	if err != nil {
+		glog.Errorf("Failed to get peers from pinned join node %s: %v", joinedAgentID, err)
+		return
+	}
+	if kvResp == nil {
+		glog.Errorf("Pinned join node %s returned nil peers response", joinedAgentID)
+		return
+	}
+	if kvResp.Version == 0 {
+		if len(kvResp.Value) > 0 || kvResp.Type != "" {
+			glog.Errorf("Pinned join node %s returned invalid version-0 peers response (type=%q len=%d)", joinedAgentID, kvResp.Type, len(kvResp.Value))
+			return
+		}
 	} else {
-		defer pinnedClient.Close()
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		req := &paxosv1.GetKVEntryRequest{Key: constants.PeersKey}
-		ident.Authenticate(req)
-		kvResp, err := pinnedClient.GetKVEntry(ctx, req)
-		cancel()
-		if err != nil {
-			glog.Errorf("Failed to get peers from pinned join node %s: %v", joinedAgentID, err)
-		} else if kvResp != nil && kvResp.Version > 0 && kvResp.Value != nil {
-			if kvResp.Type != "membership" {
-				glog.Errorf("Ignoring peers response from %s with unexpected type %q", joinedAgentID, kvResp.Type)
-			} else if err := store.CommitKV(constants.PeersKey, kvResp.Value, "membership", kvResp.Version); err != nil {
-				// Validate and commit membership BEFORE writing acceptor_state so corrupt
-				// or Sybil payloads can never poison acceptor_state.
-				glog.Errorf("Failed to commit peers KV: %v", err)
-			} else {
-				slotKey := fmt.Sprintf("%s@%d", constants.PeersKey, kvResp.Version)
-				if err := store.SetAcceptedValue(slotKey, &paxosv1.ProposalID{Number: 0, AgentId: joinedAgentID}, kvResp.Value); err != nil {
-					glog.Errorf("Failed to set accepted value for peers: %v", err)
-				}
-				cell.ApplyMembershipChange(kvResp.Value)
-			}
+		if kvResp.Type != "membership" {
+			glog.Errorf("Ignoring peers response from %s with unexpected type %q", joinedAgentID, kvResp.Type)
+			return
+		}
+		slotKey := fmt.Sprintf("%s@%d", constants.PeersKey, kvResp.Version)
+		if _, cErr := store.CommitKVAndSeedAcceptor(
+			constants.PeersKey,
+			kvResp.Value,
+			"membership",
+			kvResp.Version,
+			slotKey,
+			&paxosv1.ProposalID{Number: 0, AgentId: joinedAgentID},
+			kvResp.Value,
+		); cErr != nil {
+			glog.Errorf("Failed to commit peers KV from %s: %v", joinedAgentID, cErr)
+			return
+		}
+	}
+
+	if members, mErr := store.GetMembers(); mErr != nil {
+		glog.Errorf("Failed to read local membership after joining %s: %v", joinedAgentID, mErr)
+		return
+	} else if _, exists := members[joinedAgentID]; !exists {
+		if err := store.AddMember(joinedAgentID, state.PeerInfo{ShortName: "Unknown", GRPCAddr: peerAddress}); err != nil {
+			glog.Errorf("Failed to add join peer to membership: %v", err)
+			return
 		}
 	}
 

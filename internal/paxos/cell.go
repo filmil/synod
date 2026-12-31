@@ -1971,14 +1971,14 @@ func (c *Cell) catchUp(ctx context.Context, p PeerClient, key string) error {
 	if key == constants.PeersKey {
 		expectedType = "membership"
 	}
+	if resp.Key != key {
+		return fmt.Errorf("peer %s returned mismatched key %q for requested %q", p.AgentID(), resp.Key, key)
+	}
 	if resp.Version == 0 {
-		if (resp.Key != "" && resp.Key != key) || len(resp.Value) > 0 || resp.Type != "" {
+		if len(resp.Value) > 0 || resp.Type != "" {
 			return fmt.Errorf("invalid version-0 GetKVEntryResponse for %s from %s", key, p.AgentID())
 		}
 		return nil
-	}
-	if resp.Key != key {
-		return fmt.Errorf("peer %s returned mismatched key %q for requested %q", p.AgentID(), resp.Key, key)
 	}
 	if resp.Type != expectedType {
 		return fmt.Errorf("peer %s returned invalid type %q for %s (want %q)", p.AgentID(), resp.Type, key, expectedType)
@@ -1992,33 +1992,29 @@ func (c *Cell) catchUp(ctx context.Context, p PeerClient, key string) error {
 	}
 	glog.Infof("Cell(%s): Catching up entry %s type %s version %d", c.agentID, key, expectedType, resp.Version)
 
-	// Validate and commit the KV entry BEFORE touching acceptor_state so corrupt
-	// payloads or Sybil membership maps can never poison acceptor_state.
-	if err := c.store.CommitKV(key, val, expectedType, resp.Version); err != nil {
+	// Atomically validate, commit kv_store, and seed acceptor_state with
+	// synthetic ballot Number 0 in one SQLite transaction so a real Paxos ballot
+	// (Number >= 1) always takes precedence and no crash/race window exists.
+	slotKey := fmt.Sprintf("%s@%d", key, resp.Version)
+	slotVal := val
+	if key != constants.PeersKey {
+		if len(ancestorLockPaths(key)) > 0 || validate.IsLockRecordKey(key) {
+			slotVal = wrapAuthorSlotValue("p2c", "", "", val)
+		} else {
+			slotVal = wrapSlotValue("", val)
+		}
+	}
+	if _, err := c.store.CommitKVAndSeedAcceptor(
+		key,
+		val,
+		expectedType,
+		resp.Version,
+		slotKey,
+		&paxosv1.ProposalID{Number: 0, AgentId: p.AgentID()},
+		slotVal,
+	); err != nil {
 		glog.Errorf("Cell(%s): Failed to commit caught up KV entry %s: %v", c.agentID, key, err)
 		return err
-	}
-
-	// Record the caught-up value on its versioned slot key when no accepted value
-	// already exists. Use synthetic ballot Number 0 so a real Paxos ballot
-	// (Number >= 1) carrying the winning opID envelope always takes precedence in
-	// Phase 1, and wrap non-membership payloads with an empty opID envelope so
-	// binary bytes matching slotEnvelopeMagic round-trip intact.
-	slotKey := fmt.Sprintf("%s@%d", key, resp.Version)
-	if _, curAccID, _, gErr := c.store.GetAcceptorState(slotKey); gErr != nil {
-		glog.Errorf("Cell(%s): Failed to read acceptor state for %s during catchup: %v", c.agentID, slotKey, gErr)
-	} else if curAccID == nil {
-		slotVal := val
-		if key != constants.PeersKey {
-			if len(ancestorLockPaths(key)) > 0 || validate.IsLockRecordKey(key) {
-				slotVal = wrapAuthorSlotValue("p2c", "", "", val)
-			} else {
-				slotVal = wrapSlotValue("", val)
-			}
-		}
-		if err := c.store.SetAcceptedValue(slotKey, &paxosv1.ProposalID{Number: 0, AgentId: p.AgentID()}, slotVal); err != nil {
-			glog.Errorf("Cell(%s): Failed to set accepted value during catchup: %v", c.agentID, err)
-		}
 	}
 	return nil
 }
