@@ -932,10 +932,12 @@ func (p *Proposer) sendAcceptTracked(ctx context.Context, peers []PeerClient, ke
 				return accepts, rejections, deferSelfAccept && !selfAttempted, errCount
 			}
 			responded := len(accepts) + len(rejections)
-			maxReachable := responded + remaining - 1
 			if deferSelfAccept && !selfAttempted {
-				maxReachable++
+				// Count deferred self as a live local voter so contention checks
+				// do not wait for contentionReachGraceTimeout unnecessarily.
+				responded++
 			}
+			maxReachable := responded + remaining - 1
 			if responded >= required || maxReachable < required {
 				drained = true
 				return accepts, rejections, deferSelfAccept && !selfAttempted, errCount

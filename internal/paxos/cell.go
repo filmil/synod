@@ -155,9 +155,12 @@ func parseGuardedLockSlot(slotKey string) (dataKey string, ancestorLocks []strin
 	return dataKey, ancestorLocks, isLockRecord, true
 }
 
+// parseLockProtectedSlot parses any lock-protected data slot or _lockable
+// lock-record slot. For top-level _lockable records (e.g. "/res/_lockable@1"),
+// ok is true and ancestorLocks is empty.
 func parseLockProtectedSlot(slotKey string) (string, []string, bool) {
-	dataKey, ancestorLocks, isLockRecord, ok := parseGuardedLockSlot(slotKey)
-	if !ok || (!isLockRecord && len(ancestorLocks) == 0) {
+	dataKey, ancestorLocks, _, ok := parseGuardedLockSlot(slotKey)
+	if !ok {
 		return "", nil, false
 	}
 	return dataKey, ancestorLocks, true
@@ -352,20 +355,14 @@ func (c *Cell) validateMembershipAccept(ctx context.Context, reqAgentID string, 
 func (c *Cell) verifyLockRecordMutation(ctx context.Context, lockKey, holder string, payload []byte, failOpenOnSyncErr bool) error {
 	if len(c.GetActivePeers()) > 0 {
 		if ctx.Err() != nil {
-			if failOpenOnSyncErr {
-				return nil
+			if !failOpenOnSyncErr {
+				return fmt.Errorf("lock record verification canceled for %s: %w", lockKey, ctx.Err())
 			}
-			return fmt.Errorf("lock record verification canceled for %s: %w", lockKey, ctx.Err())
-		}
-		syncCtx, syncCancel := context.WithTimeout(ctx, maxPaxosRoundTimeout)
-		syncErr := c.SyncKeyQuorum(syncCtx, lockKey, QuorumMajority)
-		syncCancel()
-		if syncErr != nil {
-			if failOpenOnSyncErr {
-				if ctx.Err() != nil {
-					return nil
-				}
-			} else {
+		} else {
+			syncCtx, syncCancel := context.WithTimeout(ctx, maxPaxosRoundTimeout)
+			syncErr := c.SyncKeyQuorum(syncCtx, lockKey, QuorumMajority)
+			syncCancel()
+			if syncErr != nil && !failOpenOnSyncErr {
 				return fmt.Errorf("unable to refresh lock record %s against majority for %s: %w", lockKey, holder, syncErr)
 			}
 		}
@@ -390,7 +387,7 @@ func (c *Cell) verifyLockRecordMutation(ctx context.Context, lockKey, holder str
 			return fmt.Errorf("invalid proposed lock record at %s: %w", lockKey, dErr)
 		}
 		if propHolder != holder {
-			return fmt.Errorf("proposed lock record %s agent_id %q does not match sender %q", lockKey, propHolder, holder)
+			return fmt.Errorf("proposed lock record %s agent_id %q does not match author %q", lockKey, propHolder, holder)
 		}
 		if propExp <= now.UnixNano() {
 			return fmt.Errorf("proposed lock record %s is already expired", lockKey)
