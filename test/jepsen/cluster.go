@@ -181,6 +181,7 @@ func (n *JepsenNode) Stop() {
 	cancel := n.cancel
 	lis := n.lis
 	done := n.done
+	cell := n.Cell
 	store := n.Store
 	n.mu.Unlock()
 
@@ -195,6 +196,9 @@ func (n *JepsenNode) Stop() {
 		case <-done:
 		case <-time.After(5 * time.Second):
 		}
+	}
+	if cell != nil {
+		_ = cell.Close()
 	}
 	if store != nil {
 		_ = store.Close()

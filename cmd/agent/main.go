@@ -743,6 +743,9 @@ func main() {
 		grpcLis.Close()
 		httpLis.Close()
 		time.Sleep(1 * time.Minute)
+		cancel()
+		_ = cell.Close()
+		_ = store.Close()
 		glog.Infof("Lame duck mode finished. Shutting down gracefully.")
 		os.Exit(0)
 	}

@@ -88,6 +88,7 @@ type Cell struct {
 	peerAddrs         map[string]string
 	peerFactory       PeerFactory
 	manualPeers       bool
+	closed            bool
 	electorateSize    int
 	selfExcluded      bool
 	electorateUnknown bool
@@ -435,6 +436,10 @@ func (c *Cell) pingNode(ctx context.Context, id string, info state.PeerInfo) err
 	}
 
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return fmt.Errorf("cell is closed")
+	}
 	client, ok := c.peers[id]
 	if ok && !c.manualPeers && (info.GRPCAddr == "" || c.peerAddrs[id] != info.GRPCAddr) {
 		client = nil
@@ -655,6 +660,10 @@ func (c *Cell) CheckAndRejoin(ctx context.Context) error {
 			return nil
 		}
 		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			return nil
+		}
 		client, ok := c.peers[peerID]
 		if ok && !c.manualPeers && (members[peerID].GRPCAddr == "" || c.peerAddrs[peerID] != members[peerID].GRPCAddr) {
 			client = nil
@@ -806,10 +815,13 @@ func (c *Cell) SetSelfAddress(grpcAddr, httpURL string) {
 
 // SetPeers directly sets the internal list of connected peers for tests,
 // disables automatic peerFactory refreshes in ensurePeers and refreshPeers,
-// and fixes the electorate size to len(peers)+1.
+// and fixes the electorate size to len(peers)+1. Calls after Close are ignored.
 func (c *Cell) SetPeers(peers []PeerClient) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
 	c.manualPeers = true
 	c.selfExcluded = false
 	c.electorateUnknown = false
@@ -849,6 +861,10 @@ func (c *Cell) ensurePeers(ctx context.Context) error {
 		return err
 	}
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return fmt.Errorf("cell is closed")
+	}
 	shouldRefresh := c.peerFactory != nil && !c.manualPeers
 	c.mu.Unlock()
 	if shouldRefresh {
@@ -1581,7 +1597,7 @@ func (c *Cell) refreshPeers(ctx context.Context) {
 	defer c.refreshMu.Unlock()
 
 	c.mu.Lock()
-	skip := c.manualPeers
+	skip := c.manualPeers || c.closed
 	c.mu.Unlock()
 	if skip {
 		return
@@ -1591,7 +1607,7 @@ func (c *Cell) refreshPeers(ctx context.Context) {
 	if err != nil {
 		glog.Errorf("Cell(%s): Failed to get members: %v", c.agentID, err)
 		c.mu.Lock()
-		if c.peerFactory != nil && !c.manualPeers {
+		if c.peerFactory != nil && !c.manualPeers && !c.closed {
 			c.electorateUnknown = true
 		}
 		c.mu.Unlock()
@@ -1600,7 +1616,7 @@ func (c *Cell) refreshPeers(ctx context.Context) {
 	committedTotal, isMember, committedErr := c.committedElectorateSize()
 
 	c.mu.Lock()
-	if c.manualPeers {
+	if c.manualPeers || c.closed {
 		c.mu.Unlock()
 		return
 	}
@@ -1667,6 +1683,49 @@ func (c *Cell) refreshPeers(ctx context.Context) {
 			glog.Errorf("Cell(%s): Error closing connection to peer %s: %v", c.agentID, p.AgentID(), err)
 		}
 	}
+}
+
+// Close shuts down c permanently, clears cached peer clients and the proposer's
+// connected peer list, and closes every cached PeerClient outside c.mu. It is
+// nil-safe and idempotent; subsequent refreshPeers, ensurePeers, pingNode,
+// CheckAndRejoin, and SetPeers calls neither dial nor retain peers.
+//
+// Returns the joined errors from closing cached PeerClients, or nil if c is
+// nil, already closed, or all clients closed cleanly.
+func (c *Cell) Close() error {
+	if c == nil {
+		return nil
+	}
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.closed = true
+	c.shuttingDown = true
+	toClose := make([]PeerClient, 0, len(c.peers))
+	for _, p := range c.peers {
+		if p != nil {
+			toClose = append(toClose, p)
+		}
+	}
+	c.peers = make(map[string]PeerClient)
+	c.peerAddrs = make(map[string]string)
+	if c.proposer != nil {
+		c.proposer.SetElectorate(nil, c.electorateSize)
+	}
+	c.mu.Unlock()
+
+	var errs []error
+	for _, p := range toClose {
+		if err := p.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // StartSyncLoop periodically triggers synchronization of state with all active peers.

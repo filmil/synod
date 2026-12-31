@@ -1910,7 +1910,9 @@ func TestJepsen_MultiNemesisCombinedChaosLinearizability(t *testing.T) {
 
 	// releaseActiveLeasesUnlocked must be called with lockPhaseMu held for writing
 	// after c.Mesh.HealAll() so no lock worker races against phase transitions.
-	releaseActiveLeasesUnlocked := func() {
+	// It returns an error instead of calling t.Fatalf so callers can unlock
+	// lockPhaseMu before unwinding deferred wg.Wait().
+	releaseActiveLeasesUnlocked := func() error {
 		now := nowNs()
 		leaseMu.Lock()
 		byHolder := make(map[int][]*trackedLease)
@@ -1971,10 +1973,11 @@ func TestJepsen_MultiNemesisCombinedChaosLinearizability(t *testing.T) {
 				}
 				leaseMu.Unlock()
 			} else if len(holderLeases) > 0 {
-				t.Fatalf("failed to release active lock lease for node %d after HealAll(): err=%v msg=%q",
+				return fmt.Errorf("failed to release active lock lease for node %d after HealAll(): err=%v msg=%q",
 					holderIdx, rErr, rResp.GetMessage())
 			}
 		}
+		return nil
 	}
 
 	confirmWatchKey := func(nodes []int, key, want string) bool {
@@ -2171,6 +2174,9 @@ func TestJepsen_MultiNemesisCombinedChaosLinearizability(t *testing.T) {
 			defer wg.Done()
 			lr := mrand.New(mrand.NewSource(seed))
 			for {
+				if workCtx.Err() != nil {
+					return
+				}
 				lockPhaseMu.RLock()
 				if workCtx.Err() != nil {
 					lockPhaseMu.RUnlock()
@@ -2282,7 +2288,10 @@ func TestJepsen_MultiNemesisCombinedChaosLinearizability(t *testing.T) {
 	// Phase 1: Blackhole node 4 + RST node 3 + 5ms global delay (majority {0,1,2}).
 	c.Mesh.HealAll()
 	lockPhaseMu.Lock()
-	releaseActiveLeasesUnlocked()
+	if err := releaseActiveLeasesUnlocked(); err != nil {
+		lockPhaseMu.Unlock()
+		t.Fatal(err)
+	}
 	c.Mesh.SetGlobalDelay(5 * time.Millisecond)
 	c.Mesh.Isolate(4, ModeBlackhole)
 	c.Mesh.Isolate(3, ModeCutRST)
@@ -2295,7 +2304,10 @@ func TestJepsen_MultiNemesisCombinedChaosLinearizability(t *testing.T) {
 	// Phase 2: Heal, sync, RestartNode(1), then isolate node 0 + 5ms delay (majority {1,2,3,4}).
 	c.Mesh.HealAll()
 	lockPhaseMu.Lock()
-	releaseActiveLeasesUnlocked()
+	if err := releaseActiveLeasesUnlocked(); err != nil {
+		lockPhaseMu.Unlock()
+		t.Fatal(err)
+	}
 	sCtx, sCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	for _, n := range c.Nodes {
 		n.Cell.SyncWithPeers(sCtx)
@@ -2315,7 +2327,10 @@ func TestJepsen_MultiNemesisCombinedChaosLinearizability(t *testing.T) {
 	// Phase 3: 3-vs-2 split with mixed RST + Blackhole (majority {0,2,4} vs minority {1,3}).
 	c.Mesh.HealAll()
 	lockPhaseMu.Lock()
-	releaseActiveLeasesUnlocked()
+	if err := releaseActiveLeasesUnlocked(); err != nil {
+		lockPhaseMu.Unlock()
+		t.Fatal(err)
+	}
 	c.Mesh.Partition([]int{0, 2, 4}, ModeCutRST)
 	c.Mesh.Link(2, 1).SetMode(ModeBlackhole)
 	c.Mesh.Link(1, 2).SetMode(ModeBlackhole)
@@ -2329,8 +2344,11 @@ func TestJepsen_MultiNemesisCombinedChaosLinearizability(t *testing.T) {
 	wg.Wait()
 	c.Mesh.HealAll()
 	lockPhaseMu.Lock()
-	releaseActiveLeasesUnlocked()
+	relErr := releaseActiveLeasesUnlocked()
 	lockPhaseMu.Unlock()
+	if relErr != nil {
+		t.Fatal(relErr)
+	}
 
 	// Wait until node 3's gRPC subchannels to all peers exit post-partition
 	// TRANSIENT_FAILURE without pre-syncing watchPrefix.
