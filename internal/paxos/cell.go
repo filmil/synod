@@ -1028,6 +1028,10 @@ func unwrapSlotEnvelope(raw []byte) (mode, authorID, opID string, payload []byte
 	return "", "", hdr, body, false
 }
 
+// ErrWriteRefusedByLockPolicy indicates a lock validation callback rejected a
+// write for policy reasons (rather than transient context or read failures).
+var ErrWriteRefusedByLockPolicy = errors.New("write refused by lock policy")
+
 func wrapLockCheckerError(err error) error {
 	if err == nil {
 		return nil
@@ -1039,7 +1043,7 @@ func wrapLockCheckerError(err error) error {
 		strings.Contains(msg, "failed to sync") {
 		return fmt.Errorf("lock check transiently unavailable: %w", err)
 	}
-	return backoff.Permanent(fmt.Errorf("write refused by lock policy: %w", err))
+	return backoff.Permanent(fmt.Errorf("%w: %w", ErrWriteRefusedByLockPolicy, err))
 }
 
 // markSlotEnvelopeAdopted rewrites a v2 "fresh" slot envelope to mode "p2c"
