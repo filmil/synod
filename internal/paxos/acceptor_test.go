@@ -5,6 +5,7 @@ package paxos
 import (
 	"context"
 	"errors"
+	"math"
 	"os"
 	"testing"
 
@@ -178,5 +179,102 @@ func TestAcceptor_DuplicateBallotRejectsEquivocatingValue(t *testing.T) {
 	}
 	if _, gotA, gotVal, err := store.GetAcceptorState("/eq/key@1"); err != nil || gotA == nil || gotA.Number != 7 || string(gotVal) != "first" {
 		t.Fatalf("expected accepted value to stay \"first\", got accepted=%+v val=%q err=%v", gotA, string(gotVal), err)
+	}
+}
+
+func TestAcceptor_BallotZeroNilAndMalformedInputBounds(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	ident, err := identity.Generate("acceptor-bounds")
+	if err != nil {
+		t.Fatalf("identity.Generate: %v", err)
+	}
+	a := NewAcceptor(ident.AgentID(), ident, store)
+	var validatorCalls int
+	a.SetValidator(func(ctx context.Context, req *paxosv1.AcceptRequest) error {
+		validatorCalls++
+		return nil
+	})
+	ctx := context.Background()
+
+	// Nil request and nil/overflow/malformed fields return error without panicking.
+	if _, err := a.Prepare(ctx, nil); err == nil {
+		t.Fatalf("expected Prepare(nil) error")
+	}
+	if _, err := a.Accept(ctx, nil); err == nil {
+		t.Fatalf("expected Accept(nil) error")
+	}
+	// Seed a promised slot so nil ProposalId would previously panic inside isGreater.
+	if err := store.SetPromisedID("/promised/slot@1", &paxosv1.ProposalID{Number: 5, AgentId: "other"}); err != nil {
+		t.Fatalf("SetPromisedID: %v", err)
+	}
+	badReqs := []struct {
+		name string
+		key  string
+		ag   string
+		n    string
+		pid  *paxosv1.ProposalID
+	}{
+		{"nil_pid_unpromised", "/fresh/slot@1", "p1", "n1", nil},
+		{"nil_pid_promised", "/promised/slot@1", "p1", "n1", nil},
+		{"overflow_pid", "/fresh/slot@1", "p1", "n1", &paxosv1.ProposalID{Number: uint64(math.MaxInt64) + 1, AgentId: "p1"}},
+		{"bad_agent_id", "/fresh/slot@1", "-bad", "n1", &paxosv1.ProposalID{Number: 1, AgentId: "p1"}},
+		{"bad_pid_agent_id", "/fresh/slot@1", "p1", "n1", &paxosv1.ProposalID{Number: 1, AgentId: "bad\x1b"}},
+		{"bad_nonce", "/fresh/slot@1", "p1", "bad\x1bnonce", &paxosv1.ProposalID{Number: 1, AgentId: "p1"}},
+		{"bad_slot_key", "relative@1", "p1", "n1", &paxosv1.ProposalID{Number: 1, AgentId: "p1"}},
+	}
+	for _, tc := range badReqs {
+		if _, err := a.Prepare(ctx, &paxosv1.PrepareRequest{AgentId: tc.ag, Key: tc.key, Nonce: tc.n, ProposalId: tc.pid}); err == nil {
+			t.Errorf("Prepare(%s) unexpectedly succeeded", tc.name)
+		}
+		if _, err := a.Accept(ctx, &paxosv1.AcceptRequest{AgentId: tc.ag, Key: tc.key, Nonce: tc.n, ProposalId: tc.pid, Value: []byte("v")}); err == nil {
+			t.Errorf("Accept(%s) unexpectedly succeeded", tc.name)
+		}
+	}
+
+	// Wire ballot 0 on an unpromised slot returns Promised=false / Accepted=false, err=nil.
+	p0, err := a.Prepare(ctx, &paxosv1.PrepareRequest{
+		AgentId: "p1", Key: "/zero/slot@1", ProposalId: &paxosv1.ProposalID{Number: 0, AgentId: "p1"}, Nonce: "n0",
+	})
+	if err != nil || p0.GetPromised() {
+		t.Fatalf("Prepare(ballot=0) = (%+v, %v), want Promised=false, nil", p0, err)
+	}
+	a0, err := a.Accept(ctx, &paxosv1.AcceptRequest{
+		AgentId: "p1", Key: "/zero/slot@1", ProposalId: &paxosv1.ProposalID{Number: 0, AgentId: "p1"}, Nonce: "n0", Value: []byte("v"),
+	})
+	if err != nil || a0.GetAccepted() {
+		t.Fatalf("Accept(ballot=0) = (%+v, %v), want Accepted=false, nil", a0, err)
+	}
+	if _, _, _, err := store.GetAcceptorState("/zero/slot@1"); err != nil {
+		t.Fatalf("GetAcceptorState: %v", err)
+	}
+
+	// Stale ballot Accept and equivocating Accept must never invoke a.validator.
+	staleResp, err := a.Accept(ctx, &paxosv1.AcceptRequest{
+		AgentId: "p1", Key: "/promised/slot@1", ProposalId: &paxosv1.ProposalID{Number: 4, AgentId: "p1"}, Nonce: "n4", Value: []byte("stale"),
+	})
+	if err != nil || staleResp.GetAccepted() {
+		t.Fatalf("Accept(stale) = (%+v, %v), want Accepted=false, nil", staleResp, err)
+	}
+	if validatorCalls != 0 {
+		t.Fatalf("expected validator not called for ballot-0 or stale Accept, got %d calls", validatorCalls)
+	}
+
+	// Accept valid ballot 5, then verify equivocating ballot 5 skips validator too.
+	okResp, err := a.Accept(ctx, &paxosv1.AcceptRequest{
+		AgentId: "other", Key: "/promised/slot@1", ProposalId: &paxosv1.ProposalID{Number: 5, AgentId: "other"}, Nonce: "n5", Value: []byte("chosen"),
+	})
+	if err != nil || !okResp.GetAccepted() || validatorCalls != 1 {
+		t.Fatalf("Accept(valid 5) = (%+v, %v) validatorCalls=%d", okResp, err, validatorCalls)
+	}
+	eqResp, err := a.Accept(ctx, &paxosv1.AcceptRequest{
+		AgentId: "other", Key: "/promised/slot@1", ProposalId: &paxosv1.ProposalID{Number: 5, AgentId: "other"}, Nonce: "n5b", Value: []byte("equiv"),
+	})
+	if err != nil || eqResp.GetAccepted() || validatorCalls != 1 {
+		t.Fatalf("Accept(equiv 5) = (%+v, %v) validatorCalls=%d, want rejected without validator call", eqResp, err, validatorCalls)
 	}
 }

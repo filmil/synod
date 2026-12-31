@@ -12,6 +12,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"fmt"
+	"math"
 	"math/big"
 	mrand "math/rand"
 	"net"
@@ -4197,5 +4198,130 @@ func TestJepsen_DynamicEndpointRotationReconnectionAndNoFalseEviction(t *testing
 	}
 	if ok, witness := CheckLinearizableRegister("", history); !ok {
 		t.Fatalf("linearizability violation in workload 29:\n%s", witness)
+	}
+}
+
+// TestJepsen_PartialElectorateUnchosenCertAndBallotZeroFencing verifies on a
+// 5-node cluster that (a) a node booting with a partial peer map (len(peers)=3,
+// electorateSize=5) waits for the 4th voter under fixed link delay before
+// deciding guarded-slot unchosen-orphan adoption instead of adopting a ZOMBIE
+// orphan, and (b) live gRPC wire Prepare/Accept probes with nil ProposalID,
+// ballot 0, overflow ProposalID, and stale ballots fail cleanly without panics
+// or ballot-0 promises/accepts.
+func TestJepsen_PartialElectorateUnchosenCertAndBallotZeroFencing(t *testing.T) {
+	c := NewJepsenCluster(t, ClusterOptions{NumNodes: 5})
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+
+	// Part (a): partial peer map on Node 0 (N4 removed from GRPCAddr so len(peers)=3,
+	// committed electorateSize=5) with 35ms per-chunk link delay to N3 and an unchosen
+	// ZOMBIE orphan on N2 at /jepsen/w30/_lockable/k@1.
+	key := "/jepsen/w30/_lockable/k"
+	slotKey := key + "@1"
+	zombieRaw := []byte("\x00synod-slot-v1:\x01v2:fresh\x01" + c.Nodes[2].ID + "\x01op-z\x00ZOMBIE")
+	if err := c.Nodes[2].Store.SetAcceptedValue(slotKey, &paxosv1.ProposalID{Number: 1, AgentId: c.Nodes[2].ID}, zombieRaw); err != nil {
+		t.Fatalf("seed zombie orphan on N2: %v", err)
+	}
+	peersRaw, _, peersVer, _, err := c.Nodes[0].Store.GetKVEntry(constants.PeersKey)
+	if err != nil {
+		t.Fatalf("read peers: %v", err)
+	}
+	partialPeers, err := state.ParsePeersMap(peersRaw)
+	if err != nil {
+		t.Fatalf("parse peers: %v", err)
+	}
+	n4 := partialPeers[c.Nodes[4].ID]
+	n4.GRPCAddr = ""
+	partialPeers[c.Nodes[4].ID] = n4
+	partialJSON, _ := json.Marshal(partialPeers)
+	if err := c.Nodes[0].Store.CommitKV(constants.PeersKey, partialJSON, "membership", peersVer+1); err != nil {
+		t.Fatalf("commit partial peers on N0: %v", err)
+	}
+	c.Mesh.Link(0, 4).SetMode(ModeCutRST)
+	n0 := c.RestartNode(0)
+
+	// Warm n0's HTTP/2 channels to N1, N2, and N3 at zero delay first so the
+	// 35ms delay applies only to the Prepare round-trip (~70ms < 250ms grace).
+	n0.Cell.PingPeers(ctx)
+	if gotPeers, gotElectorate := len(n0.Cell.GetActivePeers()), n0.Cell.VotingMemberCount(); gotPeers != 3 || gotElectorate != 5 {
+		t.Fatalf("expected partial electorate snapshot (peers=3, electorate=5), got peers=%d electorate=%d", gotPeers, gotElectorate)
+	}
+	c.Mesh.Link(0, 3).SetDelay(35 * time.Millisecond)
+
+	// Guarded ReadRepair on N0 must wait for N3 (4th voter), form the 5-node
+	// Quorum Unchosen Certificate, reject the ZOMBIE orphan, and leave key absent.
+	if _, err := n0.Cell.ReadRepair(ctx, key, paxos.QuorumMajority); err != nil {
+		t.Fatalf("ReadRepair on partial-electorate N0 failed: %v", err)
+	}
+	if got, _, ver, _, _ := n0.Store.GetKVEntry(key); ver != 0 || string(got) == "ZOMBIE" {
+		t.Fatalf("partial-electorate guarded Prepare adopted unchosen ZOMBIE orphan: ver=%d got=%q", ver, got)
+	}
+
+	// Restore mesh for Part (b) wire probes and linearizability check.
+	c.Mesh.HealAll()
+	pCli, err := server.NewPaxosClient(c.Nodes[1].ID, c.Nodes[1].RealGRPCAddr)
+	if err != nil {
+		t.Fatalf("NewPaxosClient: %v", err)
+	}
+	defer pCli.Close()
+
+	// Seed a promised slot on N1 so nil ProposalID exercises the previously panicking branch.
+	if err := c.Nodes[1].Store.SetPromisedID("/jepsen/w30-nil@1", &paxosv1.ProposalID{Number: 5, AgentId: c.Nodes[2].ID}); err != nil {
+		t.Fatalf("SetPromisedID: %v", err)
+	}
+	nilPrep := &paxosv1.PrepareRequest{AgentId: c.Nodes[2].ID, Key: "/jepsen/w30-nil@1", Nonce: "w30-nil"}
+	c.Nodes[2].Ident.Authenticate(nilPrep)
+	if _, err := pCli.Prepare(ctx, nilPrep); err == nil {
+		t.Fatalf("expected wire Prepare(ProposalId=nil) to be rejected")
+	}
+
+	zeroPrep := &paxosv1.PrepareRequest{
+		AgentId: c.Nodes[2].ID, Key: "/jepsen/w30-zero@1",
+		ProposalId: &paxosv1.ProposalID{Number: 0, AgentId: c.Nodes[2].ID}, Nonce: "w30-z",
+	}
+	c.Nodes[2].Ident.Authenticate(zeroPrep)
+	if resp, err := pCli.Prepare(ctx, zeroPrep); err == nil && resp.GetPromised() {
+		t.Fatalf("wire Prepare(Number=0) unexpectedly promised: %+v", resp)
+	}
+
+	zeroAcc := &paxosv1.AcceptRequest{
+		AgentId: c.Nodes[2].ID, Key: "/jepsen/w30-zero@1",
+		ProposalId: &paxosv1.ProposalID{Number: 0, AgentId: c.Nodes[2].ID},
+		Value:      []byte("evil"), Nonce: "w30-z",
+	}
+	c.Nodes[2].Ident.Authenticate(zeroAcc)
+	if resp, err := pCli.Accept(ctx, zeroAcc); err == nil && resp.GetAccepted() {
+		t.Fatalf("wire Accept(Number=0) unexpectedly accepted: %+v", resp)
+	}
+
+	overflowPrep := &paxosv1.PrepareRequest{
+		AgentId: c.Nodes[2].ID, Key: "/jepsen/w30-ovf@1",
+		ProposalId: &paxosv1.ProposalID{Number: uint64(math.MaxInt64) + 1, AgentId: c.Nodes[2].ID}, Nonce: "w30-ovf",
+	}
+	c.Nodes[2].Ident.Authenticate(overflowPrep)
+	if _, err := pCli.Prepare(ctx, overflowPrep); err == nil {
+		t.Fatalf("expected wire Prepare(Number>MaxInt64) to be rejected")
+	}
+
+	staleAcc := &paxosv1.AcceptRequest{
+		AgentId: c.Nodes[2].ID, Key: "/jepsen/w30-nil@1",
+		ProposalId: &paxosv1.ProposalID{Number: 4, AgentId: c.Nodes[2].ID},
+		Value:      []byte("stale"), Nonce: "w30-stale",
+	}
+	c.Nodes[2].Ident.Authenticate(staleAcc)
+	if resp, err := pCli.Accept(ctx, staleAcc); err != nil || resp.GetAccepted() {
+		t.Fatalf("wire Accept(stale ballot) unexpectedly accepted: (%+v, %v)", resp, err)
+	}
+
+	// Normal CAS + READ_QUORUM_MAJORITY remain healthy after adversarial probes.
+	if w, err := c.UserClient[1].CompareAndWrite(ctx, &paxosv1.CompareAndWriteRequest{
+		Key: "/jepsen/w30-ok", NewValue: []byte("healthy"),
+	}); err != nil || !w.GetSuccess() {
+		t.Fatalf("post-probe CAS failed: (%+v, %v)", w, err)
+	}
+	if r, err := c.UserClient[2].Read(ctx, &paxosv1.ReadRequest{
+		Key: "/jepsen/w30-ok", Quorum: paxosv1.ReadQuorum_READ_QUORUM_MAJORITY,
+	}); err != nil || string(r.GetValue()) != "healthy" {
+		t.Fatalf("post-probe Read failed: (%+v, %v)", r, err)
 	}
 }

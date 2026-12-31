@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1414,5 +1415,69 @@ func TestProposer_DeferredSelfCountedInResolveSlotAndSendAcceptTracked(t *testin
 	if elapsed := time.Since(start); len(accepts) != 0 || len(rejections) != 2 || !selfDeferred || elapsed >= 300*time.Millisecond {
 		t.Fatalf("sendAcceptTracked deferred self early-exit mismatch: accepts=%d rej=%d selfDeferred=%v elapsed=%v",
 			len(accepts), len(rejections), selfDeferred, elapsed)
+	}
+}
+
+func TestProposer_GuardedPrepareUsesCommittedElectorateSize(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	acc := NewAcceptor("self", nil, store)
+	p := NewProposer("self", nil, nil, acc)
+
+	for _, slotKey := range []string{"/_internal/peers@2", "/locked/_lockable/k@1"} {
+		t.Run(slotKey, func(t *testing.T) {
+			// Electorate is 5, while only 3 peers are connected (4 voters total).
+			// With 2 fast empty promises (self + p1), 1 fast orphan (p2), and 1 slow
+			// empty promise (p3 at 100ms < syncStragglerGraceTimeout):
+			// buggy total=4 sees 4-2=2 < 3 and exits early at 3 promises without
+			// polling p3; fixed total=5 sees 5-2=3 >= 3 and waits for p3 so the
+			// 4th promise yields 5-3=2 < 3 (a true Quorum Unchosen Certificate).
+			emptyFast := func(id string) PeerClient {
+				return &hookPeer{
+					mockPeer: mockPeer{agentID: id},
+					prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+						return &paxosv1.PromiseResponse{AgentId: id, Promised: true, HighestPromisedId: req.ProposalId}, nil
+					},
+				}
+			}
+			orphanPeer := &hookPeer{
+				mockPeer: mockPeer{agentID: "p2-orphan"},
+				prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+					return &paxosv1.PromiseResponse{
+						AgentId:              "p2-orphan",
+						Promised:             true,
+						HighestPromisedId:    req.ProposalId,
+						HighestAcceptedId:    &paxosv1.ProposalID{Number: 1, AgentId: "p2-orphan"},
+						HighestAcceptedValue: wrapAuthorSlotValue("fresh", "p2-orphan", "op-z", []byte("ZOMBIE")),
+					}, nil
+				},
+			}
+			var p3Returned atomic.Bool
+			slowEmpty := &hookPeer{
+				mockPeer: mockPeer{agentID: "p3-slow"},
+				prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+					select {
+					case <-time.After(100 * time.Millisecond):
+						p3Returned.Store(true)
+						return &paxosv1.PromiseResponse{AgentId: "p3-slow", Promised: true, HighestPromisedId: req.ProposalId}, nil
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				},
+			}
+			peers := []PeerClient{emptyFast("p1"), orphanPeer, slowEmpty}
+			p.SetElectorate(peers, 5)
+			proms, _, _ := p.sendPrepareForElectorate(context.Background(), peers, slotKey, &paxosv1.ProposalID{Number: 10, AgentId: "self"}, "n-el", 3, 5, false)
+			if len(proms) != 4 || !p3Returned.Load() {
+				t.Fatalf("expected guarded Prepare to wait for 4th voter under 5-node electorate, got proms=%d p3Returned=%v", len(proms), p3Returned.Load())
+			}
+			if !hasUnchosenCertificate(proms, 5) {
+				t.Fatalf("expected 5-node Quorum Unchosen Certificate after 4th empty promise")
+			}
+		})
 	}
 }
