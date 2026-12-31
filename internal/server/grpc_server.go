@@ -57,13 +57,17 @@ type PaxosServer struct {
 
 // NewPaxosServer initializes a new PaxosServer.
 func NewPaxosServer(agentID string, ident *identity.Identity, store *state.Store, acceptor *paxos.Acceptor, cell *paxos.Cell) *PaxosServer {
+	uAPI := userapi.New(cell)
+	if cell != nil {
+		cell.SetDefaultLockChecker(uAPI.CheckLocks)
+	}
 	return &PaxosServer{
 		agentID:  agentID,
 		ident:    ident,
 		acceptor: acceptor,
 		store:    store,
 		cell:     cell,
-		userAPI:  userapi.New(cell),
+		userAPI:  uAPI,
 	}
 }
 

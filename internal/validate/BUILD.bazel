@@ -7,6 +7,7 @@ go_library(
     srcs = [
         "fs.go",
         "json.go",
+        "lockpath.go",
         "network.go",
         "text.go",
         "time.go",

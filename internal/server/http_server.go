@@ -287,11 +287,15 @@ type HTTPServer struct {
 
 // NewHTTPServer initializes a new HTTPServer.
 func NewHTTPServer(addr string, store *state.Store, cell *paxos.Cell) *HTTPServer {
+	uAPI := userapi.New(cell)
+	if cell != nil {
+		cell.SetDefaultLockChecker(uAPI.CheckLocks)
+	}
 	return &HTTPServer{
 		addr:            addr,
 		store:           store,
 		cell:            cell,
-		userAPI:         userapi.New(cell),
+		userAPI:         uAPI,
 		ongoingRequests: []OngoingRequest{},
 	}
 }
@@ -767,6 +771,10 @@ func (s *HTTPServer) handleCommand(w http.ResponseWriter, r *http.Request) {
 	key := r.FormValue("key")
 	if key == "" {
 		http.Error(w, "Key is required", http.StatusBadRequest)
+		return
+	}
+	if validate.IsLockRecordKey(key) {
+		http.Error(w, fmt.Sprintf("Lock key %s must use AcquireLock, RenewLock, or ReleaseLock", key), http.StatusBadRequest)
 		return
 	}
 
