@@ -2591,3 +2591,133 @@ func TestCell_LockRecordPeerSyncNestedAndCanceledContext(t *testing.T) {
 		t.Fatalf("expected valid local+payload check on canceled ctx to pass, got %v", err)
 	}
 }
+
+type closeTrackPeer struct {
+	syncHookPeer
+	addr   string
+	closed atomic.Bool
+	pingFn func(ctx context.Context, req *paxosv1.PingRequest) (*paxosv1.PingResponse, error)
+}
+
+func (p *closeTrackPeer) Close() error {
+	p.closed.Store(true)
+	return nil
+}
+
+func (p *closeTrackPeer) Ping(ctx context.Context, req *paxosv1.PingRequest) (*paxosv1.PingResponse, error) {
+	if p.pingFn != nil {
+		return p.pingFn(ctx, req)
+	}
+	return &paxosv1.PingResponse{AgentId: p.agentID, Nonce: req.Nonce, HostPort: p.addr}, nil
+}
+
+func TestCell_EndpointRotationRedialsAndClosesStaleClients(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	var dialedAddrs []string
+	clients := make(map[string]*closeTrackPeer)
+	var failDial atomic.Bool
+	factory := func(id, addr string) (PeerClient, error) {
+		dialedAddrs = append(dialedAddrs, addr)
+		if failDial.Load() {
+			return nil, errors.New("dial failed")
+		}
+		p := &closeTrackPeer{syncHookPeer: syncHookPeer{mockPeer: mockPeer{agentID: id}}, addr: addr}
+		clients[addr] = p
+		return p, nil
+	}
+
+	commitPeers := func(ver uint64, addr string) {
+		raw, _ := json.Marshal(map[string]state.PeerInfo{
+			"self":   {ShortName: "self", GRPCAddr: "127.0.0.1:41000"},
+			"peer-1": {ShortName: "p1", GRPCAddr: addr},
+		})
+		if err := store.CommitKV(constants.PeersKey, raw, "membership", ver); err != nil {
+			t.Fatalf("CommitKV v%d: %v", ver, err)
+		}
+	}
+
+	commitPeers(1, "127.0.0.1:41001")
+	cell := NewCell("self", store, nil, NewAcceptor("self", nil, store), factory, "127.0.0.1:41000", "http://127.0.0.1:18080")
+
+	// Initial refresh dials 41001; repeat refresh reuses without redialing.
+	cell.refreshPeers(context.Background())
+	if len(dialedAddrs) != 1 || dialedAddrs[0] != "127.0.0.1:41001" {
+		t.Fatalf("unexpected initial dials: %v", dialedAddrs)
+	}
+	c1 := clients["127.0.0.1:41001"]
+	if c1.closed.Load() {
+		t.Fatalf("expected active client c1 to stay open")
+	}
+
+	// pingNode with a rotated target address must bypass stale cached c1.
+	if err := cell.pingNode(context.Background(), "peer-1", state.PeerInfo{ShortName: "p1", GRPCAddr: "127.0.0.1:41009"}); err != nil {
+		t.Fatalf("pingNode rotated addr failed: %v", err)
+	}
+	if len(dialedAddrs) != 2 || dialedAddrs[1] != "127.0.0.1:41009" || !clients["127.0.0.1:41009"].closed.Load() {
+		t.Fatalf("expected pingNode to dial temp client for rotated addr and close it, dials=%v", dialedAddrs)
+	}
+
+	// Rotating GRPCAddr in membership redials 41002 and closes stale c1.
+	commitPeers(2, "127.0.0.1:41002")
+	cell.refreshPeers(context.Background())
+	c2 := clients["127.0.0.1:41002"]
+	if c2 == nil || !c1.closed.Load() || c2.closed.Load() {
+		t.Fatalf("expected c1 closed and c2 active after rotation: c1.closed=%v c2=%v", c1.closed.Load(), c2)
+	}
+
+	// Redial failure on next rotation closes stale c2.
+	failDial.Store(true)
+	commitPeers(3, "127.0.0.1:41003")
+	cell.refreshPeers(context.Background())
+	if !c2.closed.Load() || len(cell.GetActivePeers()) != 0 {
+		t.Fatalf("expected c2 closed and 0 active peers after failed redial")
+	}
+
+	// Clearing GRPCAddr closes the cached client.
+	failDial.Store(false)
+	commitPeers(4, "127.0.0.1:41004")
+	cell.refreshPeers(context.Background())
+	c4 := clients["127.0.0.1:41004"]
+	commitPeers(5, "")
+	cell.refreshPeers(context.Background())
+	if c4 == nil || !c4.closed.Load() || len(cell.GetActivePeers()) != 0 {
+		t.Fatalf("expected c4 closed when GRPCAddr cleared")
+	}
+
+	// CheckAndRejoin clears invalid ShortName from both selfInfo and store before rejoining.
+	evictedRaw, _ := json.Marshal(map[string]state.PeerInfo{
+		"peer-1": {ShortName: "p1", GRPCAddr: "127.0.0.1:41005"},
+	})
+	if err := store.CommitKV(constants.PeersKey, evictedRaw, "membership", 6); err != nil {
+		t.Fatalf("CommitKV evicted: %v", err)
+	}
+	var seenSN string
+	rPeer := &rejoinMockPeer{
+		syncHookPeer: syncHookPeer{
+			mockPeer: mockPeer{agentID: "peer-1"},
+			syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+				return &paxosv1.SyncResponse{AgentId: "peer-1", Keys: map[string]uint64{constants.PeersKey: 6}}, nil
+			},
+			getFn: func(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
+				return &paxosv1.GetKVEntryResponse{Key: constants.PeersKey, Value: evictedRaw, Type: "membership", Version: 6}, nil
+			},
+		},
+		joinFn: func(ctx context.Context, req *paxosv1.JoinClusterRequest) (*paxosv1.JoinClusterResponse, error) {
+			seenSN = req.GetShortName()
+			return &paxosv1.JoinClusterResponse{AgentId: "peer-1", Success: false, Message: "stop"}, nil
+		},
+	}
+	rCell := NewCell("self", store, nil, NewAcceptor("self", nil, store), func(id, addr string) (PeerClient, error) {
+		return rPeer, nil
+	}, "127.0.0.1:41000", "http://127.0.0.1:18080")
+	rCell.SetSelfInfo(state.PeerInfo{ShortName: "bad\x1bname", GRPCAddr: "127.0.0.1:41000", HTTPURL: "http://127.0.0.1:18080"})
+	_ = rCell.CheckAndRejoin(context.Background())
+	if seenSN == "" || seenSN == "bad\x1bname" || seenSN == "PendingName" {
+		t.Fatalf("expected CheckAndRejoin to replace invalid ShortName, got %q", seenSN)
+	}
+}
