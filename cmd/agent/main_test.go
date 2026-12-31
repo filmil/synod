@@ -383,6 +383,20 @@ func TestBootstrapOrResumeMembership(t *testing.T) {
 		if _, err := bootstrapOrResumeMembership(context.Background(), freshID, buildSelfInfo("Fresh", "127.0.0.1:50002", "http://127.0.0.1:8082", freshIdent), badDir, freshStore, freshCell); err == nil {
 			t.Fatalf("expected bootstrapOrResumeMembership to propagate loadTrustedCerts error")
 		}
+
+		// Symlinked cert inside trusted_certs_dir is rejected.
+		symDir := t.TempDir()
+		_ = os.Symlink(filepath.Join(badDir, "a-valid.pem"), filepath.Join(symDir, "sym.pem"))
+		if err := loadTrustedCerts(symDir, agentID, store); err == nil {
+			t.Fatalf("expected loadTrustedCerts to reject symlinked cert file")
+		}
+		// Symlinked state_dir ancestor rejected by validateAgentFlags.
+		realRoot := t.TempDir()
+		linkRoot := filepath.Join(t.TempDir(), "sym-root")
+		_ = os.Symlink(realRoot, linkRoot)
+		if _, err := validateAgentFlags(filepath.Join(linkRoot, "state"), "127.0.0.1:50051", "127.0.0.1:8080", "", "", time.Minute, "", "", ""); err == nil {
+			t.Fatalf("expected validateAgentFlags to reject symlinked state_dir ancestor")
+		}
 	})
 
 	t.Run("ResumePersistedClusterWithoutBlocking", func(t *testing.T) {

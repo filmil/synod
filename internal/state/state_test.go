@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -831,5 +832,56 @@ drainFirst:
 		}
 	case <-time.After(time.Second):
 		t.Fatalf("expected Subscribe event for /sub/a")
+	}
+}
+
+func TestNewStore_RejectsSymlinksAndEnforcesRestrictiveModes(t *testing.T) {
+	root := t.TempDir()
+	realDir := filepath.Join(root, "real")
+	_ = os.Mkdir(realDir, 0o700)
+	linkDir := filepath.Join(root, "link")
+	_ = os.Symlink(realDir, linkDir)
+	if s, err := NewStore(filepath.Join(linkDir, "state")); err == nil {
+		s.Close()
+		t.Fatalf("expected NewStore to reject symlinked grandparent")
+	}
+
+	openDir := filepath.Join(root, "open")
+	_ = os.Mkdir(openDir, 0o777)
+	_ = os.Chmod(openDir, 0o777)
+	if s, err := NewStore(openDir); err == nil {
+		s.Close()
+		t.Fatalf("expected NewStore to reject 0777 non-sticky stateDir")
+	}
+
+	fresh := filepath.Join(root, "fresh")
+	s, err := NewStore(fresh)
+	if err != nil {
+		t.Fatalf("NewStore fresh failed: %v", err)
+	}
+	if err := s.CommitKV("/k", []byte("v"), "data", 1); err != nil {
+		s.Close()
+		t.Fatalf("CommitKV: %v", err)
+	}
+	fiDir, _ := os.Stat(fresh)
+	fiDB, _ := os.Stat(filepath.Join(fresh, "paxos.db"))
+	fiWAL, walErr := os.Stat(filepath.Join(fresh, "paxos.db-wal"))
+	s.Close()
+	if fiDir.Mode().Perm() != 0o700 || fiDB.Mode().Perm() != 0o600 {
+		t.Fatalf("expected dir=0700 db=0600, got dir=%04o db=%04o", fiDir.Mode().Perm(), fiDB.Mode().Perm())
+	}
+	if walErr == nil && fiWAL.Mode().Perm() != 0o600 {
+		t.Fatalf("expected WAL sidecar=0600, got %04o", fiWAL.Mode().Perm())
+	}
+
+	_ = os.Chmod(filepath.Join(fresh, "paxos.db"), 0o666)
+	if s2, err := NewStore(fresh); err == nil {
+		s2.Close()
+		t.Fatalf("expected NewStore to reject 0666 paxos.db")
+	}
+	_ = os.Chmod(filepath.Join(fresh, "paxos.db"), 0o410)
+	if s2, err := NewStore(fresh); err == nil {
+		s2.Close()
+		t.Fatalf("expected NewStore to reject 0410 executable paxos.db")
 	}
 }

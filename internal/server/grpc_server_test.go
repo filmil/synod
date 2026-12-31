@@ -1536,4 +1536,24 @@ func TestPaxosClientPingRejectsMismatchedNonceAndLoadMTLSRejectsBadCerts(t *test
 	if dErr == nil {
 		t.Fatalf("expected live TLS 1.3 VerifyPeerCertificate to reject EmailProtection client cert")
 	}
+
+	// 5. LoadMTLSConfigs rejects symlinked and overly permissive private key files.
+	symKey := dir + "/sym-key.pem"
+	_ = os.Symlink(goodKeyFile, symKey)
+	if _, _, err := LoadMTLSConfigs(goodCertFile, symKey, goodCAFile); err == nil {
+		t.Fatalf("expected LoadMTLSConfigs to reject symlinked private key")
+	}
+	worldKey := dir + "/world-key.pem"
+	rawKey, _ := os.ReadFile(goodKeyFile)
+	_ = os.WriteFile(worldKey, rawKey, 0o600)
+	_ = os.Chmod(worldKey, 0o666)
+	if _, _, err := LoadMTLSConfigs(goodCertFile, worldKey, goodCAFile); err == nil {
+		t.Fatalf("expected LoadMTLSConfigs to reject 0666 private key")
+	}
+	execKey := dir + "/exec-key.pem"
+	_ = os.WriteFile(execKey, rawKey, 0o600)
+	_ = os.Chmod(execKey, 0o410)
+	if _, _, err := LoadMTLSConfigs(goodCertFile, execKey, goodCAFile); err == nil {
+		t.Fatalf("expected LoadMTLSConfigs to reject 0410 executable private key")
+	}
 }

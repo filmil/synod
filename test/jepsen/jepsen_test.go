@@ -3597,3 +3597,79 @@ func TestJepsen_CrossRPCSignatureReplayAndX509ConstraintEnforcement(t *testing.T
 		t.Fatalf("PaxosClient.Ping mismatched nonce code = %v, want Unauthenticated", status.Code(err))
 	}
 }
+
+// TestJepsen_FilesystemSymlinkAndPermissionHardening verifies end to end that
+// state.NewStore, server.LoadMTLSConfigs, and the cmd/agent binary reject
+// symlink ancestors, leaf symlinks, world-writable non-sticky directories, and
+// 0666/0410 sensitive files while creating state dirs/DBs with 0700/0600 modes.
+func TestJepsen_FilesystemSymlinkAndPermissionHardening(t *testing.T) {
+	root := t.TempDir()
+	realGrand := filepath.Join(root, "real-grand")
+	if err := os.Mkdir(realGrand, 0o700); err != nil {
+		t.Fatalf("mkdir real-grand: %v", err)
+	}
+	linkGrand := filepath.Join(root, "link-grand")
+	if err := os.Symlink(realGrand, linkGrand); err != nil {
+		t.Fatalf("symlink link-grand: %v", err)
+	}
+	if s, err := state.NewStore(filepath.Join(linkGrand, "state")); err == nil {
+		s.Close()
+		t.Fatalf("state.NewStore followed symlinked grandparent")
+	}
+
+	openDir := filepath.Join(root, "open-dir")
+	_ = os.Mkdir(openDir, 0o777)
+	_ = os.Chmod(openDir, 0o777)
+	if s, err := state.NewStore(openDir); err == nil {
+		s.Close()
+		t.Fatalf("state.NewStore accepted 0777 non-sticky dir")
+	}
+
+	fresh := filepath.Join(root, "fresh-state")
+	s, err := state.NewStore(fresh)
+	if err != nil {
+		t.Fatalf("state.NewStore fresh: %v", err)
+	}
+	fiDir, _ := os.Stat(fresh)
+	fiDB, _ := os.Stat(filepath.Join(fresh, "paxos.db"))
+	s.Close()
+	if fiDir.Mode().Perm() != 0o700 || fiDB.Mode().Perm() != 0o600 {
+		t.Fatalf("expected dir=0700 db=0600, got dir=%04o db=%04o", fiDir.Mode().Perm(), fiDB.Mode().Perm())
+	}
+
+	mtls := GenerateMTLSBundle(t)
+	keyLink := filepath.Join(root, "key-link.pem")
+	_ = os.Symlink(mtls.KeyFile, keyLink)
+	if _, _, err := server.LoadMTLSConfigs(mtls.CertFile, keyLink, mtls.CAFile); err == nil {
+		t.Fatalf("LoadMTLSConfigs followed symlinked private key")
+	}
+	rawKey, _ := os.ReadFile(mtls.KeyFile)
+	for _, tc := range []struct {
+		name string
+		mode os.FileMode
+	}{
+		{"world_write", 0o666},
+		{"exec_key", 0o410},
+	} {
+		p := filepath.Join(root, tc.name+".key")
+		_ = os.WriteFile(p, rawKey, 0o600)
+		_ = os.Chmod(p, tc.mode)
+		if _, _, err := server.LoadMTLSConfigs(mtls.CertFile, p, mtls.CAFile); err == nil {
+			t.Fatalf("LoadMTLSConfigs accepted %04o key", tc.mode)
+		}
+	}
+
+	// cmd/agent subprocess exits with code 2 on symlinked --state_dir ancestor.
+	agentBin := resolveAgentBinary(t)
+	cmdCtx, cmdCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cmdCancel()
+	cmd := exec.CommandContext(cmdCtx, agentBin, "--state_dir="+filepath.Join(linkGrand, "agent-state"))
+	out, cmdErr := cmd.CombinedOutput()
+	ee, ok := cmdErr.(*exec.ExitError)
+	if !ok || ee.ExitCode() != 2 {
+		t.Fatalf("cmd/agent symlink state_dir err=%v (out=%s), want exit code 2", cmdErr, string(out))
+	}
+	if _, statErr := os.Stat(filepath.Join(realGrand, "agent-state")); !os.IsNotExist(statErr) {
+		t.Fatalf("cmd/agent created state dir through symlink ancestor")
+	}
+}

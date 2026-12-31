@@ -16,6 +16,7 @@ go_library(
 go_test(
     name = "validate_test",
     srcs = [
+        "fs_test.go",
         "network_test.go",
         "x509_test.go",
     ],
