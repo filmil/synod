@@ -530,7 +530,7 @@ func (p *Proposer) resolveSlot(ctx context.Context, key string, qt QuorumType) (
 			return false, nil, nil
 		}
 
-		accepts, acceptRejections, _ := p.sendAcceptWithReachability(ctx, peers, key, proposalID, highestVal, nonce, required, true)
+		accepts, acceptRejections, selfDeferred, _ := p.sendAcceptTracked(ctx, peers, key, proposalID, highestVal, nonce, required, true)
 		highestPromised = 0
 		for _, resp := range accepts {
 			if resp.HighestPromisedId != nil && resp.HighestPromisedId.Number > highestPromised {
@@ -548,7 +548,13 @@ func (p *Proposer) resolveSlot(ctx context.Context, key string, qt QuorumType) (
 			if ctx.Err() != nil {
 				return false, nil, ctx.Err()
 			}
-			if len(acceptRejections) > 0 && len(accepts)+len(acceptRejections) >= required {
+			responded := len(accepts) + len(acceptRejections)
+			if selfDeferred {
+				// Self is a live local voter whose Accept was deferred on a
+				// guarded slot to avoid poisoning acceptor_state.
+				responded++
+			}
+			if len(acceptRejections) > 0 && responded >= required {
 				if attempt < maxResolveSlotAttempts-1 {
 					if err := sleepJitter(attempt); err != nil {
 						return false, nil, err
@@ -767,8 +773,13 @@ func (p *Proposer) sendAccept(ctx context.Context, peers []PeerClient, key strin
 }
 
 func (p *Proposer) sendAcceptWithReachability(ctx context.Context, peers []PeerClient, key string, id *paxosv1.ProposalID, value []byte, nonce string, required int, confirmReachable bool) ([]*paxosv1.AcceptedResponse, []*paxosv1.AcceptedResponse, int) {
+	accepts, rejections, _, errCount := p.sendAcceptTracked(ctx, peers, key, id, value, nonce, required, confirmReachable)
+	return accepts, rejections, errCount
+}
+
+func (p *Proposer) sendAcceptTracked(ctx context.Context, peers []PeerClient, key string, id *paxosv1.ProposalID, value []byte, nonce string, required int, confirmReachable bool) ([]*paxosv1.AcceptedResponse, []*paxosv1.AcceptedResponse, bool, int) {
 	if ctx.Err() != nil {
-		return nil, nil, 0
+		return nil, nil, false, 0
 	}
 	var accepts []*paxosv1.AcceptedResponse
 	var rejections []*paxosv1.AcceptedResponse
@@ -814,17 +825,17 @@ func (p *Proposer) sendAcceptWithReachability(ctx context.Context, peers []PeerC
 		acceptSelf(ctx)
 	}
 	if len(accepts) >= required || len(peers) == 0 {
-		return accepts, rejections, errCount
+		return accepts, rejections, deferSelfAccept && !selfAttempted, errCount
 	}
 	maxPossible := len(accepts) + len(peers)
 	if deferSelfAccept {
 		maxPossible++
 	}
 	if !confirmReachable && maxPossible < required {
-		return accepts, rejections, errCount
+		return accepts, rejections, deferSelfAccept && !selfAttempted, errCount
 	}
 	if confirmReachable && maxPossible+len(rejections) < required {
-		return accepts, rejections, errCount
+		return accepts, rejections, deferSelfAccept && !selfAttempted, errCount
 	}
 
 	// Do not cancel remaining healthy Accept RPCs immediately on reaching quorum;
@@ -875,10 +886,10 @@ func (p *Proposer) sendAcceptWithReachability(ctx context.Context, peers []PeerC
 			case res = <-ch:
 			case <-graceC:
 				drained = true
-				return accepts, rejections, errCount
+				return accepts, rejections, deferSelfAccept && !selfAttempted, errCount
 			case <-rpcCtx.Done():
 				drained = true
-				return accepts, rejections, errCount
+				return accepts, rejections, deferSelfAccept && !selfAttempted, errCount
 			}
 		}
 		if res.err == nil && res.resp != nil {
@@ -903,7 +914,7 @@ func (p *Proposer) sendAcceptWithReachability(ctx context.Context, peers []PeerC
 							}
 						}(left)
 					}
-					return accepts, rejections, errCount
+					return accepts, rejections, deferSelfAccept && !selfAttempted, errCount
 				}
 			} else {
 				rejections = append(rejections, res.resp)
@@ -918,7 +929,7 @@ func (p *Proposer) sendAcceptWithReachability(ctx context.Context, peers []PeerC
 		if remPossible < required {
 			if !confirmReachable || len(rejections) == 0 {
 				drained = true
-				return accepts, rejections, errCount
+				return accepts, rejections, deferSelfAccept && !selfAttempted, errCount
 			}
 			responded := len(accepts) + len(rejections)
 			maxReachable := responded + remaining - 1
@@ -927,7 +938,7 @@ func (p *Proposer) sendAcceptWithReachability(ctx context.Context, peers []PeerC
 			}
 			if responded >= required || maxReachable < required {
 				drained = true
-				return accepts, rejections, errCount
+				return accepts, rejections, deferSelfAccept && !selfAttempted, errCount
 			}
 			if graceTimer == nil && remaining > 1 {
 				graceTimer = time.NewTimer(contentionReachGraceTimeout)
@@ -936,5 +947,5 @@ func (p *Proposer) sendAcceptWithReachability(ctx context.Context, peers []PeerC
 		}
 	}
 	drained = true
-	return accepts, rejections, errCount
+	return accepts, rejections, deferSelfAccept && !selfAttempted, errCount
 }
