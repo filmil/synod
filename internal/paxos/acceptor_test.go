@@ -249,8 +249,17 @@ func TestAcceptor_BallotZeroNilAndMalformedInputBounds(t *testing.T) {
 	if err != nil || a0.GetAccepted() {
 		t.Fatalf("Accept(ballot=0) = (%+v, %v), want Accepted=false, nil", a0, err)
 	}
-	if _, _, _, err := store.GetAcceptorState("/zero/slot@1"); err != nil {
-		t.Fatalf("GetAcceptorState: %v", err)
+	if gotP, gotA, gotV, err := store.GetAcceptorState("/zero/slot@1"); err != nil || gotP != nil || gotA != nil || len(gotV) != 0 {
+		t.Fatalf("expected ballot-0 Prepare/Accept to persist no state, got p=%+v a=%+v v=%q err=%v", gotP, gotA, gotV, err)
+	}
+
+	// Nil-left-operand helpers must not panic on either nil or non-nil right operands.
+	five := &paxosv1.ProposalID{Number: 5, AgentId: "other"}
+	if isGreater(nil, nil) || isGreater(nil, five) {
+		t.Fatalf("expected isGreater(nil, *) to be false")
+	}
+	if !isGreaterEqual(nil, nil) || isGreaterEqual(nil, five) {
+		t.Fatalf("expected isGreaterEqual(nil, nil)=true and isGreaterEqual(nil, non-nil)=false")
 	}
 
 	// Stale ballot Accept and equivocating Accept must never invoke a.validator.
