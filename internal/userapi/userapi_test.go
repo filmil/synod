@@ -2280,12 +2280,13 @@ func TestUserAPI_OpportunisticQuorumAllFallsBackImmediatelyOnOfflinePeer(t *test
 	if elapsed >= 1200*time.Millisecond {
 		t.Fatalf("expected ReleaseLock to fall back without 1500ms QuorumAll retry spin, took %v", elapsed)
 	}
-	// Expect at most 6 Prepares on lockPath@2: 2 readLockValue ReadRepairs, 1 QuorumAll
-	// ReadRepair+ProposeSlot, and 1 QuorumMajority ReadRepair+ProposeSlot.
+	// Expect at most 5 Prepares on lockPath@2: 2 readLockValue ReadRepairs,
+	// 1 QuorumAll ProposeSlot (no upfront ReadRepair in compareAndWriteOnce),
+	// and 1 QuorumMajority ReadRepair+ProposeSlot.
 	prepMu.Lock()
 	relSlotPreps := preparesBySlot[lockPath+"@2"]
 	prepMu.Unlock()
-	if relSlotPreps > 6 {
+	if relSlotPreps > 5 {
 		t.Fatalf("expected single-shot QuorumAll attempt without retry spin on %s@2, got %d prepares", lockPath, relSlotPreps)
 	}
 	if val, _, _, del, _ := store.GetKVEntry(lockPath); !del || len(val) != 0 {
@@ -2327,4 +2328,182 @@ func TestUserAPI_OpportunisticQuorumAllFallsBackImmediatelyOnOfflinePeer(t *test
 	if val, _, _, _, _ := store.GetKVEntry(rbOuter); len(val) != 0 {
 		t.Fatalf("expected rolled-back outer lock %s cleared, got %q", rbOuter, val)
 	}
+}
+
+func TestUserAPI_CompareAndWriteOnce_ResolveSlotAndLockNormalization(t *testing.T) {
+	t.Run("resolve-slot-won-true", func(t *testing.T) {
+		api, store, cleanup := setupTest(t)
+		defer cleanup()
+
+		healthy := &mockPeer{agentID: "peer-1"}
+		var offlineAccepts atomic.Int32
+		offline := &mockPeer{
+			agentID: "peer-2",
+			err:     errors.New("transient failure"),
+			prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+				// Succeed in Phase 1 so ProposeSlot reaches Phase 2 and becomes uncertain.
+				return &paxosv1.PromiseResponse{AgentId: "peer-2", Promised: true, HighestPromisedId: req.ProposalId}, nil
+			},
+			acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+				offlineAccepts.Add(1)
+				return nil, errors.New("lost phase 2")
+			},
+		}
+		_ = store.AddMember("peer-1", state.PeerInfo{ShortName: "P1", GRPCAddr: "127.0.0.1:44201"})
+		_ = store.AddMember("peer-2", state.PeerInfo{ShortName: "P2", GRPCAddr: "127.0.0.1:44202"})
+		api.cell.SetPeers([]paxos.PeerClient{healthy, offline})
+
+		resp, err := api.compareAndWriteOnce(context.Background(), "/once/won", nil, []byte("mine"), paxos.QuorumAll, false)
+		if err != nil || !resp.GetSuccess() || resp.GetVersion() != 1 {
+			t.Fatalf("expected ResolveSlot(QuorumMajority) to report win, got resp=%+v err=%v", resp, err)
+		}
+		// 1 Accept from ProposeSlot(QuorumAll) + 1 fan-out Accept from ResolveSlot(QuorumMajority).
+		if got := offlineAccepts.Load(); got < 1 || got > 2 {
+			t.Fatalf("expected 1-2 Phase 2 Accept attempts on offline peer, got %d", got)
+		}
+	})
+
+	t.Run("resolve-slot-won-false-no-extra-sync", func(t *testing.T) {
+		api, store, cleanup := setupTest(t)
+		defer cleanup()
+
+		var syncCalls atomic.Int32
+		stolenVal := append([]byte("\x00synod-slot-v1:other-op\x00"), []byte("stolen")...)
+		healthy := &mockPeer{
+			agentID: "peer-1",
+			syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+				syncCalls.Add(1)
+				return &paxosv1.SyncResponse{AgentId: "peer-1"}, nil
+			},
+			prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+				if req.Key == "/once/lose@1" && req.ProposalId.Number >= 2 {
+					return &paxosv1.PromiseResponse{
+						AgentId:              "peer-1",
+						Promised:             true,
+						HighestPromisedId:    &paxosv1.ProposalID{Number: req.ProposalId.Number, AgentId: "other"},
+						HighestAcceptedId:    &paxosv1.ProposalID{Number: req.ProposalId.Number, AgentId: "other"},
+						HighestAcceptedValue: stolenVal,
+					}, nil
+				}
+				return &paxosv1.PromiseResponse{AgentId: "peer-1", Promised: true, HighestPromisedId: req.ProposalId}, nil
+			},
+		}
+		offline := &mockPeer{
+			agentID: "peer-2",
+			err:     errors.New("transient failure"),
+			prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+				if req.ProposalId.Number >= 2 {
+					return nil, errors.New("offline during resolve")
+				}
+				return &paxosv1.PromiseResponse{AgentId: "peer-2", Promised: true, HighestPromisedId: req.ProposalId}, nil
+			},
+			acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+				return nil, errors.New("lost phase 2")
+			},
+		}
+		_ = store.AddMember("peer-1", state.PeerInfo{ShortName: "P1", GRPCAddr: "127.0.0.1:44203"})
+		_ = store.AddMember("peer-2", state.PeerInfo{ShortName: "P2", GRPCAddr: "127.0.0.1:44204"})
+		api.cell.SetPeers([]paxos.PeerClient{healthy, offline})
+
+		resp, err := api.compareAndWriteOnce(context.Background(), "/once/lose", nil, []byte("mine"), paxos.QuorumAll, false)
+		if err != nil || resp.GetSuccess() || !strings.Contains(resp.GetMessage(), "old value mismatch") {
+			t.Fatalf("expected ResolveSlot loss to report old value mismatch, got resp=%+v err=%v", resp, err)
+		}
+		if got := syncCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 redundant SyncKeysQuorum calls after ResolveSlot loss, got %d", got)
+		}
+	})
+
+	t.Run("resolve-slot-error-and-canceled-ctx", func(t *testing.T) {
+		api, store, cleanup := setupTest(t)
+		defer cleanup()
+
+		var healthyPrepares atomic.Int32
+		healthy := &mockPeer{
+			agentID: "peer-1",
+			prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+				if healthyPrepares.Add(1) >= 2 {
+					return nil, errors.New("peer-1 died during resolve")
+				}
+				return &paxosv1.PromiseResponse{AgentId: "peer-1", Promised: true, HighestPromisedId: req.ProposalId}, nil
+			},
+		}
+		offline := &mockPeer{
+			agentID: "peer-2",
+			err:     errors.New("offline"),
+			prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+				if req.ProposalId.Number >= 2 {
+					return nil, errors.New("offline during resolve")
+				}
+				return &paxosv1.PromiseResponse{AgentId: "peer-2", Promised: true, HighestPromisedId: req.ProposalId}, nil
+			},
+			acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+				return nil, errors.New("lost phase 2")
+			},
+		}
+		_ = store.AddMember("peer-1", state.PeerInfo{ShortName: "P1", GRPCAddr: "127.0.0.1:44205"})
+		_ = store.AddMember("peer-2", state.PeerInfo{ShortName: "P2", GRPCAddr: "127.0.0.1:44206"})
+		api.cell.SetPeers([]paxos.PeerClient{healthy, offline})
+
+		resp, err := api.compareAndWriteOnce(context.Background(), "/once/rerr", nil, []byte("mine"), paxos.QuorumAll, false)
+		if err != nil || resp.GetSuccess() || !strings.Contains(resp.GetMessage(), "Phase 1") {
+			t.Fatalf("expected ResolveSlot failure surfaced, got resp=%+v err=%v", resp, err)
+		}
+
+		// Canceled context exits before calling ResolveSlot.
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		before := healthyPrepares.Load()
+		cResp, cErr := api.compareAndWriteOnce(canceledCtx, "/once/canceled", nil, []byte("mine"), paxos.QuorumAll, false)
+		if cErr != nil || cResp.GetSuccess() || !strings.Contains(cResp.GetMessage(), context.Canceled.Error()) {
+			t.Fatalf("expected canceled ctx to fail cleanly, got resp=%+v err=%v", cResp, cErr)
+		}
+		if healthyPrepares.Load() != before {
+			t.Fatalf("expected canceled ctx to skip ResolveSlot/Prepare")
+		}
+	})
+
+	t.Run("lock-normalization-and-mismatch-checks-before-sync", func(t *testing.T) {
+		api, store, cleanup := setupTest(t)
+		defer cleanup()
+
+		foreignRaw, _ := json.Marshal(LockData{AgentID: "other-agent", ExpiresAt: time.Now().Add(time.Minute).UnixNano()})
+		_ = store.CommitKV("/norm/_lockable", foreignRaw, "data", 1)
+		_ = store.CommitKV("/norm/_lockable/item", []byte("cur"), "data", 1)
+
+		var syncCalls atomic.Int32
+		peer := &mockPeer{
+			agentID: "peer-1",
+			syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+				syncCalls.Add(1)
+				return &paxosv1.SyncResponse{AgentId: "peer-1"}, nil
+			},
+			kvEntries: map[string]*paxosv1.GetKVEntryResponse{
+				"/norm/_lockable": {Key: "/norm/_lockable", Value: foreignRaw, Type: "data", Version: 1},
+			},
+		}
+		api.cell.SetPeers([]paxos.PeerClient{peer})
+		api.cell.SetLockChecker(func(ctx context.Context, key string) error {
+			return api.CheckLocks(ctx, key)
+		})
+
+		// Matching oldValue: Cell.ProposeSlot returns ErrWriteRefusedByLockPolicy,
+		// normalized to "lock check failed: ...".
+		matchResp, err := api.compareAndWriteOnce(context.Background(), "/norm/_lockable/item", []byte("cur"), []byte("new"), paxos.QuorumMajority, false)
+		if err != nil || matchResp.GetSuccess() || !strings.Contains(matchResp.GetMessage(), "lock check failed") || !strings.Contains(matchResp.GetMessage(), paxos.ErrWriteRefusedByLockPolicy.Error()) {
+			t.Fatalf("expected normalized lock check error on matching path, got resp=%+v err=%v", matchResp, err)
+		}
+
+		// Mismatched oldValue: CheckLocks must run BEFORE SyncKeysQuorum/ReadRepair.
+		beforeSync := syncCalls.Load()
+		misResp, err := api.compareAndWriteOnce(context.Background(), "/norm/_lockable/item", []byte("stale"), []byte("new"), paxos.QuorumMajority, false)
+		if err != nil || misResp.GetSuccess() || !strings.Contains(misResp.GetMessage(), "lock check failed") {
+			t.Fatalf("expected lock check error on mismatch branch, got resp=%+v err=%v", misResp, err)
+		}
+		// Only CheckLocks's readLockValue should sync (1 Sync on /norm/_lockable),
+		// never an extra SyncKeysQuorum on /norm/_lockable/item.
+		if got := syncCalls.Load() - beforeSync; got > 1 {
+			t.Fatalf("expected CheckLocks to reject before mismatch SyncKeysQuorum, got %d sync calls", got)
+		}
+	})
 }
