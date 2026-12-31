@@ -4536,6 +4536,7 @@ func TestJepsen_ConcurrentHotRegisterLockReleaseAndCellTeardownClean(t *testing.
 
 	churnCtx, stopChurn := context.WithCancel(context.Background())
 	var churnWG sync.WaitGroup
+	var hotWrites atomic.Int64
 	defer func() {
 		stopChurn()
 		churnWG.Wait()
@@ -4559,6 +4560,7 @@ func TestJepsen_ConcurrentHotRegisterLockReleaseAndCellTeardownClean(t *testing.
 				cancel()
 				if err == nil && resp.GetSuccess() {
 					prev[slot] = val
+					hotWrites.Add(1)
 				}
 				time.Sleep(15 * time.Millisecond)
 			}
@@ -4568,9 +4570,10 @@ func TestJepsen_ConcurrentHotRegisterLockReleaseAndCellTeardownClean(t *testing.
 	// Let hot-key churn populate multiple unrelated versions across the cell.
 	time.Sleep(250 * time.Millisecond)
 
+	// Issue lock/release operations on untouched node 2 (not driving hot churn).
 	lockPath := "/jepsen/w32/_lockable/sub/_lockable"
 	acqCtx, acqCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	acqResp, err := c.UserClient[0].AcquireLock(acqCtx, &paxosv1.AcquireLockRequest{
+	acqResp, err := c.UserClient[2].AcquireLock(acqCtx, &paxosv1.AcquireLockRequest{
 		KeyPath:    lockPath,
 		DurationMs: 20_000,
 	})
@@ -4585,7 +4588,7 @@ func TestJepsen_ConcurrentHotRegisterLockReleaseAndCellTeardownClean(t *testing.
 	c.Mesh.Isolate(4, ModeCutRST)
 	relStart := time.Now()
 	relCtx, relCancel := context.WithTimeout(context.Background(), 12*time.Second)
-	relResp, err := c.UserClient[0].ReleaseLock(relCtx, &paxosv1.ReleaseLockRequest{KeyPath: lockPath})
+	relResp, err := c.UserClient[2].ReleaseLock(relCtx, &paxosv1.ReleaseLockRequest{KeyPath: lockPath})
 	relElapsed := time.Since(relStart)
 	relCancel()
 	if err != nil || !relResp.GetSuccess() {
@@ -4596,7 +4599,7 @@ func TestJepsen_ConcurrentHotRegisterLockReleaseAndCellTeardownClean(t *testing.
 	}
 	for _, lp := range []string{"/jepsen/w32/_lockable", lockPath} {
 		rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		rResp, rErr := c.UserClient[0].Read(rCtx, &paxosv1.ReadRequest{
+		rResp, rErr := c.UserClient[2].Read(rCtx, &paxosv1.ReadRequest{
 			Key: lp, Quorum: paxosv1.ReadQuorum_READ_QUORUM_MAJORITY,
 		})
 		rCancel()
@@ -4608,7 +4611,7 @@ func TestJepsen_ConcurrentHotRegisterLockReleaseAndCellTeardownClean(t *testing.
 	// Re-acquire and test mixed ModeCutRST + ModeBlackhole minority peers.
 	c.Mesh.HealAll()
 	acq2Ctx, acq2Cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	acq2Resp, err := c.UserClient[0].AcquireLock(acq2Ctx, &paxosv1.AcquireLockRequest{
+	acq2Resp, err := c.UserClient[2].AcquireLock(acq2Ctx, &paxosv1.AcquireLockRequest{
 		KeyPath:    lockPath,
 		DurationMs: 20_000,
 	})
@@ -4620,15 +4623,18 @@ func TestJepsen_ConcurrentHotRegisterLockReleaseAndCellTeardownClean(t *testing.
 	c.Mesh.Isolate(4, ModeCutRST)
 	rel2Start := time.Now()
 	rel2Ctx, rel2Cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	rel2Resp, err := c.UserClient[0].ReleaseLock(rel2Ctx, &paxosv1.ReleaseLockRequest{KeyPath: lockPath})
+	rel2Resp, err := c.UserClient[2].ReleaseLock(rel2Ctx, &paxosv1.ReleaseLockRequest{KeyPath: lockPath})
 	rel2Elapsed := time.Since(rel2Start)
 	rel2Cancel()
 	if err != nil || !rel2Resp.GetSuccess() {
 		t.Fatalf("ReleaseLock under mixed minority fault failed: resp=%+v err=%v (took %v)", rel2Resp, err, rel2Elapsed)
 	}
+	if rel2Elapsed >= 12*time.Second {
+		t.Fatalf("expected bounded ReleaseLock fallback under mixed minority fault, took %v", rel2Elapsed)
+	}
 	for _, lp := range []string{"/jepsen/w32/_lockable", lockPath} {
 		rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		rResp, rErr := c.UserClient[0].Read(rCtx, &paxosv1.ReadRequest{
+		rResp, rErr := c.UserClient[2].Read(rCtx, &paxosv1.ReadRequest{
 			Key: lp, Quorum: paxosv1.ReadQuorum_READ_QUORUM_MAJORITY,
 		})
 		rCancel()
@@ -4639,6 +4645,9 @@ func TestJepsen_ConcurrentHotRegisterLockReleaseAndCellTeardownClean(t *testing.
 
 	stopChurn()
 	churnWG.Wait()
+	if hotWrites.Load() == 0 {
+		t.Fatalf("expected concurrent hot-key churn workers to commit at least one write")
+	}
 	c.Mesh.HealAll()
 
 	oldNode1 := c.Nodes[1]
@@ -4649,7 +4658,7 @@ func TestJepsen_ConcurrentHotRegisterLockReleaseAndCellTeardownClean(t *testing.
 
 	finalCtx, finalCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer finalCancel()
-	wResp, err := c.UserClient[0].CompareAndWrite(finalCtx, &paxosv1.CompareAndWriteRequest{
+	wResp, err := c.UserClient[2].CompareAndWrite(finalCtx, &paxosv1.CompareAndWriteRequest{
 		Key:      "/jepsen/w32/final",
 		NewValue: []byte("converged"),
 		Quorum:   paxosv1.WriteQuorum_WRITE_QUORUM_MAJORITY,
@@ -4657,18 +4666,27 @@ func TestJepsen_ConcurrentHotRegisterLockReleaseAndCellTeardownClean(t *testing.
 	if err != nil || !wResp.GetSuccess() {
 		t.Fatalf("final write failed: resp=%+v err=%v", wResp, err)
 	}
+	// Verify client RPCs against restarted node 1 succeed.
+	n1Read, n1Err := c.UserClient[1].Read(finalCtx, &paxosv1.ReadRequest{
+		Key: "/jepsen/w32/final", Quorum: paxosv1.ReadQuorum_READ_QUORUM_MAJORITY,
+	})
+	if n1Err != nil || string(n1Read.GetValue()) != "converged" {
+		t.Fatalf("restarted node 1 failed to read converged value: resp=%+v err=%v", n1Read, n1Err)
+	}
 	deadline := time.Now().Add(10 * time.Second)
 	for i, n := range c.Nodes {
 		for {
 			sCtx, sCancel := context.WithTimeout(context.Background(), 3*time.Second)
-			sErr := n.Cell.SyncKeyQuorum(sCtx, "/jepsen/w32/final", paxos.QuorumMajority)
+			sErr := n.Cell.SyncKeysQuorum(sCtx, paxos.QuorumMajority, "/jepsen/w32/final", "/jepsen/w32/_lockable", lockPath)
 			sCancel()
 			val, _, _, _, _ := n.Store.GetKVEntry("/jepsen/w32/final")
-			if sErr == nil && string(val) == "converged" {
+			outerVal, _, _, _, _ := n.Store.GetKVEntry("/jepsen/w32/_lockable")
+			innerVal, _, _, _, _ := n.Store.GetKVEntry(lockPath)
+			if sErr == nil && string(val) == "converged" && len(outerVal) == 0 && len(innerVal) == 0 {
 				break
 			}
 			if time.Now().After(deadline) {
-				t.Fatalf("node %d failed to converge on /jepsen/w32/final: val=%q err=%v", i, val, sErr)
+				t.Fatalf("node %d failed to converge: final=%q outer=%q inner=%q err=%v", i, val, outerVal, innerVal, sErr)
 			}
 			time.Sleep(100 * time.Millisecond)
 		}

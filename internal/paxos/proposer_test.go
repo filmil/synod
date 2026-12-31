@@ -1537,8 +1537,12 @@ func TestProposer_DeferredAcceptSelfGetsFreshRoundBudget(t *testing.T) {
 	slowAcceptPeer := &hookPeer{
 		mockPeer: mockPeer{agentID: "p1"},
 		acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
-			time.Sleep(1350 * time.Millisecond)
-			return &paxosv1.AcceptedResponse{AgentId: "p1", Accepted: true, HighestPromisedId: req.ProposalId}, nil
+			select {
+			case <-time.After(1250 * time.Millisecond):
+				return &paxosv1.AcceptedResponse{AgentId: "p1", Accepted: true, HighestPromisedId: req.ProposalId}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 		},
 	}
 	offlinePeer := &hookPeer{
@@ -1548,7 +1552,7 @@ func TestProposer_DeferredAcceptSelfGetsFreshRoundBudget(t *testing.T) {
 		},
 	}
 	p := NewProposer("self", nil, []PeerClient{slowAcceptPeer, offlinePeer}, acceptor)
-	// Caller context has ample budget (5s); remote rpcCtx only has ~150ms left
+	// Caller context has ample budget (5s); remote rpcCtx only has ~250ms left
 	// when p1 accepts, so deferred acceptSelf must receive a fresh 1500ms budget.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -1570,14 +1574,26 @@ func TestProposer_DeferredAcceptSelfGetsFreshRoundBudget(t *testing.T) {
 		t.Fatalf("expected deferred acceptSelf deadline >=1s, got %v", rem)
 	}
 
-	// When caller ctx itself is tight (1450ms), deferred acceptSelf must still
-	// inherit caller ctx cancellation and fail closed.
+	// When caller ctx itself is tight (550ms with 400ms peer delay and 300ms
+	// validator), deferred acceptSelf must be entered with ~150ms left, inherit
+	// caller ctx cancellation, and fail closed without accepting locally.
 	observedRem.Store(0)
-	tightCtx, tightCancel := context.WithTimeout(context.Background(), 1450*time.Millisecond)
+	tightPeer := &hookPeer{
+		mockPeer: mockPeer{agentID: "p1"},
+		acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+			select {
+			case <-time.After(400 * time.Millisecond):
+				return &paxosv1.AcceptedResponse{AgentId: "p1", Accepted: true, HighestPromisedId: req.ProposalId}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+	}
+	tightCtx, tightCancel := context.WithTimeout(context.Background(), 550*time.Millisecond)
 	defer tightCancel()
 	accepts2, _, _, _ := p.sendAcceptTracked(
 		tightCtx,
-		[]PeerClient{slowAcceptPeer, offlinePeer},
+		[]PeerClient{tightPeer, offlinePeer},
 		"/res/_lockable@2",
 		&paxosv1.ProposalID{Number: 2, AgentId: "self"},
 		wrapAuthorSlotValue("fresh", "self", "op-2", []byte("{}")),
@@ -1585,9 +1601,13 @@ func TestProposer_DeferredAcceptSelfGetsFreshRoundBudget(t *testing.T) {
 		2,
 		false,
 	)
+	rem2 := time.Duration(observedRem.Load())
+	if rem2 <= 0 || rem2 > 250*time.Millisecond {
+		t.Fatalf("expected tight caller ctx to reach deferred acceptSelf with (0, 250ms], got %v", rem2)
+	}
 	if len(accepts2) >= 2 {
 		t.Fatalf("expected tight caller ctx to fail closed on deferred acceptSelf, got accepts=%d rem=%v",
-			len(accepts2), time.Duration(observedRem.Load()))
+			len(accepts2), rem2)
 	}
 	if _, aID, _, err := store.GetAcceptorState("/res/_lockable@2"); err != nil || aID != nil {
 		t.Fatalf("expected local acceptor_state /res/_lockable@2 unaccepted on tight caller ctx, got aID=%+v err=%v", aID, err)

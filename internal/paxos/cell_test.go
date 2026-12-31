@@ -3223,4 +3223,54 @@ func TestCell_SyncKeysQuorum_ValidationDedupOrderingAndIsolation(t *testing.T) {
 	if len(fullOrder) != 3 || fullOrder[0] != constants.PeersKey {
 		t.Fatalf("expected full SyncQuorum to fetch %s first across 3 keys, got %v", constants.PeersKey, fullOrder)
 	}
+
+	// Reversed caller order ["/target/k", PeersKey] is preserved.
+	store3, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore3: %v", err)
+	}
+	defer store3.Close()
+	cell3 := NewCell("self", store3, nil, NewAcceptor("self", nil, store3), nil, "127.0.0.1:43020", "")
+	cell3.SetPeers([]PeerClient{peer})
+	mu.Lock()
+	fetchedOrder = nil
+	mu.Unlock()
+	if err := cell3.SyncKeysQuorum(context.Background(), QuorumMajority, "/target/k", constants.PeersKey); err != nil {
+		t.Fatalf("SyncKeysQuorum reversed order failed: %v", err)
+	}
+	mu.Lock()
+	revOrder := append([]string(nil), fetchedOrder...)
+	mu.Unlock()
+	if len(revOrder) != 2 || revOrder[0] != "/target/k" || revOrder[1] != constants.PeersKey {
+		t.Fatalf("expected reversed order [/target/k %s], got %v", constants.PeersKey, revOrder)
+	}
+
+	// 3-node cluster (QuorumMajority=2 != QuorumAll=3): 1 offline peer passes
+	// QuorumMajority and fails QuorumAll.
+	offline := &syncHookPeer{
+		mockPeer: mockPeer{agentID: "peer-2"},
+		syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+			return nil, errors.New("offline")
+		},
+	}
+	cell3.SetPeers([]PeerClient{peer, offline})
+	if err := cell3.SyncKeysQuorum(context.Background(), QuorumMajority, "/target/k"); err != nil {
+		t.Fatalf("expected 3-node QuorumMajority with 1 offline peer to succeed, got %v", err)
+	}
+	if err := cell3.SyncKeysQuorum(context.Background(), QuorumAll, "/target/k"); err == nil {
+		t.Fatalf("expected 3-node QuorumAll with 1 offline peer to fail")
+	}
+
+	// HasLockChecker checks nil receiver, unset, and set states.
+	var nilCell *Cell
+	if nilCell.HasLockChecker() {
+		t.Fatalf("expected nil Cell.HasLockChecker() = false")
+	}
+	if cell3.HasLockChecker() {
+		t.Fatalf("expected unset Cell.HasLockChecker() = false")
+	}
+	cell3.SetLockChecker(func(ctx context.Context, key string) error { return nil })
+	if !cell3.HasLockChecker() {
+		t.Fatalf("expected configured Cell.HasLockChecker() = true")
+	}
 }
