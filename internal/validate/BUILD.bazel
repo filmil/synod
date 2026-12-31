@@ -22,6 +22,7 @@ go_test(
     srcs = [
         "fs_test.go",
         "json_test.go",
+        "lockpath_test.go",
         "network_test.go",
         "text_test.go",
         "time_test.go",
