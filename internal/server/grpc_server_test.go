@@ -1430,34 +1430,110 @@ func TestPaxosClientPingRejectsMismatchedNonceAndLoadMTLSRejectsBadCerts(t *test
 	if _, err := cli.Ping(ctx, &paxosv1.PingRequest{AgentId: "caller", Nonce: "expected-nonce"}); status.Code(err) != codes.Unauthenticated {
 		t.Fatalf("mismatched PingResponse nonce code = %v, want Unauthenticated", status.Code(err))
 	}
+	if _, err := cli.Ping(ctx, nil); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("nil PingRequest code = %v, want InvalidArgument", status.Code(err))
+	}
+	if _, err := cli.Ping(ctx, &paxosv1.PingRequest{AgentId: "caller", Nonce: ""}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("empty-nonce PingRequest code = %v, want InvalidArgument", status.Code(err))
+	}
 
-	// LoadMTLSConfigs rejects CA/leaf with excessive 365d TTL or extra KeyUsage.
+	// Separate LoadMTLSConfigs checks for CA, leaf, key curve, multi-cert leaf, and live VerifyPeerCertificate.
 	dir := t.TempDir()
+	now := time.Now()
 	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	caTmpl := &x509.Certificate{
+	goodCATmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "ca"},
-		NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(365 * 24 * time.Hour),
+		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(24 * time.Hour),
 		KeyUsage: x509.KeyUsageCertSign, BasicConstraintsValid: true, IsCA: true,
 	}
-	caDER, _ := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
-	caCert, _ := x509.ParseCertificate(caDER)
+	goodCADER, _ := x509.CreateCertificate(rand.Reader, goodCATmpl, goodCATmpl, &caKey.PublicKey, caKey)
+	goodCA, _ := x509.ParseCertificate(goodCADER)
+	goodCAFile := dir + "/good-ca.pem"
+	_ = os.WriteFile(goodCAFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: goodCADER}), 0o600)
+
+	badCATmpl := *goodCATmpl
+	badCATmpl.NotAfter = now.Add(365 * 24 * time.Hour)
+	badCADER, _ := x509.CreateCertificate(rand.Reader, &badCATmpl, &badCATmpl, &caKey.PublicKey, caKey)
+	badCAFile := dir + "/bad-ca.pem"
+	_ = os.WriteFile(badCAFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: badCADER}), 0o600)
+
 	leafKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	leafTmpl := &x509.Certificate{
+	goodLeafTmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "leaf"},
-		NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour),
-		KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
+		KeyUsage:    x509.KeyUsageDigitalSignature,
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
 		IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
 	}
-	leafDER, _ := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
-	keyDER, _ := x509.MarshalECPrivateKey(leafKey)
-	caFile := dir + "/ca.pem"
-	certFile := dir + "/cert.pem"
-	keyFile := dir + "/key.pem"
-	_ = os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o600)
-	_ = os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}), 0o600)
-	_ = os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600)
-	if _, _, err := LoadMTLSConfigs(certFile, keyFile, caFile); err == nil {
-		t.Fatalf("expected LoadMTLSConfigs to reject 365d CA and extra-KeyUsage leaf")
+	goodLeafDER, _ := x509.CreateCertificate(rand.Reader, goodLeafTmpl, goodCA, &leafKey.PublicKey, caKey)
+	goodLeafPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: goodLeafDER})
+	leafKeyDER, _ := x509.MarshalECPrivateKey(leafKey)
+	goodCertFile := dir + "/good-cert.pem"
+	goodKeyFile := dir + "/good-key.pem"
+	_ = os.WriteFile(goodCertFile, goodLeafPEM, 0o600)
+	_ = os.WriteFile(goodKeyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: leafKeyDER}), 0o600)
+
+	// 1. Bad CA TTL rejected.
+	if _, _, err := LoadMTLSConfigs(goodCertFile, goodKeyFile, badCAFile); err == nil {
+		t.Fatalf("expected LoadMTLSConfigs to reject 365d CA")
+	}
+	// 2. Valid CA + extra-KeyUsage leaf rejected.
+	badLeafTmpl := *goodLeafTmpl
+	badLeafTmpl.KeyUsage = x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment
+	badLeafDER, _ := x509.CreateCertificate(rand.Reader, &badLeafTmpl, goodCA, &leafKey.PublicKey, caKey)
+	badLeafFile := dir + "/bad-leaf.pem"
+	_ = os.WriteFile(badLeafFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: badLeafDER}), 0o600)
+	if _, _, err := LoadMTLSConfigs(badLeafFile, goodKeyFile, goodCAFile); err == nil {
+		t.Fatalf("expected LoadMTLSConfigs to reject extra-KeyUsage leaf")
+	}
+	// 3. Multi-cert leaf PEM rejected with clear count message (no %!w(<nil>)).
+	multiLeafFile := dir + "/multi-leaf.pem"
+	_ = os.WriteFile(multiLeafFile, append(append([]byte(nil), goodLeafPEM...), goodLeafPEM...), 0o600)
+	if _, _, err := LoadMTLSConfigs(multiLeafFile, goodKeyFile, goodCAFile); err == nil || strings.Contains(err.Error(), "%!w(<nil>)") {
+		t.Fatalf("expected clear multi-cert leaf error, got %v", err)
+	}
+	// 4. Live TLS 1.3 handshake rejects CA-signed EmailProtection client cert via VerifyPeerCertificate.
+	srvTLS, _, err := LoadMTLSConfigs(goodCertFile, goodKeyFile, goodCAFile)
+	if err != nil {
+		t.Fatalf("LoadMTLSConfigs valid failed: %v", err)
+	}
+	emailTmpl := *goodLeafTmpl
+	emailTmpl.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageEmailProtection}
+	emailDER, _ := x509.CreateCertificate(rand.Reader, &emailTmpl, goodCA, &leafKey.PublicKey, caKey)
+	pool := x509.NewCertPool()
+	pool.AddCert(goodCA)
+	badClientTLS := &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{{Certificate: [][]byte{emailDER}, PrivateKey: leafKey}},
+		RootCAs:      pool,
+		ServerName:   "127.0.0.1",
+	}
+	tlsLis, err := tls.Listen("tcp", "127.0.0.1:0", srvTLS)
+	if err != nil {
+		t.Fatalf("tls.Listen: %v", err)
+	}
+	defer tlsLis.Close()
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		conn, aErr := tlsLis.Accept()
+		if aErr != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.(*tls.Conn).Handshake()
+	}()
+	dialer := &net.Dialer{Timeout: 2 * time.Second}
+	cConn, dErr := tls.DialWithDialer(dialer, "tcp", tlsLis.Addr().String(), badClientTLS)
+	if dErr == nil {
+		// In TLS 1.3 the server sends its post-handshake alert on the first Read.
+		buf := make([]byte, 1)
+		_ = cConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, dErr = cConn.Read(buf)
+		_ = cConn.Close()
+	}
+	<-srvDone
+	if dErr == nil {
+		t.Fatalf("expected live TLS 1.3 VerifyPeerCertificate to reject EmailProtection client cert")
 	}
 }

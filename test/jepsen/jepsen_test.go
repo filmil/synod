@@ -34,6 +34,7 @@ import (
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 )
@@ -3489,9 +3490,10 @@ func (s *staleNoncePingServer) Ping(ctx context.Context, req *paxosv1.PingReques
 	return resp, nil
 }
 
-// TestJepsen_CrossRPCSignatureReplayAndX509ConstraintEnforcement verifies that
-// protobuf signatures cannot be replayed across RPC types, invalid X.509 certs
-// are rejected, and PingResponse nonces are enforced end to end.
+// TestJepsen_CrossRPCSignatureReplayAndX509ConstraintEnforcement verifies end
+// to end against live TLS 1.3 mTLS cluster nodes that protobuf signatures
+// cannot be replayed across RPC types, invalid X.509 certs are rejected with
+// zero state mutation, and PingResponse nonces are enforced.
 func TestJepsen_CrossRPCSignatureReplayAndX509ConstraintEnforcement(t *testing.T) {
 	c := NewJepsenCluster(t, ClusterOptions{
 		NumNodes:     3,
@@ -3501,22 +3503,30 @@ func TestJepsen_CrossRPCSignatureReplayAndX509ConstraintEnforcement(t *testing.T
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	// Cross-message-type replay must be rejected by VerifyAuthenticatedSender.
+	rawConn, err := grpc.NewClient(c.Nodes[0].RealGRPCAddr, grpc.WithTransportCredentials(credentials.NewTLS(c.mtls.ClientTLS)))
+	if err != nil {
+		t.Fatalf("dial node 0 over mTLS: %v", err)
+	}
+	defer rawConn.Close()
+	pCli := paxosv1.NewPaxosServiceClient(rawConn)
+	uCli := paxosv1.NewUserServiceClient(rawConn)
+
+	// Cross-message-type replay sent over mTLS to live node 0 must fail Unauthenticated.
 	epReq := &paxosv1.GetPeerEndpointsRequest{AgentId: c.Nodes[1].ID}
 	c.Nodes[1].Ident.Authenticate(epReq)
 	replayedSync := &paxosv1.SyncRequest{AgentId: c.Nodes[1].ID, Auth: epReq.Auth}
-	if verified, _, _, err := identity.VerifyAuthenticatedSender(replayedSync); err == nil || verified {
-		t.Fatalf("cross-RPC replay GetPeerEndpointsRequest -> SyncRequest accepted")
+	if _, err := pCli.Sync(ctx, replayedSync); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("live Sync cross-RPC replay code = %v, want Unauthenticated", status.Code(err))
 	}
 
-	jcResp := &paxosv1.JoinClusterResponse{AgentId: c.Nodes[0].ID, Success: true}
-	c.Nodes[0].Ident.Authenticate(jcResp)
-	replayedAcc := &paxosv1.AcceptedResponse{AgentId: c.Nodes[0].ID, Accepted: true, Auth: jcResp.Auth}
-	if verified, _, _, err := identity.VerifyAuthenticatedSender(replayedAcc); err == nil || verified {
-		t.Fatalf("cross-RPC replay JoinClusterResponse -> AcceptedResponse accepted")
+	readPfx := &paxosv1.ReadPrefixRequest{Prefix: "/jepsen/"}
+	c.Nodes[1].Ident.Authenticate(readPfx)
+	replayedRead := &paxosv1.ReadRequest{Key: "/jepsen/", Auth: readPfx.Auth}
+	if _, err := uCli.Read(ctx, replayedRead); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("live Read cross-RPC replay code = %v, want Unauthenticated", status.Code(err))
 	}
 
-	// Expired, EmailProtection, extra KeyUsage, and unknown critical OID certs fail.
+	// Expired, EmailProtection, extra KeyUsage, and unknown critical OID certs sent to live node 0 fail.
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatalf("GenerateKey: %v", err)
@@ -3553,11 +3563,19 @@ func TestJepsen_CrossRPCSignatureReplayAndX509ConstraintEnforcement(t *testing.T
 		}
 		cert, _ := x509.ParseCertificate(der)
 		id := &identity.Identity{Certificate: cert, PrivateKey: priv}
-		req := &paxosv1.PingRequest{AgentId: id.AgentID(), Nonce: "n"}
-		id.Authenticate(req)
-		if verified, _, _, err := identity.VerifyAuthenticatedSender(req); err == nil || verified {
-			t.Fatalf("VerifyAuthenticatedSender accepted %s cert", tc.name)
+		prepReq := &paxosv1.PrepareRequest{
+			AgentId:    id.AgentID(),
+			ProposalId: &paxosv1.ProposalID{Number: 1, AgentId: id.AgentID()},
+			Key:        "/jepsen/x509-bad@1",
+			Nonce:      "n",
 		}
+		id.Authenticate(prepReq)
+		if _, err := pCli.Prepare(ctx, prepReq); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("live Prepare with %s cert code = %v, want Unauthenticated", tc.name, status.Code(err))
+		}
+	}
+	if pID, aID, _, _ := c.Nodes[0].Store.GetAcceptorState("/jepsen/x509-bad@1"); pID != nil || aID != nil {
+		t.Fatalf("invalid-cert Prepare mutated acceptor_state: p=%+v a=%+v", pID, aID)
 	}
 
 	// Mismatched PingResponse nonce is rejected by PaxosClient.Ping.

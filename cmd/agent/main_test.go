@@ -349,13 +349,39 @@ func TestBootstrapOrResumeMembership(t *testing.T) {
 			t.Fatalf("expected VotingMemberCount=1 after fresh bootstrap with trusted non-self cert, got %d", got)
 		}
 
-		// Invalid trusted cert must fail closed at startup.
+		// Invalid trusted cert must fail closed atomically without adding earlier valid certs.
 		badDir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(badDir, "bad.pem"), []byte("not-a-cert"), 0o600); err != nil {
+		goodKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		goodTmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(100), Subject: pkix.Name{CommonName: "valid-first"},
+			NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+			KeyUsage: x509.KeyUsageDigitalSignature,
+		}
+		goodDER, _ := x509.CreateCertificate(rand.Reader, goodTmpl, goodTmpl, &goodKey.PublicKey, goodKey)
+		if err := os.WriteFile(filepath.Join(badDir, "a-valid.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: goodDER}), 0o600); err != nil {
+			t.Fatalf("write valid cert: %v", err)
+		}
+		badTmpl := *goodTmpl
+		badTmpl.NotAfter = time.Now().Add(365 * 24 * time.Hour)
+		badDER, _ := x509.CreateCertificate(rand.Reader, &badTmpl, &badTmpl, &goodKey.PublicKey, goodKey)
+		if err := os.WriteFile(filepath.Join(badDir, "z-bad.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: badDER}), 0o600); err != nil {
 			t.Fatalf("write bad cert: %v", err)
 		}
+		beforeMembers, _ := store.GetMembers()
 		if err := loadTrustedCerts(badDir, agentID, store); err == nil {
-			t.Fatalf("expected loadTrustedCerts to fail closed on invalid cert")
+			t.Fatalf("expected loadTrustedCerts to fail closed on 365d PEM cert")
+		}
+		afterMembers, _ := store.GetMembers()
+		if len(afterMembers) != len(beforeMembers) {
+			t.Fatalf("expected loadTrustedCerts to stay atomic on error: before=%d after=%d", len(beforeMembers), len(afterMembers))
+		}
+		freshStore, _ := state.NewStore(t.TempDir())
+		defer freshStore.Close()
+		freshID, _, _ := freshStore.InitializeAgentID("")
+		freshIdent, _ := freshStore.GetIdentity("")
+		freshCell := paxos.NewCell(freshID, freshStore, freshIdent, paxos.NewAcceptor(freshID, freshIdent, freshStore), nil, "127.0.0.1:50002", "http://127.0.0.1:8082")
+		if _, err := bootstrapOrResumeMembership(context.Background(), freshID, buildSelfInfo("Fresh", "127.0.0.1:50002", "http://127.0.0.1:8082", freshIdent), badDir, freshStore, freshCell); err == nil {
+			t.Fatalf("expected bootstrapOrResumeMembership to propagate loadTrustedCerts error")
 		}
 	})
 

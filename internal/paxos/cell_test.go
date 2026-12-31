@@ -5,9 +5,15 @@ package paxos
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -16,6 +22,7 @@ import (
 
 	"github.com/filmil/synod/internal/backoff"
 	"github.com/filmil/synod/internal/constants"
+	"github.com/filmil/synod/internal/identity"
 	"github.com/filmil/synod/internal/state"
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
 )
@@ -2235,5 +2242,56 @@ func TestCell_EndpointValidationAndSyncMissingEndpoints(t *testing.T) {
 	members, _ = store.GetMembers()
 	if _, ok := members["unknown-peer"]; ok {
 		t.Fatalf("syncMissingEndpoints unexpectedly added unknown-peer")
+	}
+
+	// Peer certificate canonicalization (PEM->DER), ID binding, and static expiry independence.
+	idA, err := identity.Generate("cert-a")
+	if err != nil {
+		t.Fatalf("identity.Generate: %v", err)
+	}
+	idB, err := identity.Generate("cert-b")
+	if err != nil {
+		t.Fatalf("identity.Generate: %v", err)
+	}
+	pemA := identity.MarshalCertificate(idA.Certificate)
+	if err := cell.ProposeMembership(context.Background(), idA.AgentID(), state.PeerInfo{
+		ShortName: "cert-a", GRPCAddr: "127.0.0.1:50021", Certificate: pemA,
+	}); err != nil {
+		t.Fatalf("ProposeMembership with valid PEM cert failed: %v", err)
+	}
+	members, _ = store.GetMembers()
+	if !bytes.Equal(members[idA.AgentID()].Certificate, idA.Certificate.Raw) {
+		t.Fatalf("expected ProposeMembership to canonicalize PEM cert to DER")
+	}
+	if err := cell.ProposeMembership(context.Background(), idA.AgentID(), state.PeerInfo{
+		ShortName: "cert-a", GRPCAddr: "127.0.0.1:50021", Certificate: idB.Certificate.Raw,
+	}); err == nil {
+		t.Fatalf("expected ProposeMembership to reject mismatched certificate agent_id")
+	}
+	pemMap, _ := json.Marshal(map[string]state.PeerInfo{
+		idA.AgentID(): {ShortName: "cert-a", GRPCAddr: "127.0.0.1:50021", Certificate: pemA},
+	})
+	if err := cell.validateMembershipAccept(context.Background(), "self", pemMap); err == nil {
+		t.Fatalf("expected validateMembershipAccept to reject non-canonical PEM certificate bytes")
+	}
+	priv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	expTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(77), Subject: pkix.Name{CommonName: "exp-peer"},
+		NotBefore: time.Now().Add(-2 * time.Hour), NotAfter: time.Now().Add(-time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature,
+	}
+	expDER, _ := x509.CreateCertificate(rand.Reader, expTmpl, expTmpl, &priv.PublicKey, priv)
+	expCert, _ := x509.ParseCertificate(expDER)
+	expID := (&identity.Identity{Certificate: expCert}).AgentID()
+	expMembers, _ := store.GetMembers()
+	expMembers[expID] = state.PeerInfo{ShortName: "exp-peer", GRPCAddr: "127.0.0.1:50022", Certificate: expDER}
+	expMap, _ := json.Marshal(expMembers)
+	if err := cell.validateMembershipAccept(context.Background(), "self", expMap); err != nil {
+		t.Fatalf("expected static validateMembershipAccept to tolerate already-expired cert across replays, got %v", err)
+	}
+	if err := cell.ProposeMembership(context.Background(), expID, state.PeerInfo{
+		ShortName: "exp-peer", GRPCAddr: "127.0.0.1:50022", Certificate: expDER,
+	}); err == nil {
+		t.Fatalf("expected ProposeMembership to reject newly proposed expired cert")
 	}
 }
