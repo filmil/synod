@@ -1461,7 +1461,7 @@ func TestProposer_GuardedPrepareUsesCommittedElectorateSize(t *testing.T) {
 				mockPeer: mockPeer{agentID: "p3-slow"},
 				prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
 					select {
-					case <-time.After(100 * time.Millisecond):
+					case <-time.After(40 * time.Millisecond):
 						p3Returned.Store(true)
 						return &paxosv1.PromiseResponse{AgentId: "p3-slow", Promised: true, HighestPromisedId: req.ProposalId}, nil
 					case <-ctx.Done():
@@ -1471,12 +1471,40 @@ func TestProposer_GuardedPrepareUsesCommittedElectorateSize(t *testing.T) {
 			}
 			peers := []PeerClient{emptyFast("p1"), orphanPeer, slowEmpty}
 			p.SetElectorate(peers, 5)
-			proms, _, _ := p.sendPrepareForElectorate(context.Background(), peers, slotKey, &paxosv1.ProposalID{Number: 10, AgentId: "self"}, "n-el", 3, 5, false)
+			proms, _, _ := p.sendPrepareWithReachability(context.Background(), peers, slotKey, &paxosv1.ProposalID{Number: 10, AgentId: "self"}, "n-el", 3, false)
 			if len(proms) != 4 || !p3Returned.Load() {
 				t.Fatalf("expected guarded Prepare to wait for 4th voter under 5-node electorate, got proms=%d p3Returned=%v", len(proms), p3Returned.Load())
 			}
 			if !hasUnchosenCertificate(proms, 5) {
 				t.Fatalf("expected 5-node Quorum Unchosen Certificate after 4th empty promise")
+			}
+
+			// If the 4th voter times out before replying, only 3 promises exist (2 empty),
+			// which must NOT form a 5-node Quorum Unchosen Certificate.
+			timeoutPeer := &hookPeer{
+				mockPeer: mockPeer{agentID: "p3-timeout"},
+				prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				},
+			}
+			tPeers := []PeerClient{emptyFast("p1"), orphanPeer, timeoutPeer}
+			p.SetElectorate(tPeers, 5)
+			tProms, _, _ := p.sendPrepareWithReachability(context.Background(), tPeers, slotKey, &paxosv1.ProposalID{Number: 11, AgentId: "self"}, "n-to", 3, false)
+			if len(tProms) != 3 || hasUnchosenCertificate(tProms, 5) {
+				t.Fatalf("expected 4th-voter timeout to leave 3 promises without unchosen certificate, got len=%d", len(tProms))
+			}
+
+			// With selfExcluded=true and electorateSize=5, 4 connected peers still use
+			// electorate total 5 (not 4).
+			p.setSelfExcluded(true)
+			exPeers := []PeerClient{emptyFast("p1"), emptyFast("p2"), orphanPeer, slowEmpty}
+			p.SetElectorate(exPeers, 5)
+			p3Returned.Store(false)
+			exProms, _, _ := p.sendPrepareWithReachability(context.Background(), exPeers, slotKey, &paxosv1.ProposalID{Number: 12, AgentId: "self"}, "n-ex", 3, false)
+			p.setSelfExcluded(false)
+			if len(exProms) != 4 || !p3Returned.Load() || !hasUnchosenCertificate(exProms, 5) {
+				t.Fatalf("expected selfExcluded guarded Prepare to poll 4th peer under total=5, got proms=%d p3Returned=%v", len(exProms), p3Returned.Load())
 			}
 		})
 	}

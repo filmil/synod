@@ -4218,6 +4218,9 @@ func TestJepsen_PartialElectorateUnchosenCertAndBallotZeroFencing(t *testing.T) 
 	// ZOMBIE orphan on N2 at /jepsen/w30/_lockable/k@1.
 	key := "/jepsen/w30/_lockable/k"
 	slotKey := key + "@1"
+	// Encode using the internal v2 "fresh" slot envelope format (wrapAuthorSlotValue
+	// is unexported in internal/paxos). If this format drifted, ReadRepair would
+	// commit ZOMBIE unconditionally as an unknown legacy payload and fail below.
 	zombieRaw := []byte("\x00synod-slot-v1:\x01v2:fresh\x01" + c.Nodes[2].ID + "\x01op-z\x00ZOMBIE")
 	if err := c.Nodes[2].Store.SetAcceptedValue(slotKey, &paxosv1.ProposalID{Number: 1, AgentId: c.Nodes[2].ID}, zombieRaw); err != nil {
 		t.Fatalf("seed zombie orphan on N2: %v", err)
@@ -4233,7 +4236,10 @@ func TestJepsen_PartialElectorateUnchosenCertAndBallotZeroFencing(t *testing.T) 
 	n4 := partialPeers[c.Nodes[4].ID]
 	n4.GRPCAddr = ""
 	partialPeers[c.Nodes[4].ID] = n4
-	partialJSON, _ := json.Marshal(partialPeers)
+	partialJSON, err := json.Marshal(partialPeers)
+	if err != nil {
+		t.Fatalf("marshal partial peers: %v", err)
+	}
 	if err := c.Nodes[0].Store.CommitKV(constants.PeersKey, partialJSON, "membership", peersVer+1); err != nil {
 		t.Fatalf("commit partial peers on N0: %v", err)
 	}
@@ -4253,11 +4259,11 @@ func TestJepsen_PartialElectorateUnchosenCertAndBallotZeroFencing(t *testing.T) 
 	if _, err := n0.Cell.ReadRepair(ctx, key, paxos.QuorumMajority); err != nil {
 		t.Fatalf("ReadRepair on partial-electorate N0 failed: %v", err)
 	}
-	if got, _, ver, _, _ := n0.Store.GetKVEntry(key); ver != 0 || string(got) == "ZOMBIE" {
-		t.Fatalf("partial-electorate guarded Prepare adopted unchosen ZOMBIE orphan: ver=%d got=%q", ver, got)
+	if got, _, ver, _, gErr := n0.Store.GetKVEntry(key); gErr != nil || ver != 0 || string(got) == "ZOMBIE" {
+		t.Fatalf("partial-electorate guarded Prepare adopted unchosen ZOMBIE orphan or failed read: ver=%d got=%q err=%v", ver, got, gErr)
 	}
 
-	// Restore mesh for Part (b) wire probes and linearizability check.
+	// Restore mesh for Part (b) wire probes and post-probe write/read sanity check.
 	c.Mesh.HealAll()
 	pCli, err := server.NewPaxosClient(c.Nodes[1].ID, c.Nodes[1].RealGRPCAddr)
 	if err != nil {
@@ -4269,38 +4275,52 @@ func TestJepsen_PartialElectorateUnchosenCertAndBallotZeroFencing(t *testing.T) 
 	if err := c.Nodes[1].Store.SetPromisedID("/jepsen/w30-nil@1", &paxosv1.ProposalID{Number: 5, AgentId: c.Nodes[2].ID}); err != nil {
 		t.Fatalf("SetPromisedID: %v", err)
 	}
-	nilPrep := &paxosv1.PrepareRequest{AgentId: c.Nodes[2].ID, Key: "/jepsen/w30-nil@1", Nonce: "w30-nil"}
+	nilPrep := &paxosv1.PrepareRequest{AgentId: c.Nodes[2].ID, Key: "/jepsen/w30-nil@1", Nonce: "w30-nil-p"}
 	c.Nodes[2].Ident.Authenticate(nilPrep)
-	if _, err := pCli.Prepare(ctx, nilPrep); err == nil {
-		t.Fatalf("expected wire Prepare(ProposalId=nil) to be rejected")
+	if _, err := pCli.Prepare(ctx, nilPrep); err == nil || status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("expected wire Prepare(ProposalId=nil) Unauthenticated rejection, got %v", err)
+	}
+	nilAcc := &paxosv1.AcceptRequest{AgentId: c.Nodes[2].ID, Key: "/jepsen/w30-nil@1", Value: []byte("nil"), Nonce: "w30-nil-a"}
+	c.Nodes[2].Ident.Authenticate(nilAcc)
+	if _, err := pCli.Accept(ctx, nilAcc); err == nil || status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("expected wire Accept(ProposalId=nil) Unauthenticated rejection, got %v", err)
 	}
 
 	zeroPrep := &paxosv1.PrepareRequest{
 		AgentId: c.Nodes[2].ID, Key: "/jepsen/w30-zero@1",
-		ProposalId: &paxosv1.ProposalID{Number: 0, AgentId: c.Nodes[2].ID}, Nonce: "w30-z",
+		ProposalId: &paxosv1.ProposalID{Number: 0, AgentId: c.Nodes[2].ID}, Nonce: "w30-zp",
 	}
 	c.Nodes[2].Ident.Authenticate(zeroPrep)
-	if resp, err := pCli.Prepare(ctx, zeroPrep); err == nil && resp.GetPromised() {
-		t.Fatalf("wire Prepare(Number=0) unexpectedly promised: %+v", resp)
+	if resp, err := pCli.Prepare(ctx, zeroPrep); err != nil || resp.GetPromised() {
+		t.Fatalf("wire Prepare(Number=0) = (%+v, %v), want Promised=false, nil", resp, err)
 	}
 
 	zeroAcc := &paxosv1.AcceptRequest{
 		AgentId: c.Nodes[2].ID, Key: "/jepsen/w30-zero@1",
 		ProposalId: &paxosv1.ProposalID{Number: 0, AgentId: c.Nodes[2].ID},
-		Value:      []byte("evil"), Nonce: "w30-z",
+		Value:      []byte("evil"), Nonce: "w30-za",
 	}
 	c.Nodes[2].Ident.Authenticate(zeroAcc)
-	if resp, err := pCli.Accept(ctx, zeroAcc); err == nil && resp.GetAccepted() {
-		t.Fatalf("wire Accept(Number=0) unexpectedly accepted: %+v", resp)
+	if resp, err := pCli.Accept(ctx, zeroAcc); err != nil || resp.GetAccepted() {
+		t.Fatalf("wire Accept(Number=0) = (%+v, %v), want Accepted=false, nil", resp, err)
 	}
 
 	overflowPrep := &paxosv1.PrepareRequest{
 		AgentId: c.Nodes[2].ID, Key: "/jepsen/w30-ovf@1",
-		ProposalId: &paxosv1.ProposalID{Number: uint64(math.MaxInt64) + 1, AgentId: c.Nodes[2].ID}, Nonce: "w30-ovf",
+		ProposalId: &paxosv1.ProposalID{Number: uint64(math.MaxInt64) + 1, AgentId: c.Nodes[2].ID}, Nonce: "w30-ovf-p",
 	}
 	c.Nodes[2].Ident.Authenticate(overflowPrep)
-	if _, err := pCli.Prepare(ctx, overflowPrep); err == nil {
-		t.Fatalf("expected wire Prepare(Number>MaxInt64) to be rejected")
+	if _, err := pCli.Prepare(ctx, overflowPrep); err == nil || !strings.Contains(err.Error(), "exceeds int64 range") {
+		t.Fatalf("expected wire Prepare(Number>MaxInt64) int64 range rejection, got %v", err)
+	}
+	overflowAcc := &paxosv1.AcceptRequest{
+		AgentId: c.Nodes[2].ID, Key: "/jepsen/w30-ovf@1",
+		ProposalId: &paxosv1.ProposalID{Number: uint64(math.MaxInt64) + 1, AgentId: c.Nodes[2].ID},
+		Value:      []byte("ovf"), Nonce: "w30-ovf-a",
+	}
+	c.Nodes[2].Ident.Authenticate(overflowAcc)
+	if _, err := pCli.Accept(ctx, overflowAcc); err == nil || !strings.Contains(err.Error(), "exceeds int64 range") {
+		t.Fatalf("expected wire Accept(Number>MaxInt64) int64 range rejection, got %v", err)
 	}
 
 	staleAcc := &paxosv1.AcceptRequest{
@@ -4311,6 +4331,16 @@ func TestJepsen_PartialElectorateUnchosenCertAndBallotZeroFencing(t *testing.T) 
 	c.Nodes[2].Ident.Authenticate(staleAcc)
 	if resp, err := pCli.Accept(ctx, staleAcc); err != nil || resp.GetAccepted() {
 		t.Fatalf("wire Accept(stale ballot) unexpectedly accepted: (%+v, %v)", resp, err)
+	}
+
+	// Verify none of the adversarial probes mutated acceptor_state.
+	for _, untouched := range []string{"/jepsen/w30-zero@1", "/jepsen/w30-ovf@1"} {
+		if gotP, gotA, gotV, err := c.Nodes[1].Store.GetAcceptorState(untouched); err != nil || gotP != nil || gotA != nil || len(gotV) != 0 {
+			t.Fatalf("probe mutated %s: p=%+v a=%+v v=%q err=%v", untouched, gotP, gotA, gotV, err)
+		}
+	}
+	if gotP, gotA, gotV, err := c.Nodes[1].Store.GetAcceptorState("/jepsen/w30-nil@1"); err != nil || gotP == nil || gotP.GetNumber() != 5 || gotA != nil || len(gotV) != 0 {
+		t.Fatalf("probe mutated /jepsen/w30-nil@1: p=%+v a=%+v v=%q err=%v", gotP, gotA, gotV, err)
 	}
 
 	// Normal CAS + READ_QUORUM_MAJORITY remain healthy after adversarial probes.
