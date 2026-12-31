@@ -992,22 +992,49 @@ func TestParsePeersMapAndStoreValidation(t *testing.T) {
 		t.Fatalf("expected valid canonical DER peers map to pass: %v", err)
 	}
 	sybilAndCertCases := []struct {
-		name string
-		raw  string
+		name    string
+		raw     string
+		wantErr string
 	}{
-		{"sybil_grpc_ipv4_mapped", `{"a":{"grpc_addr":"127.0.0.1:5000"},"b":{"grpc_addr":"[::ffff:127.0.0.1]:5000"}}`},
-		{"sybil_grpc_localhost_alias", `{"a":{"grpc_addr":"127.0.0.1:5000"},"b":{"grpc_addr":"localhost:5000"}}`},
-		{"sybil_http_alias", `{"a":{"http_url":"http://127.0.0.1:8080"},"b":{"http_url":"http://localhost:8080"}}`},
-		{"non_canonical_grpc", `{"a":{"grpc_addr":"[::ffff:127.0.0.1]:5000"}}`},
-		{"non_canonical_http", `{"a":{"http_url":"HTTP://127.0.0.1:8080"}}`},
-		{"pem_cert_rejected", fmt.Sprintf(`{%q:{"certificate":%q}}`, idA, pemB64)},
-		{"trailing_der_cert_rejected", fmt.Sprintf(`{%q:{"certificate":%q}}`, idA, trailingB64)},
-		{"cert_id_mismatch", fmt.Sprintf(`{"other-id":{"certificate":%q}}`, derB64)},
+		{"sybil_grpc_dual_stack_loopback", `{"a":{"grpc_addr":"127.0.0.1:5000"},"b":{"grpc_addr":"[::1]:5000"}}`, "duplicate"},
+		{"sybil_grpc_localhost_alias", `{"a":{"grpc_addr":"127.0.0.1:5000"},"b":{"grpc_addr":"localhost:5000"}}`, "duplicate"},
+		{"sybil_grpc_exact_duplicate", `{"a":{"grpc_addr":"127.0.0.1:5000"},"b":{"grpc_addr":"127.0.0.1:5000"}}`, "duplicate"},
+		{"sybil_http_alias", `{"a":{"http_url":"http://127.0.0.1:8080"},"b":{"http_url":"http://localhost:8080"}}`, "duplicate"},
+		{"non_canonical_grpc", `{"a":{"grpc_addr":"[::ffff:127.0.0.1]:5000"}}`, "non-canonical"},
+		{"non_canonical_http", `{"a":{"http_url":"HTTP://127.0.0.1:8080"}}`, "non-canonical"},
+		{"pem_cert_rejected", fmt.Sprintf(`{%q:{"certificate":%q}}`, idA, pemB64), "canonical DER"},
+		{"trailing_der_cert_rejected", fmt.Sprintf(`{%q:{"certificate":%q}}`, idA, trailingB64), "canonical DER"},
+		{"cert_id_mismatch", fmt.Sprintf(`{"other-id":{"certificate":%q}}`, derB64), "does not match"},
 	}
 	for _, tc := range sybilAndCertCases {
-		if _, err := ParsePeersMap([]byte(tc.raw)); err == nil {
-			t.Errorf("ParsePeersMap(%s) unexpectedly succeeded", tc.name)
+		if _, err := ParsePeersMap([]byte(tc.raw)); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			t.Errorf("ParsePeersMap(%s) = %v, want error containing %q", tc.name, err, tc.wantErr)
 		}
+	}
+
+	// CommitKVAndSeedAcceptor commits atomically, no-ops cleanly on stale/dup
+	// versions without touching acceptor_state, and rolls back on invalid payloads.
+	committed, err := s.CommitKVAndSeedAcceptor("/atomic/k", []byte("v2"), "data", 2, "/atomic/k@2", &paxosv1.ProposalID{Number: 0, AgentId: "p1"}, []byte("slot-v2"))
+	if err != nil || !committed {
+		t.Fatalf("CommitKVAndSeedAcceptor(new v2) = (%v, %v), want (true, nil)", committed, err)
+	}
+	if _, aID, aVal, gErr := s.GetAcceptorState("/atomic/k@2"); gErr != nil || aID == nil || aID.Number != 0 || string(aVal) != "slot-v2" {
+		t.Fatalf("expected seeded acceptor_state /atomic/k@2, got aID=%+v val=%q err=%v", aID, aVal, gErr)
+	}
+	// Stale/equal version returns (false, nil) without overwriting acceptor_state.
+	committed, err = s.CommitKVAndSeedAcceptor("/atomic/k", []byte("stale"), "data", 2, "/atomic/k@2", &paxosv1.ProposalID{Number: 5, AgentId: "p2"}, []byte("clobber"))
+	if err != nil || committed {
+		t.Fatalf("CommitKVAndSeedAcceptor(dup v2) = (%v, %v), want (false, nil)", committed, err)
+	}
+	if _, aID, aVal, gErr := s.GetAcceptorState("/atomic/k@2"); gErr != nil || aID == nil || aID.Number != 0 || string(aVal) != "slot-v2" {
+		t.Fatalf("stale CommitKVAndSeedAcceptor clobbered acceptor_state: aID=%+v val=%q err=%v", aID, aVal, gErr)
+	}
+	// Invalid payload fails before writing kv_store or acceptor_state.
+	if committed, err := s.CommitKVAndSeedAcceptor(constants.PeersKey, []byte("{bad"), "membership", 99, constants.PeersKey+"@99", &paxosv1.ProposalID{Number: 0, AgentId: "p1"}, []byte("{bad")); err == nil || committed {
+		t.Fatalf("expected invalid CommitKVAndSeedAcceptor to fail, got (%v, %v)", committed, err)
+	}
+	if pID, aID, aVal, gErr := s.GetAcceptorState(constants.PeersKey + "@99"); gErr != nil || pID != nil || aID != nil || len(aVal) != 0 {
+		t.Fatalf("invalid CommitKVAndSeedAcceptor mutated acceptor_state: p=%+v a=%+v v=%q err=%v", pID, aID, aVal, gErr)
 	}
 
 	// CommitKV enforces version >= 1 and strict valType binding.
