@@ -5,6 +5,7 @@ package paxos
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -1507,5 +1508,88 @@ func TestProposer_GuardedPrepareUsesCommittedElectorateSize(t *testing.T) {
 				t.Fatalf("expected selfExcluded guarded Prepare to poll 4th peer under total=5, got proms=%d p3Returned=%v", len(exProms), p3Returned.Load())
 			}
 		})
+	}
+}
+
+func TestProposer_DeferredAcceptSelfGetsFreshRoundBudget(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	acceptor := NewAcceptor("self", nil, store)
+	var observedRem atomic.Int64
+	acceptor.SetValidator(func(ctx context.Context, req *paxosv1.AcceptRequest) error {
+		dl, ok := ctx.Deadline()
+		if !ok {
+			return fmt.Errorf("missing deadline on deferred acceptSelf ctx")
+		}
+		observedRem.Store(int64(time.Until(dl)))
+		select {
+		case <-time.After(250 * time.Millisecond):
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+
+	slowAcceptPeer := &hookPeer{
+		mockPeer: mockPeer{agentID: "p1"},
+		acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+			time.Sleep(1350 * time.Millisecond)
+			return &paxosv1.AcceptedResponse{AgentId: "p1", Accepted: true, HighestPromisedId: req.ProposalId}, nil
+		},
+	}
+	offlinePeer := &hookPeer{
+		mockPeer: mockPeer{agentID: "p2"},
+		acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+			return nil, errors.New("offline")
+		},
+	}
+	p := NewProposer("self", nil, []PeerClient{slowAcceptPeer, offlinePeer}, acceptor)
+	// Caller context has ample budget (5s); remote rpcCtx only has ~150ms left
+	// when p1 accepts, so deferred acceptSelf must receive a fresh 1500ms budget.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	accepts, _, selfDeferred, _ := p.sendAcceptTracked(
+		ctx,
+		[]PeerClient{slowAcceptPeer, offlinePeer},
+		"/res/_lockable@1",
+		&paxosv1.ProposalID{Number: 1, AgentId: "self"},
+		wrapAuthorSlotValue("fresh", "self", "op-1", []byte("{}")),
+		"n-fresh",
+		2,
+		false,
+	)
+	if len(accepts) != 2 || selfDeferred {
+		t.Fatalf("expected deferred acceptSelf to succeed with fresh round budget, got accepts=%d selfDeferred=%v rem=%v",
+			len(accepts), selfDeferred, time.Duration(observedRem.Load()))
+	}
+	if rem := time.Duration(observedRem.Load()); rem < time.Second {
+		t.Fatalf("expected deferred acceptSelf deadline >=1s, got %v", rem)
+	}
+
+	// When caller ctx itself is tight (1450ms), deferred acceptSelf must still
+	// inherit caller ctx cancellation and fail closed.
+	observedRem.Store(0)
+	tightCtx, tightCancel := context.WithTimeout(context.Background(), 1450*time.Millisecond)
+	defer tightCancel()
+	accepts2, _, _, _ := p.sendAcceptTracked(
+		tightCtx,
+		[]PeerClient{slowAcceptPeer, offlinePeer},
+		"/res/_lockable@2",
+		&paxosv1.ProposalID{Number: 2, AgentId: "self"},
+		wrapAuthorSlotValue("fresh", "self", "op-2", []byte("{}")),
+		"n-tight",
+		2,
+		false,
+	)
+	if len(accepts2) >= 2 {
+		t.Fatalf("expected tight caller ctx to fail closed on deferred acceptSelf, got accepts=%d rem=%v",
+			len(accepts2), time.Duration(observedRem.Load()))
+	}
+	if _, aID, _, err := store.GetAcceptorState("/res/_lockable@2"); err != nil || aID != nil {
+		t.Fatalf("expected local acceptor_state /res/_lockable@2 unaccepted on tight caller ctx, got aID=%+v err=%v", aID, err)
 	}
 }
