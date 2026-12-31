@@ -458,6 +458,13 @@ func (c *Cell) pingNode(ctx context.Context, id string, info state.PeerInfo) err
 			return err
 		}
 		tempClient = true
+		c.mu.Lock()
+		closed := c.closed
+		c.mu.Unlock()
+		if closed {
+			_ = client.Close()
+			return fmt.Errorf("cell is closed")
+		}
 	}
 	if tempClient {
 		defer client.Close()
@@ -550,7 +557,7 @@ func (c *Cell) CheckAndRejoin(ctx context.Context) error {
 		return err
 	}
 	c.mu.Lock()
-	if c.shuttingDown {
+	if c.shuttingDown || c.closed {
 		c.mu.Unlock()
 		return nil
 	}
@@ -679,6 +686,13 @@ func (c *Cell) CheckAndRejoin(ctx context.Context) error {
 				continue
 			}
 			tempClient = true
+			c.mu.Lock()
+			closed := c.closed
+			c.mu.Unlock()
+			if closed {
+				_ = client.Close()
+				return nil
+			}
 		}
 
 		joined := false
@@ -871,8 +885,12 @@ func (c *Cell) ensurePeers(ctx context.Context) error {
 		c.refreshPeers(ctx)
 	}
 	c.mu.Lock()
+	closed := c.closed
 	unknown := c.electorateUnknown
 	c.mu.Unlock()
+	if closed {
+		return fmt.Errorf("cell is closed")
+	}
 	if unknown {
 		return fmt.Errorf("committed electorate state is unavailable")
 	}
@@ -883,13 +901,16 @@ func (c *Cell) ensurePeers(ctx context.Context) error {
 // is configured and peers were not fixed via SetPeers) and atomically returns a
 // snapshot of connected peers, the voting electorate size used for quorum
 // checks, whether this node is counted as a voting member, and any error if the
-// committed electorate state could not be loaded (fail closed).
+// cell is closed or committed electorate state could not be loaded (fail closed).
 func (c *Cell) ActivePeersSnapshot(ctx context.Context) ([]PeerClient, int, bool, error) {
 	if err := c.ensurePeers(ctx); err != nil {
 		return nil, 0, false, err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closed {
+		return nil, 0, false, fmt.Errorf("cell is closed")
+	}
 	peers := make([]PeerClient, 0, len(c.peers))
 	for _, p := range c.peers {
 		peers = append(peers, p)
@@ -1686,9 +1707,15 @@ func (c *Cell) refreshPeers(ctx context.Context) {
 }
 
 // Close shuts down c permanently, clears cached peer clients and the proposer's
-// connected peer list, and closes every cached PeerClient outside c.mu. It is
-// nil-safe and idempotent; subsequent refreshPeers, ensurePeers, pingNode,
-// CheckAndRejoin, and SetPeers calls neither dial nor retain peers.
+// connected peer list, and closes every cached PeerClient outside both
+// c.refreshMu and c.mu. It marks c.closed and c.shuttingDown under c.mu first
+// so concurrent callers stop dialing immediately, then acquires c.refreshMu
+// only while snapshotting and draining c.peers (blocking concurrent Close and
+// refreshPeers calls until the snapshot completes, then releasing c.refreshMu
+// before invoking PeerClient.Close). It is nil-safe and idempotent; subsequent
+// refreshPeers, ensurePeers, ActivePeersSnapshot, pingNode, CheckAndRejoin, and
+// SetPeers calls return closed errors or no-op, and any in-flight peerFactory
+// dial in pingNode or CheckAndRejoin is immediately closed without issuing RPCs.
 //
 // Returns the joined errors from closing cached PeerClients, or nil if c is
 // nil, already closed, or all clients closed cleanly.
@@ -1696,16 +1723,13 @@ func (c *Cell) Close() error {
 	if c == nil {
 		return nil
 	}
-	c.refreshMu.Lock()
-	defer c.refreshMu.Unlock()
-
 	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return nil
-	}
 	c.closed = true
 	c.shuttingDown = true
+	c.mu.Unlock()
+
+	c.refreshMu.Lock()
+	c.mu.Lock()
 	toClose := make([]PeerClient, 0, len(c.peers))
 	for _, p := range c.peers {
 		if p != nil {
@@ -1718,6 +1742,7 @@ func (c *Cell) Close() error {
 		c.proposer.SetElectorate(nil, c.electorateSize)
 	}
 	c.mu.Unlock()
+	c.refreshMu.Unlock()
 
 	var errs []error
 	for _, p := range toClose {
