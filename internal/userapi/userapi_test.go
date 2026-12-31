@@ -2120,57 +2120,42 @@ func TestUserAPI_ReadAuthenticatesAndIgnoresMismatchedKeyOrType(t *testing.T) {
 	}
 
 	var sawValidSig atomic.Bool
-	spoofKeyPeer := &mockPeer{
-		agentID: "peer-1",
-		getFn: func(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
-			if verified, signerID, _, vErr := identity.VerifyAuthenticatedSender(req); vErr == nil && verified && signerID == agentID {
-				sawValidSig.Store(true)
+	cases := []struct {
+		name string
+		key  string
+		resp *paxosv1.GetKVEntryResponse
+	}{
+		{"cross_key", "/read/target", &paxosv1.GetKVEntryResponse{Key: "/other/key", Value: []byte("good"), Type: "data", Version: 1}},
+		{"empty_key_v1", "/read/target", &paxosv1.GetKVEntryResponse{Key: "", Value: []byte("good"), Type: "data", Version: 1}},
+		{"wrong_type_membership_on_data", "/read/target", &paxosv1.GetKVEntryResponse{Key: "/read/target", Value: []byte("good"), Type: "membership", Version: 1}},
+		{"empty_type_v1", "/read/target", &paxosv1.GetKVEntryResponse{Key: "/read/target", Value: []byte("good"), Type: "", Version: 1}},
+		{"v0_non_empty_type_on_absent", "/absent/k", &paxosv1.GetKVEntryResponse{Key: "/absent/k", Value: nil, Type: "membership", Version: 0}},
+		{"v0_non_empty_value_on_absent", "/absent/k", &paxosv1.GetKVEntryResponse{Key: "/absent/k", Value: []byte("phantom"), Type: "", Version: 0}},
+		{"wrong_type_data_on_peers", constants.PeersKey, &paxosv1.GetKVEntryResponse{Key: constants.PeersKey, Value: []byte(`{}`), Type: "data", Version: 1}},
+	}
+	if err := store.CommitKV(constants.PeersKey, []byte(`{}`), "membership", 1); err != nil {
+		t.Fatalf("CommitKV peers: %v", err)
+	}
+	// Test each mismatch in a 2-node cluster (majority=2, self=1) so a single
+	// peer bypassing the filter would falsely satisfy quorum.
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			peer := &mockPeer{
+				agentID: "peer-1",
+				getFn: func(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
+					if verified, signerID, _, vErr := identity.VerifyAuthenticatedSender(req); vErr == nil && verified && signerID == agentID {
+						sawValidSig.Store(true)
+					}
+					return tc.resp, nil
+				},
 			}
-			return &paxosv1.GetKVEntryResponse{Key: "/other/key", Value: []byte("good"), Type: "data", Version: 1}, nil
-		},
-	}
-	wrongTypePeer := &mockPeer{
-		agentID: "peer-2",
-		getFn: func(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
-			return &paxosv1.GetKVEntryResponse{Key: "/read/target", Value: []byte("good"), Type: "membership", Version: 1}, nil
-		},
-	}
-	emptyKeyPeer := &mockPeer{
-		agentID: "peer-3",
-		getFn: func(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
-			return &paxosv1.GetKVEntryResponse{Key: "", Value: []byte("good"), Type: "data", Version: 1}, nil
-		},
-	}
-	emptyTypePeer := &mockPeer{
-		agentID: "peer-4",
-		getFn: func(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
-			return &paxosv1.GetKVEntryResponse{Key: "/read/target", Value: []byte("good"), Type: "", Version: 1}, nil
-		},
-	}
-	v0BadPeer := &mockPeer{
-		agentID: "peer-5",
-		getFn: func(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
-			return &paxosv1.GetKVEntryResponse{Key: "/read/target", Value: nil, Type: "membership", Version: 0}, nil
-		},
-	}
-	api.cell.SetPeers([]paxos.PeerClient{spoofKeyPeer, wrongTypePeer, emptyKeyPeer, emptyTypePeer, v0BadPeer})
-
-	if resp, err := api.Read(context.Background(), "/read/target", paxosv1.ReadQuorum_READ_QUORUM_MAJORITY); err == nil {
-		t.Fatalf("expected READ_QUORUM_MAJORITY to ignore mismatched key/type/version-0 responses, got %+v", resp)
+			api.cell.SetPeers([]paxos.PeerClient{peer})
+			if resp, err := api.Read(context.Background(), tc.key, paxosv1.ReadQuorum_READ_QUORUM_MAJORITY); err == nil {
+				t.Fatalf("expected READ_QUORUM_MAJORITY(%s) to reject mismatched response, got %+v", tc.name, resp)
+			}
+		})
 	}
 	if !sawValidSig.Load() {
 		t.Fatalf("expected UserAPI.Read to sign outgoing GetKVEntryRequest with agent identity %s", agentID)
-	}
-
-	// Absent key with version-0 response carrying non-empty Value must also be ignored.
-	v0ValPeer := &mockPeer{
-		agentID: "peer-6",
-		getFn: func(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
-			return &paxosv1.GetKVEntryResponse{Key: "/absent/k", Value: []byte("phantom"), Version: 0}, nil
-		},
-	}
-	api.cell.SetPeers([]paxos.PeerClient{v0ValPeer})
-	if resp, err := api.Read(context.Background(), "/absent/k", paxosv1.ReadQuorum_READ_QUORUM_MAJORITY); err == nil {
-		t.Fatalf("expected READ_QUORUM_MAJORITY to ignore version-0 response with non-empty Value, got %+v", resp)
 	}
 }

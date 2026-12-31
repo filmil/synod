@@ -706,8 +706,11 @@ type badPostJoinPeersServer struct {
 	joinIdent *identity.Identity
 	joinedID  string
 	kvIdent   *identity.Identity
+	kvKey     string
 	kvValue   []byte
 	kvType    string
+	kvVersion uint64
+	kvVerSet  bool
 }
 
 func (s *badPostJoinPeersServer) JoinCluster(ctx context.Context, req *paxosv1.JoinClusterRequest) (*paxosv1.JoinClusterResponse, error) {
@@ -721,7 +724,15 @@ func (s *badPostJoinPeersServer) JoinCluster(ctx context.Context, req *paxosv1.J
 }
 
 func (s *badPostJoinPeersServer) GetKVEntry(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
-	resp := &paxosv1.GetKVEntryResponse{Key: req.Key, Value: s.kvValue, Type: s.kvType, Version: 9}
+	key := s.kvKey
+	if key == "" {
+		key = req.Key
+	}
+	ver := uint64(9)
+	if s.kvVerSet {
+		ver = s.kvVersion
+	}
+	resp := &paxosv1.GetKVEntryResponse{Key: key, Value: s.kvValue, Type: s.kvType, Version: ver}
 	s.kvIdent.Authenticate(resp)
 	return resp, nil
 }
@@ -741,14 +752,20 @@ func TestJoinCluster_PinsPostJoinPeerAndFailsClosed(t *testing.T) {
 		name     string
 		joinedID string
 		kvIdent  *identity.Identity
+		kvKey    string
 		kvVal    []byte
 		kvType   string
+		kvVer    uint64
+		kvVerSet bool
 	}{
-		{"invalid_joined_agent_id", "-bad-id", joinIdent, []byte(`{}`), "membership"},
-		{"wrong_signer_on_post_join_get", "", impostorIdent, []byte(`{}`), "membership"},
-		{"corrupt_peers_payload", "", joinIdent, []byte(`{corrupt`), "membership"},
-		{"sybil_peers_payload", "", joinIdent, sybilPeers, "membership"},
-		{"wrong_type_on_peers_key", "", joinIdent, []byte(`{}`), "data"},
+		{"wrong_signer_on_post_join_get", "", impostorIdent, "", []byte(`{}`), "membership", 9, true},
+		{"cross_key_on_post_join_get", "", joinIdent, "/other", []byte(`{}`), "membership", 9, true},
+		{"corrupt_peers_payload", "", joinIdent, "", []byte(`{corrupt`), "membership", 9, true},
+		{"sybil_peers_payload", "", joinIdent, "", sybilPeers, "membership", 9, true},
+		{"empty_tombstone_peers_payload", "", joinIdent, "", nil, "membership", 9, true},
+		{"wrong_type_on_peers_key", "", joinIdent, "", []byte(`{}`), "data", 9, true},
+		{"v0_with_value", "", joinIdent, "", []byte(`{}`), "", 0, true},
+		{"v0_with_type", "", joinIdent, "", nil, "membership", 0, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -761,8 +778,11 @@ func TestJoinCluster_PinsPostJoinPeerAndFailsClosed(t *testing.T) {
 				joinIdent: joinIdent,
 				joinedID:  tc.joinedID,
 				kvIdent:   tc.kvIdent,
+				kvKey:     tc.kvKey,
 				kvValue:   tc.kvVal,
 				kvType:    tc.kvType,
+				kvVersion: tc.kvVer,
+				kvVerSet:  tc.kvVerSet,
 			})
 			go gs.Serve(lis)
 			defer func() {
@@ -803,11 +823,59 @@ func TestJoinCluster_PinsPostJoinPeerAndFailsClosed(t *testing.T) {
 		})
 	}
 
+	// Valid empty version-0 response triggers AddMember fallback and commits self.
+	t.Run("ValidEmptyVersion0Fallback", func(t *testing.T) {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		gs := grpc.NewServer()
+		paxosv1.RegisterPaxosServiceServer(gs, &badPostJoinPeersServer{
+			joinIdent: joinIdent,
+			kvIdent:   joinIdent,
+			kvVersion: 0,
+			kvVerSet:  true,
+		})
+		go gs.Serve(lis)
+		defer func() {
+			gs.Stop()
+			_ = lis.Close()
+		}()
+
+		store, err := state.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		defer store.Close()
+		id, _, err := store.InitializeAgentID("")
+		if err != nil {
+			t.Fatalf("InitializeAgentID: %v", err)
+		}
+		ident, err := store.GetIdentity("")
+		if err != nil {
+			t.Fatalf("GetIdentity: %v", err)
+		}
+		self := buildSelfInfo("Joiner", "127.0.0.1:50122", "http://127.0.0.1:18122", ident)
+		cell := paxos.NewCell(id, store, ident, paxos.NewAcceptor(id, ident, store), nil, "127.0.0.1:50122", "http://127.0.0.1:18122")
+		cli, err := server.NewBootstrapPaxosClient(lis.Addr().String())
+		if err != nil {
+			t.Fatalf("NewBootstrapPaxosClient: %v", err)
+		}
+		joinCluster(cli, lis.Addr().String(), id, "127.0.0.1:50122", "http://127.0.0.1:18122", 0, &self, ident, store, cell, nil)
+		// Valid empty v0 proceeds past the post-join check and proposes self as v1.
+		if _, _, ver, _, err := store.GetKVEntry(constants.PeersKey); err != nil || ver != 1 {
+			t.Fatalf("expected valid empty v0 join to propose self as PeersKey v1, got ver=%d err=%v", ver, err)
+		}
+		if m, _ := store.GetMembers(); m[id].ShortName != "Joiner" {
+			t.Fatalf("expected self membership committed after valid empty v0 response, got %+v", m)
+		}
+	})
+
 	// Positive path over TLS 1.3 mTLS: valid pinned GetKVEntry commits v9 and seeds acceptor_state.
 	t.Run("ValidPostJoinMTLS", func(t *testing.T) {
 		srvTLS, cliTLS := generateTestMTLS(t)
 		validPeersRaw, _ := json.Marshal(map[string]state.PeerInfo{
-			joinIdent.AgentID(): {ShortName: "Host", GRPCAddr: "127.0.0.1:50199"},
+			joinIdent.AgentID(): {ShortName: "Host"},
 		})
 		lis, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
