@@ -306,12 +306,9 @@ func validateAndCanonicalizePeerMap(peers map[string]state.PeerInfo) error {
 		if len(info.Certificate) > 0 {
 			cert, cErr := x509.ParseCertificate(info.Certificate)
 			if cErr != nil || len(cert.Raw) != len(info.Certificate) {
-				cert, cErr = identity.UnmarshalCertificate(info.Certificate)
-				if cErr != nil {
-					return fmt.Errorf("invalid certificate for peer %s: %w", id, cErr)
-				}
+				return fmt.Errorf("certificate for peer %s must be canonical DER bytes", id)
 			}
-			if err := validate.VerifyAgentIdentityCert(cert, time.Now()); err != nil {
+			if err := validate.VerifyAgentIdentityCertStatic(cert); err != nil {
 				return fmt.Errorf("invalid certificate for peer %s: %w", id, err)
 			}
 			if certID := (&identity.Identity{Certificate: cert}).AgentID(); certID != id {
@@ -1407,6 +1404,22 @@ func (c *Cell) ProposeMembership(ctx context.Context, agentID string, info state
 			return backoff.Permanent(fmt.Errorf("invalid HTTP URL: %w", err))
 		}
 		info.HTTPURL = canonURL
+	}
+	if len(info.Certificate) > 0 {
+		cert, cErr := x509.ParseCertificate(info.Certificate)
+		if cErr != nil || len(cert.Raw) != len(info.Certificate) {
+			cert, cErr = identity.UnmarshalCertificate(info.Certificate)
+			if cErr != nil {
+				return backoff.Permanent(fmt.Errorf("invalid peer certificate: %w", cErr))
+			}
+		}
+		if err := validate.VerifyAgentIdentityCert(cert, time.Now()); err != nil {
+			return backoff.Permanent(fmt.Errorf("invalid peer certificate: %w", err))
+		}
+		if certID := (&identity.Identity{Certificate: cert}).AgentID(); certID != agentID {
+			return backoff.Permanent(fmt.Errorf("certificate agent_id %q does not match peer %s", certID, agentID))
+		}
+		info.Certificate = append([]byte(nil), cert.Raw...)
 	}
 	return c.updateMembership(ctx, "ProposeMembership", func(peers map[string]state.PeerInfo) (bool, error) {
 		if existing, ok := peers[agentID]; ok && existing.Equal(info) {

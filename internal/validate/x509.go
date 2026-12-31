@@ -85,21 +85,19 @@ func verifyAllowedEKUs(cert *x509.Certificate, requireServerAuth, requireClientA
 	return nil
 }
 
-// VerifyAgentIdentityCert validates a self-signed Synod agent identity X.509
-// certificate against key-type, self-signature, KeyUsage, ExtKeyUsage, critical
-// extension, and validity/TTL invariants.
+// VerifyAgentIdentityCertStatic validates the time-independent invariants of a
+// self-signed Synod agent identity X.509 certificate so consensus membership
+// verification remains deterministic across nodes and replays regardless of
+// local wall-clock skew or later expiration.
 //
 // Parameters:
 //   - cert: parsed X.509 certificate to validate.
-//   - now: reference time for NotBefore/NotAfter checks (uses CertClockSkewGrace
-//     for NotBefore).
 //
-// Returns nil if cert satisfies all invariants: non-CA, ECDSA P-256 on curve,
-// ECDSAWithSHA256 valid self-signature, exact KeyUsageDigitalSignature, zero
+// Returns nil if cert is non-nil, non-CA, ECDSA P-256 on curve, validly
+// self-signed with ECDSAWithSHA256, has exact KeyUsageDigitalSignature, zero
 // unhandled critical extensions, zero unknown/duplicate/disallowed EKUs (only
-// ServerAuth/ClientAuth permitted), validity window within MaxCertTTL, and
-// active at now.
-func VerifyAgentIdentityCert(cert *x509.Certificate, now time.Time) error {
+// ServerAuth/ClientAuth permitted), and a validity window in (0, MaxCertTTL].
+func VerifyAgentIdentityCertStatic(cert *x509.Certificate) error {
 	if cert == nil || len(cert.Raw) == 0 {
 		return fmt.Errorf("certificate is nil or empty")
 	}
@@ -118,7 +116,38 @@ func VerifyAgentIdentityCert(cert *x509.Certificate, now time.Time) error {
 	if err := verifyAllowedEKUs(cert, false, false); err != nil {
 		return err
 	}
-	return verifyCertWindowAndCriticalExt(cert, now)
+	if len(cert.UnhandledCriticalExtensions) > 0 {
+		return fmt.Errorf("certificate contains unhandled critical extensions: %v", cert.UnhandledCriticalExtensions)
+	}
+	if !cert.NotAfter.After(cert.NotBefore) {
+		return fmt.Errorf("certificate has empty or inverted validity window")
+	}
+	if cert.NotAfter.Sub(cert.NotBefore) > MaxCertTTL {
+		return fmt.Errorf("certificate TTL %v exceeds maximum %v", cert.NotAfter.Sub(cert.NotBefore), MaxCertTTL)
+	}
+	return nil
+}
+
+// VerifyAgentIdentityCert validates a self-signed Synod agent identity X.509
+// certificate against all static invariants in VerifyAgentIdentityCertStatic
+// plus active validity at now (with CertClockSkewGrace applied to NotBefore).
+//
+// Parameters:
+//   - cert: parsed X.509 certificate to validate.
+//   - now: reference time for NotBefore/NotAfter checks.
+//
+// Returns nil if cert satisfies all static and wall-clock validity invariants.
+func VerifyAgentIdentityCert(cert *x509.Certificate, now time.Time) error {
+	if err := VerifyAgentIdentityCertStatic(cert); err != nil {
+		return err
+	}
+	if now.Add(CertClockSkewGrace).Before(cert.NotBefore) {
+		return fmt.Errorf("certificate is not yet valid (NotBefore=%s)", cert.NotBefore.Format(time.RFC3339))
+	}
+	if !now.Before(cert.NotAfter) {
+		return fmt.Errorf("certificate has expired (NotAfter=%s)", cert.NotAfter.Format(time.RFC3339))
+	}
+	return nil
 }
 
 // VerifyMTLSCA validates a root CA certificate used for Synod TLS 1.3 mTLS.
@@ -197,9 +226,18 @@ func VerifyMTLSLeaf(leaf *x509.Certificate, pool *x509.CertPool, now time.Time, 
 	if requireClientAuth {
 		requiredUsages = append(requiredUsages, x509.ExtKeyUsageClientAuth)
 	}
+	if len(requiredUsages) == 0 {
+		// Prevent crypto/x509 from defaulting nil KeyUsages to ServerAuth;
+		// verifyAllowedEKUs above already restricts EKUs to ServerAuth/ClientAuth.
+		requiredUsages = []x509.ExtKeyUsage{x509.ExtKeyUsageAny}
+	}
+	verifyTime := now
+	if verifyTime.Before(leaf.NotBefore) {
+		verifyTime = leaf.NotBefore
+	}
 	if _, err := leaf.Verify(x509.VerifyOptions{
 		Roots:       pool,
-		CurrentTime: now,
+		CurrentTime: verifyTime,
 		KeyUsages:   requiredUsages,
 	}); err != nil {
 		return fmt.Errorf("mTLS leaf certificate chain verification failed: %w", err)
@@ -223,6 +261,10 @@ func ParseStrictPEMCertificates(pemData []byte) ([]*x509.Certificate, error) {
 		trimmed := bytes.TrimSpace(rest)
 		if len(trimmed) == 0 {
 			break
+		}
+		if !bytes.HasPrefix(trimmed, []byte("-----BEGIN CERTIFICATE-----\n")) &&
+			!bytes.HasPrefix(trimmed, []byte("-----BEGIN CERTIFICATE-----\r\n")) {
+			return nil, fmt.Errorf("unexpected non-PEM bytes or block header in certificate data")
 		}
 		block, next := pem.Decode(trimmed)
 		if block == nil {

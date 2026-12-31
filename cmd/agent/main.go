@@ -158,6 +158,11 @@ func loadTrustedCerts(dir, selfAgentID string, store *state.Store) error {
 	if err != nil {
 		return fmt.Errorf("read trusted certs dir %s: %w", dir, err)
 	}
+	type pendingPeer struct {
+		id   string
+		info state.PeerInfo
+	}
+	var pending []pendingPeer
 	now := time.Now()
 	for _, entry := range entries {
 		if entry.IsDir() {
@@ -177,13 +182,19 @@ func loadTrustedCerts(dir, selfAgentID string, store *state.Store) error {
 		}
 		peerID := (&identity.Identity{Certificate: cert}).AgentID()
 		if peerID != selfAgentID {
-			glog.Infof("Trusting peer %s from certificate %s", peerID, entry.Name())
-			if err := store.AddMember(peerID, state.PeerInfo{
-				ShortName:   "TrustedPeer-" + peerID[:8],
-				Certificate: cert.Raw,
-			}); err != nil {
-				return fmt.Errorf("add trusted peer %s: %w", peerID, err)
-			}
+			pending = append(pending, pendingPeer{
+				id: peerID,
+				info: state.PeerInfo{
+					ShortName:   "TrustedPeer-" + peerID[:8],
+					Certificate: cert.Raw,
+				},
+			})
+		}
+	}
+	for _, p := range pending {
+		glog.Infof("Trusting peer %s", p.id)
+		if err := store.AddMember(p.id, p.info); err != nil {
+			return fmt.Errorf("add trusted peer %s: %w", p.id, err)
 		}
 	}
 	return nil
