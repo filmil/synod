@@ -20,7 +20,10 @@ go_test(
     name = "validate_test",
     srcs = [
         "fs_test.go",
+        "json_test.go",
         "network_test.go",
+        "text_test.go",
+        "time_test.go",
         "x509_test.go",
     ],
     embed = [":validate"],
