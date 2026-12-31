@@ -8,13 +8,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 
 	"github.com/filmil/synod/internal/constants"
 	"github.com/filmil/synod/internal/identity"
+	"github.com/filmil/synod/internal/validate"
 	"github.com/golang/glog"
 	_ "github.com/mattn/go-sqlite3"
 
@@ -79,11 +78,10 @@ func NewStore(stateDir string) (*Store, error) {
 		return nil, fmt.Errorf("state directory is required")
 	}
 
-	if err := os.MkdirAll(stateDir, 0755); err != nil {
-		return nil, fmt.Errorf("failed to create state directory: %w", err)
+	dbPath, err := validate.EnsureSafeSQLitePath(stateDir, "paxos.db")
+	if err != nil {
+		return nil, fmt.Errorf("unsafe state path: %w", err)
 	}
-
-	dbPath := filepath.Join(stateDir, "paxos.db")
 	db, err := sql.Open("sqlite3", dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open database: %w", err)
@@ -128,6 +126,10 @@ func NewStore(stateDir string) (*Store, error) {
 	if syncMode != 2 {
 		db.Close()
 		return nil, fmt.Errorf("failed to enable FULL synchronous mode: got %d, want 2", syncMode)
+	}
+	if err := validate.TightenSQLiteSidecars(dbPath); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("unsafe SQLite sidecar files: %w", err)
 	}
 
 	s := &Store{

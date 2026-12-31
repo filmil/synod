@@ -62,6 +62,11 @@ func validateAgentFlags(
 	if rawStateDir == "" {
 		return validatedFlags{}, fmt.Errorf("--state_dir is required")
 	}
+	absStateDir, err := validate.VerifyPathAncestorsSafe(rawStateDir)
+	if err != nil {
+		return validatedFlags{}, fmt.Errorf("invalid --state_dir: %w", err)
+	}
+	rawStateDir = absStateDir
 	canonGRPC, err := validate.ValidateListenAddr(rawGRPCAddr)
 	if err != nil {
 		return validatedFlags{}, fmt.Errorf("invalid --grpc_addr: %w", err)
@@ -101,6 +106,17 @@ func validateAgentFlags(
 	}
 	if tlsSet != 0 && tlsSet != 3 {
 		return validatedFlags{}, fmt.Errorf("--tls_cert, --tls_key, and --tls_ca must all be set together")
+	}
+	if tlsSet == 3 {
+		for _, spec := range []struct{ flagName, path string }{
+			{"--tls_cert", rawTLSCert},
+			{"--tls_key", rawTLSKey},
+			{"--tls_ca", rawTLSCA},
+		} {
+			if _, err := validate.ReadFileSafe(spec.path); err != nil {
+				return validatedFlags{}, fmt.Errorf("invalid %s: %w", spec.flagName, err)
+			}
+		}
 	}
 	return validatedFlags{
 		stateDir:     rawStateDir,
@@ -153,10 +169,14 @@ func loadTrustedCerts(dir, selfAgentID string, store *state.Store) error {
 	if dir == "" {
 		return nil
 	}
-	glog.Infof("Loading trusted certificates from: %s", dir)
-	entries, err := os.ReadDir(dir)
+	absDir, err := validate.VerifyDirSafe(dir, false)
 	if err != nil {
-		return fmt.Errorf("read trusted certs dir %s: %w", dir, err)
+		return fmt.Errorf("unsafe trusted certs dir %q: %w", dir, err)
+	}
+	glog.Infof("Loading trusted certificates from: %s", absDir)
+	entries, err := os.ReadDir(absDir)
+	if err != nil {
+		return fmt.Errorf("read trusted certs dir %s: %w", absDir, err)
 	}
 	type pendingPeer struct {
 		id   string
@@ -165,11 +185,14 @@ func loadTrustedCerts(dir, selfAgentID string, store *state.Store) error {
 	var pending []pendingPeer
 	now := time.Now()
 	for _, entry := range entries {
+		if entry.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("symlink not allowed in trusted certs dir: %s", filepath.Join(absDir, entry.Name()))
+		}
 		if entry.IsDir() {
 			continue
 		}
-		path := filepath.Join(dir, entry.Name())
-		certBytes, err := os.ReadFile(path)
+		path := filepath.Join(absDir, entry.Name())
+		certBytes, err := validate.ReadFileSafe(path)
 		if err != nil {
 			return fmt.Errorf("read trusted cert %s: %w", path, err)
 		}
@@ -438,6 +461,12 @@ func main() {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "invalid configuration: %v\n", err)
 		os.Exit(2)
+	}
+	if *trustedCertsDir != "" {
+		if _, err := validate.VerifyDirSafe(*trustedCertsDir, false); err != nil {
+			fmt.Fprintf(os.Stderr, "invalid --trusted_certs_dir: %v\n", err)
+			os.Exit(2)
+		}
 	}
 
 	absStateDir, err := filepath.Abs(cfg.stateDir)
