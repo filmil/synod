@@ -481,3 +481,51 @@ func TestBootstrapOrResumeMembership(t *testing.T) {
 		}
 	})
 }
+
+type corruptPeersServer struct {
+	paxosv1.UnimplementedPaxosServiceServer
+}
+
+func (corruptPeersServer) GetKVEntry(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
+	return &paxosv1.GetKVEntryResponse{
+		Key:   req.Key,
+		Value: []byte(`{"peer-1":{"short_name":"Alpha","extra":true}}`),
+	}, nil
+}
+
+func TestResolveShortNameAndFetchExistingPeersValidation(t *testing.T) {
+	for _, bad := range []string{"ansi\x1b[31mname", "a.b", "dot.", "bidi\u202e"} {
+		got := resolveShortName("self", bad, nil)
+		if got == "" || got == bad || got == "PendingName" {
+			t.Fatalf("resolveShortName(%q) = %q, expected regenerated valid name", bad, got)
+		}
+	}
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer lis.Close()
+	gs := grpc.NewServer()
+	paxosv1.RegisterPaxosServiceServer(gs, corruptPeersServer{})
+	go gs.Serve(lis)
+	defer gs.Stop()
+
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+	ident, err := store.GetIdentity("")
+	if err != nil {
+		t.Fatalf("GetIdentity: %v", err)
+	}
+	cli, err := server.NewPaxosClient("join", lis.Addr().String())
+	if err != nil {
+		t.Fatalf("NewPaxosClient: %v", err)
+	}
+	defer cli.Close()
+	if got := fetchExistingPeers(cli, ident); len(got) != 0 {
+		t.Fatalf("expected fetchExistingPeers to ignore unknown-field peers map, got %+v", got)
+	}
+}

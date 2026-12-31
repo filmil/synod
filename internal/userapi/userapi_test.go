@@ -12,6 +12,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1929,7 +1930,7 @@ func TestUserAPI_PreSideEffectLockBoundsAndCorruptLockData(t *testing.T) {
 		agentID:   "peer-1",
 		kvEntries: make(map[string]*paxosv1.GetKVEntryResponse),
 		syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
-			syncCalls++
+			atomic.AddInt32(&syncCalls, 1)
 			return &paxosv1.SyncResponse{AgentId: "peer-1"}, nil
 		},
 	}
@@ -1942,8 +1943,8 @@ func TestUserAPI_PreSideEffectLockBoundsAndCorruptLockData(t *testing.T) {
 	if _, err := api.Read(context.Background(), "/bad/\x1b[31mred", paxosv1.ReadQuorum_READ_QUORUM_MAJORITY); err == nil {
 		t.Fatalf("expected Read(ANSI) to fail")
 	}
-	if syncCalls != 0 {
-		t.Fatalf("expected zero SyncWithPeers calls on invalid Read keys, got %d", syncCalls)
+	if got := atomic.LoadInt32(&syncCalls); got != 0 {
+		t.Fatalf("expected zero SyncWithPeers calls on invalid Read keys, got %d", got)
 	}
 
 	// AcquireLock rejects invalid/traversal keys before touching outer _lockable segment.

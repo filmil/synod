@@ -121,6 +121,8 @@ func TestValidateKeyAndSlotKey(t *testing.T) {
 		"/foo@1@2",
 		"/foo@evil",
 		"/foo@18446744073709551616",
+		"/foo@" + strings.Repeat("9", 21),
+		maxKey + "@123456789012345678901",
 		"relative@1",
 		"/foo/../bar@1",
 		"/bad/\x1b[31m@1",
@@ -150,7 +152,7 @@ func TestValidateIdentifierShortNameAndToken(t *testing.T) {
 		}
 	}
 	for _, sn := range []string{
-		"", " lead", "trail ", "-lead", "dot.", "a..b", "a/b",
+		"", " lead", "trail ", "-lead", "dot.", "a.b", "a..b", "a/b",
 		"ansi\x1b[31mname", "bidi\u202ename", "nbsp\u00a0name", "c1\u0085x",
 		"bad\xff", strings.Repeat("a", MaxShortNameBytes+1),
 	} {

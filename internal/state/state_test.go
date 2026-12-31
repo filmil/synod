@@ -948,6 +948,12 @@ func TestParsePeersMapAndStoreValidation(t *testing.T) {
 	if err := s.AddMember("agent-1", PeerInfo{ShortName: "bidi\u202ename"}); err == nil {
 		t.Fatalf("expected AddMember to reject BiDi short name")
 	}
+	if err := s.AddMember("agent-1", PeerInfo{ShortName: "Alpha", GRPCAddr: "0.0.0.0:50051"}); err == nil {
+		t.Fatalf("expected AddMember to reject unspecified GRPCAddr")
+	}
+	if err := s.AddMember("agent-1", PeerInfo{ShortName: "Alpha", HTTPURL: "javascript:alert(1)"}); err == nil {
+		t.Fatalf("expected AddMember to reject invalid HTTPURL")
+	}
 	if err := s.SetPromisedID("/slot/k@1", &paxosv1.ProposalID{Number: 1, AgentId: "-bad"}); err == nil {
 		t.Fatalf("expected SetPromisedID to reject invalid proposal agent_id")
 	}

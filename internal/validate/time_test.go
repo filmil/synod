@@ -37,6 +37,7 @@ func TestValidateLockDuration(t *testing.T) {
 		{"max_int64", math.MaxInt64, now},
 		{"now_zero", 1000, time.Unix(0, 0)},
 		{"now_pre_floor", 1000, time.Unix(0, MinValidTimestampNs-1)},
+		{"now_exact_max_int64_sum", 1000, time.Unix(0, math.MaxInt64-int64(time.Second))},
 		{"now_near_overflow", 1000, time.Unix(0, math.MaxInt64-500)},
 		{"now_max_int64", 1000, time.Unix(0, math.MaxInt64)},
 	}

@@ -1560,3 +1560,32 @@ func TestPaxosClientPingRejectsMismatchedNonceAndLoadMTLSRejectsBadCerts(t *test
 		}
 	}
 }
+
+func TestJoinCluster_RejectsInvalidAgentIDAndShortName(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+	acceptor := paxos.NewAcceptor("srv-1", nil, store)
+	cell := paxos.NewCell("srv-1", store, nil, acceptor, nil, "127.0.0.1:50001", "")
+	srv := NewPaxosServer("srv-1", nil, store, acceptor, cell)
+	ctx := context.Background()
+
+	for _, badID := range []string{"", "-bad", "bad.id", "has space", "bad\x1b"} {
+		resp, err := srv.JoinCluster(ctx, &paxosv1.JoinClusterRequest{
+			AgentId: badID, ShortName: "Valid", HostPort: "127.0.0.1:59990",
+		})
+		if err != nil || resp.GetSuccess() {
+			t.Fatalf("JoinCluster(agent_id=%q) = (%+v, %v), want Success=false", badID, resp, err)
+		}
+	}
+	for _, badSN := range []string{"", "ansi\x1b[31mname", "a.b", "bidi\u202ex"} {
+		resp, err := srv.JoinCluster(ctx, &paxosv1.JoinClusterRequest{
+			AgentId: "valid-peer", ShortName: badSN, HostPort: "127.0.0.1:59990",
+		})
+		if err != nil || resp.GetSuccess() {
+			t.Fatalf("JoinCluster(short_name=%q) = (%+v, %v), want Success=false", badSN, resp, err)
+		}
+	}
+}
