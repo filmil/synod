@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Package validate centralizes strict input, network, URL, X.509, filesystem,
-// JSON, timestamp, and identifier validation shared across Synod packages.
+// Package validate centralizes strict network, DNS hostname, canonical port,
+// and HTTP/HTTPS base URL validation shared across Synod packages.
 package validate
 
 import (
@@ -63,14 +63,27 @@ func ValidateDNSHostname(host string) (string, error) {
 		}
 	}
 	last := labels[len(labels)-1]
-	allDigits := true
-	for i := 0; i < len(last); i++ {
-		if last[i] < '0' || last[i] > '9' {
-			allDigits = false
-			break
+	isAllNumericOrHex := func(label string) bool {
+		if len(label) == 0 {
+			return false
 		}
+		if len(label) > 2 && label[0] == '0' && (label[1] == 'x' || label[1] == 'X') {
+			for i := 2; i < len(label); i++ {
+				c := label[i]
+				if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+					return false
+				}
+			}
+			return true
+		}
+		for i := 0; i < len(label); i++ {
+			if label[i] < '0' || label[i] > '9' {
+				return false
+			}
+		}
+		return true
 	}
-	if allDigits {
+	if isAllNumericOrHex(last) {
 		return "", fmt.Errorf("numeric hostname or non-canonical IP rejected: %q", host)
 	}
 	return strings.ToLower(host), nil
@@ -195,7 +208,7 @@ func CanonicalEndpointKey(raw string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if host == "localhost" {
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return "loopback:" + port, nil
 	}
 	if ip, pErr := netip.ParseAddr(host); pErr == nil && ip.Unmap().IsLoopback() {
@@ -233,7 +246,7 @@ func ValidateHTTPURL(raw string) (string, error) {
 	if u.RawQuery != "" || u.ForceQuery {
 		return "", fmt.Errorf("HTTP URL must not contain query parameters: %q", raw)
 	}
-	if u.Fragment != "" {
+	if u.Fragment != "" || strings.Contains(raw, "#") {
 		return "", fmt.Errorf("HTTP URL must not contain a fragment: %q", raw)
 	}
 	if u.Path != "" && u.Path != "/" {
