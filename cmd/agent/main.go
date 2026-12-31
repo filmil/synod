@@ -149,16 +149,16 @@ func resolveShortName(agentID, current string, existingPeers map[string]state.Pe
 	}
 }
 
-func loadTrustedCerts(dir, selfAgentID string, store *state.Store) {
+func loadTrustedCerts(dir, selfAgentID string, store *state.Store) error {
 	if dir == "" {
-		return
+		return nil
 	}
 	glog.Infof("Loading trusted certificates from: %s", dir)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		glog.Errorf("Failed to read trusted certs dir: %v", err)
-		return
+		return fmt.Errorf("read trusted certs dir %s: %w", dir, err)
 	}
+	now := time.Now()
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
@@ -166,23 +166,27 @@ func loadTrustedCerts(dir, selfAgentID string, store *state.Store) {
 		path := filepath.Join(dir, entry.Name())
 		certBytes, err := os.ReadFile(path)
 		if err != nil {
-			glog.Errorf("Failed to read cert file %s: %v", path, err)
-			continue
+			return fmt.Errorf("read trusted cert %s: %w", path, err)
 		}
 		cert, err := identity.UnmarshalCertificate(certBytes)
 		if err != nil {
-			glog.Errorf("Failed to unmarshal certificate %s: %v", path, err)
-			continue
+			return fmt.Errorf("unmarshal trusted cert %s: %w", path, err)
+		}
+		if err := validate.VerifyAgentIdentityCert(cert, now); err != nil {
+			return fmt.Errorf("verify trusted cert %s: %w", path, err)
 		}
 		peerID := (&identity.Identity{Certificate: cert}).AgentID()
 		if peerID != selfAgentID {
 			glog.Infof("Trusting peer %s from certificate %s", peerID, entry.Name())
-			store.AddMember(peerID, state.PeerInfo{
+			if err := store.AddMember(peerID, state.PeerInfo{
 				ShortName:   "TrustedPeer-" + peerID[:8],
 				Certificate: cert.Raw,
-			})
+			}); err != nil {
+				return fmt.Errorf("add trusted peer %s: %w", peerID, err)
+			}
 		}
 	}
+	return nil
 }
 
 func parseStaticPeersValidated(raw, selfAddr string) ([]string, error) {
@@ -373,7 +377,9 @@ func bootstrapOrResumeMembership(
 		if err := store.AddMember(agentID, selfInfo); err != nil {
 			return false, fmt.Errorf("failed to add self to membership: %w", err)
 		}
-		loadTrustedCerts(trustedDir, agentID, store)
+		if err := loadTrustedCerts(trustedDir, agentID, store); err != nil {
+			return false, fmt.Errorf("failed to load trusted certs: %w", err)
+		}
 		glog.Infof("Bootstrapping new cluster, proposing self to /_internal/peers")
 		if err := cell.ProposeMembership(ctx, agentID, selfInfo); err != nil {
 			return false, fmt.Errorf("failed to bootstrap membership: %w", err)
@@ -389,7 +395,9 @@ func bootstrapOrResumeMembership(
 		if err := store.AddMember(agentID, selfInfo); err != nil {
 			return false, fmt.Errorf("failed to add self to membership: %w", err)
 		}
-		loadTrustedCerts(trustedDir, agentID, store)
+		if err := loadTrustedCerts(trustedDir, agentID, store); err != nil {
+			return false, fmt.Errorf("failed to load trusted certs: %w", err)
+		}
 		glog.Infof("Bootstrapping new cluster (empty %s), proposing self", constants.PeersKey)
 		if err := cell.ProposeMembership(ctx, agentID, selfInfo); err != nil {
 			return false, fmt.Errorf("failed to bootstrap membership: %w", err)
@@ -403,7 +411,9 @@ func bootstrapOrResumeMembership(
 			return false, fmt.Errorf("failed to update local self membership: %w", err)
 		}
 	}
-	loadTrustedCerts(trustedDir, agentID, store)
+	if err := loadTrustedCerts(trustedDir, agentID, store); err != nil {
+		return false, fmt.Errorf("failed to load trusted certs: %w", err)
+	}
 	return ok && !existing.Equal(selfInfo), nil
 }
 
@@ -504,7 +514,10 @@ func main() {
 			glog.Errorf("Failed to add self to membership: %v", err)
 			os.Exit(1)
 		}
-		loadTrustedCerts(*trustedCertsDir, agentID, store)
+		if err := loadTrustedCerts(*trustedCertsDir, agentID, store); err != nil {
+			glog.Errorf("Failed to load trusted certs: %v", err)
+			os.Exit(1)
+		}
 		if joinClient != nil {
 			joinCluster(joinClient, activePeerAddr, agentID, finalGrpcAddr, httpURL, len(existingPeers), &selfInfo, ident, store, cell)
 		}

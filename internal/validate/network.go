@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package validate centralizes strict network, DNS hostname, canonical port,
-// and HTTP/HTTPS base URL validation shared across Synod packages.
+// HTTP/HTTPS base URL, and X.509 certificate validation shared across Synod packages.
 package validate
 
 import (

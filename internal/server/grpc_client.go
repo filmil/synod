@@ -230,8 +230,8 @@ func (c *PaxosClient) GetKVEntry(ctx context.Context, req *paxosv1.GetKVEntryReq
 }
 
 // Ping forwards a Ping request and requires a valid signed response with
-// matching non-empty agent_id from the exact pinned peer agentID (failing
-// closed if unsigned, tampered, or empty).
+// matching non-empty agent_id and matching nonce from the exact pinned peer
+// agentID (failing closed if unsigned, tampered, empty, or nonce-mismatched).
 func (c *PaxosClient) Ping(ctx context.Context, req *paxosv1.PingRequest) (*paxosv1.PingResponse, error) {
 	resp, err := c.client.Ping(ctx, req)
 	if err != nil {
@@ -239,6 +239,9 @@ func (c *PaxosClient) Ping(ctx context.Context, req *paxosv1.PingRequest) (*paxo
 	}
 	if err := c.verifyPeerResponse(resp, true); err != nil {
 		return nil, err
+	}
+	if req == nil || resp.GetNonce() != req.GetNonce() {
+		return nil, status.Errorf(codes.Unauthenticated, "peer PingResponse nonce %q does not match request nonce %q", resp.GetNonce(), req.GetNonce())
 	}
 	return resp, nil
 }
