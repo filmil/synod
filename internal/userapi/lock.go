@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/filmil/synod/internal/backoff"
-	"github.com/filmil/synod/internal/constants"
 	"github.com/filmil/synod/internal/paxos"
 	"github.com/filmil/synod/internal/state"
 	"github.com/filmil/synod/internal/validate"
@@ -32,20 +31,7 @@ type LockData struct {
 // be mutated. When includeSelf is true (used by Acquire/Release/Renew), the
 // final `_lockable` segment is included.
 func extractLockPaths(keyPath string, includeSelf bool) []string {
-	var lockPaths []string
-	parts := strings.Split(keyPath, "/")
-
-	currentPath := ""
-	for i, part := range parts {
-		if part == "" && i == 0 {
-			continue // Handle leading slash
-		}
-		currentPath += "/" + part
-		if part == constants.LockableSegment && (includeSelf || keyPath != currentPath) {
-			lockPaths = append(lockPaths, currentPath)
-		}
-	}
-	return lockPaths
+	return validate.LockPathsForKey(keyPath, includeSelf)
 }
 
 const maxReadLockContentionAttempts = 3
@@ -198,7 +184,7 @@ func (a *UserAPI) acquireSingleLock(ctx context.Context, lockPath, agentID strin
 
 	// Attempt CompareAndWrite to acquire/renew.
 	// Note: CheckLocks excludes lockPath itself when mutating a _lockable key.
-	resp, err := a.CompareAndWrite(ctx, lockPath, val, newVal, paxos.QuorumMajority)
+	resp, err := a.compareAndWrite(ctx, lockPath, val, newVal, paxos.QuorumMajority, true)
 	if err != nil {
 		if wasActiveOwner {
 			return false, false, false, nil, "", err
@@ -247,7 +233,7 @@ func (a *UserAPI) rollbackAcquiredLocks(ctx context.Context, entries []acquiredL
 		// Bound QuorumAll to maxPaxosRoundTimeout so an unreachable minority node
 		// cannot starve the QuorumMajority fallback or outer-path rollbacks.
 		allCtx, allCancel := context.WithTimeout(rbCtx, 1500*time.Millisecond)
-		resp, err := a.CompareAndWrite(allCtx, entry.path, curVal, []byte{}, paxos.QuorumAll)
+		resp, err := a.compareAndWrite(allCtx, entry.path, curVal, []byte{}, paxos.QuorumAll, true)
 		allCancel()
 		if err == nil && resp.GetSuccess() {
 			continue
@@ -261,7 +247,7 @@ func (a *UserAPI) rollbackAcquiredLocks(ctx context.Context, entries []acquiredL
 		if !bytes.Equal(curVal, entry.expectedVal) {
 			continue
 		}
-		if fbResp, fbErr := a.CompareAndWrite(rbCtx, entry.path, curVal, []byte{}, paxos.QuorumMajority); fbErr != nil || !fbResp.GetSuccess() {
+		if fbResp, fbErr := a.compareAndWrite(rbCtx, entry.path, curVal, []byte{}, paxos.QuorumMajority, true); fbErr != nil || !fbResp.GetSuccess() {
 			glog.Warningf("UserAPI: failed to roll back lock at %s: err=%v msg=%s", entry.path, fbErr, fbResp.GetMessage())
 		}
 	}
@@ -329,7 +315,7 @@ func (a *UserAPI) releaseSingleLock(ctx context.Context, lockPath, agentID strin
 		// Fast-path QuorumAll bounded to 1500ms so an unreachable minority peer
 		// cannot stall release until lease expiry.
 		allCtx, allCancel := context.WithTimeout(releaseCtx, 1500*time.Millisecond)
-		resp, err = a.CompareAndWrite(allCtx, lockPath, val, []byte{}, paxos.QuorumAll)
+		resp, err = a.compareAndWrite(allCtx, lockPath, val, []byte{}, paxos.QuorumAll, true)
 		allCancel()
 		if err == nil && resp.GetSuccess() {
 			return false, nil, nil
@@ -367,7 +353,7 @@ func (a *UserAPI) releaseSingleLock(ctx context.Context, lockPath, agentID strin
 		}
 	}
 
-	fbResp, fbErr := a.CompareAndWrite(releaseCtx, lockPath, curVal, []byte{}, paxos.QuorumMajority)
+	fbResp, fbErr := a.compareAndWrite(releaseCtx, lockPath, curVal, []byte{}, paxos.QuorumMajority, true)
 	if fbErr != nil {
 		return preferMajority, &paxosv1.ReleaseLockResponse{Success: false, Message: fmt.Sprintf("failed to release lock at %s: %v", lockPath, fbErr)}, nil
 	}
@@ -454,7 +440,7 @@ func (a *UserAPI) RenewLock(ctx context.Context, req *paxosv1.RenewLockRequest) 
 		newVal, _ := json.Marshal(newLock)
 
 		stepCtx, stepCancel := context.WithDeadline(ctx, time.Unix(0, snap.data.ExpiresAt))
-		resp, err := a.CompareAndWrite(stepCtx, snap.path, snap.raw, newVal, paxos.QuorumMajority)
+		resp, err := a.compareAndWrite(stepCtx, snap.path, snap.raw, newVal, paxos.QuorumMajority, true)
 		stepCancel()
 		if err != nil {
 			return &paxosv1.RenewLockResponse{Success: false, Message: fmt.Sprintf("failed to renew lock at %s: %v", snap.path, err)}, nil
@@ -470,7 +456,7 @@ func (a *UserAPI) RenewLock(ctx context.Context, req *paxosv1.RenewLockRequest) 
 							continue
 						}
 						retryCtx, retryCancel := context.WithDeadline(ctx, time.Unix(0, curLock.ExpiresAt))
-						retryResp, retryErr := a.CompareAndWrite(retryCtx, snap.path, curVal, newVal, paxos.QuorumMajority)
+						retryResp, retryErr := a.compareAndWrite(retryCtx, snap.path, curVal, newVal, paxos.QuorumMajority, true)
 						retryCancel()
 						if retryErr == nil && retryResp.GetSuccess() {
 							continue

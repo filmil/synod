@@ -139,39 +139,28 @@ func parseVersionedSlotKey(slotKey string) (string, bool) {
 }
 
 func ancestorLockPaths(key string) []string {
-	if err := state.ValidateKey(key); err != nil {
-		return nil
+	return validate.LockPathsForKey(key, false)
+}
+
+func parseGuardedLockSlot(slotKey string) (dataKey string, ancestorLocks []string, isLockRecord bool, ok bool) {
+	dataKey, ok = parseVersionedSlotKey(slotKey)
+	if !ok || dataKey == constants.PeersKey {
+		return "", nil, false, false
 	}
-	var parts []string
-	for _, part := range strings.Split(key, "/") {
-		if part != "" {
-			parts = append(parts, part)
-		}
+	ancestorLocks = ancestorLockPaths(dataKey)
+	isLockRecord = validate.IsLockRecordKey(dataKey)
+	if len(ancestorLocks) == 0 && !isLockRecord {
+		return "", nil, false, false
 	}
-	if len(parts) <= 1 {
-		return nil
-	}
-	var lockPaths []string
-	currentPath := ""
-	for _, part := range parts[:len(parts)-1] {
-		currentPath += "/" + part
-		if part == constants.LockableSegment {
-			lockPaths = append(lockPaths, currentPath)
-		}
-	}
-	return lockPaths
+	return dataKey, ancestorLocks, isLockRecord, true
 }
 
 func parseLockProtectedSlot(slotKey string) (string, []string, bool) {
-	dataKey, ok := parseVersionedSlotKey(slotKey)
-	if !ok || dataKey == constants.PeersKey {
+	dataKey, ancestorLocks, isLockRecord, ok := parseGuardedLockSlot(slotKey)
+	if !ok || (!isLockRecord && len(ancestorLocks) == 0) {
 		return "", nil, false
 	}
-	lockPaths := ancestorLockPaths(dataKey)
-	if len(lockPaths) == 0 {
-		return "", nil, false
-	}
-	return dataKey, lockPaths, true
+	return dataKey, ancestorLocks, true
 }
 
 func isLockProtectedSlot(slotKey string) bool {
@@ -360,6 +349,56 @@ func (c *Cell) validateMembershipAccept(ctx context.Context, reqAgentID string, 
 	return nil
 }
 
+func (c *Cell) verifyLockRecordMutation(ctx context.Context, lockKey, holder string, payload []byte, failOpenOnSyncErr bool) error {
+	if len(c.GetActivePeers()) > 0 {
+		if ctx.Err() != nil {
+			if failOpenOnSyncErr {
+				return nil
+			}
+			return fmt.Errorf("lock record verification canceled for %s: %w", lockKey, ctx.Err())
+		}
+		syncCtx, syncCancel := context.WithTimeout(ctx, maxPaxosRoundTimeout)
+		syncErr := c.SyncKeyQuorum(syncCtx, lockKey, QuorumMajority)
+		syncCancel()
+		if syncErr != nil {
+			if failOpenOnSyncErr {
+				if ctx.Err() != nil {
+					return nil
+				}
+			} else {
+				return fmt.Errorf("unable to refresh lock record %s against majority for %s: %w", lockKey, holder, syncErr)
+			}
+		}
+	}
+	now := time.Now()
+	curRaw, _, _, deleted, err := c.store.GetKVEntry(lockKey)
+	if err != nil {
+		return fmt.Errorf("failed to read lock record %s: %w", lockKey, err)
+	}
+	if !deleted && len(curRaw) > 0 {
+		curHolder, curExp, dErr := validate.DecodeLockLease(curRaw, now)
+		if dErr != nil {
+			return fmt.Errorf("corrupt existing lock record at %s: %w", lockKey, dErr)
+		}
+		if curExp > now.UnixNano() && curHolder != holder {
+			return fmt.Errorf("lock record %s actively held by %s", lockKey, curHolder)
+		}
+	}
+	if len(payload) > 0 {
+		propHolder, propExp, dErr := validate.DecodeLockLease(payload, now)
+		if dErr != nil {
+			return fmt.Errorf("invalid proposed lock record at %s: %w", lockKey, dErr)
+		}
+		if propHolder != holder {
+			return fmt.Errorf("proposed lock record %s agent_id %q does not match sender %q", lockKey, propHolder, holder)
+		}
+		if propExp <= now.UnixNano() {
+			return fmt.Errorf("proposed lock record %s is already expired", lockKey)
+		}
+	}
+	return nil
+}
+
 func (c *Cell) validateAdopt(ctx context.Context, key string, acceptedID *paxosv1.ProposalID, val []byte) error {
 	if isScrubbedSlotEnvelope(val) {
 		return nil
@@ -370,11 +409,11 @@ func (c *Cell) validateAdopt(ctx context.Context, key string, acceptedID *paxosv
 	if c.getLockChecker() == nil {
 		return nil
 	}
-	dataKey, lockPaths, ok := parseLockProtectedSlot(key)
+	dataKey, lockPaths, isLockRecord, ok := parseGuardedLockSlot(key)
 	if !ok {
 		return nil
 	}
-	mode, authorID, _, _, isV2 := unwrapSlotEnvelope(val)
+	mode, authorID, _, payload, isV2 := unwrapSlotEnvelope(val)
 	if isV2 && mode == "p2c" {
 		return nil
 	}
@@ -384,8 +423,15 @@ func (c *Cell) validateAdopt(ctx context.Context, key string, acceptedID *paxosv
 	if authorID == "" {
 		return nil
 	}
-	if err := c.verifyActiveLockHolder(ctx, lockPaths, authorID, true); err != nil {
-		return fmt.Errorf("refusing unchosen orphan adoption on %s: %w", dataKey, err)
+	if len(lockPaths) > 0 {
+		if err := c.verifyActiveLockHolder(ctx, lockPaths, authorID, true); err != nil {
+			return fmt.Errorf("refusing unchosen orphan adoption on %s: %w", dataKey, err)
+		}
+	}
+	if isLockRecord {
+		if err := c.verifyLockRecordMutation(ctx, dataKey, authorID, payload, true); err != nil {
+			return fmt.Errorf("refusing unchosen lock-record orphan adoption on %s: %w", dataKey, err)
+		}
 	}
 	return nil
 }
@@ -397,11 +443,11 @@ func (c *Cell) validateAccept(ctx context.Context, req *paxosv1.AcceptRequest) e
 	if c.getLockChecker() == nil {
 		return nil
 	}
-	dataKey, lockPaths, ok := parseLockProtectedSlot(req.Key)
+	dataKey, lockPaths, isLockRecord, ok := parseGuardedLockSlot(req.Key)
 	if !ok {
 		return nil
 	}
-	mode, authorID, _, _, isV2 := unwrapSlotEnvelope(req.Value)
+	mode, authorID, _, payload, isV2 := unwrapSlotEnvelope(req.Value)
 	// Never block Phase-1-adopted P2c writes or legacy v1 envelopes on Accept
 	// (preserving Paxos P2c safety for ReadRepair and ResolveSlot).
 	if !isV2 || mode != "fresh" {
@@ -415,8 +461,15 @@ func (c *Cell) validateAccept(ctx context.Context, req *paxosv1.AcceptRequest) e
 	if holder == "" {
 		holder = req.AgentId
 	}
-	if err := c.verifyActiveLockHolder(ctx, lockPaths, holder, false); err != nil {
-		return fmt.Errorf("refusing fresh Accept on %s: %w", dataKey, err)
+	if len(lockPaths) > 0 {
+		if err := c.verifyActiveLockHolder(ctx, lockPaths, holder, false); err != nil {
+			return fmt.Errorf("refusing fresh Accept on %s: %w", dataKey, err)
+		}
+	}
+	if isLockRecord {
+		if err := c.verifyLockRecordMutation(ctx, dataKey, holder, payload, false); err != nil {
+			return fmt.Errorf("refusing fresh lock-record Accept on %s: %w", dataKey, err)
+		}
 	}
 	return nil
 }
@@ -751,6 +804,20 @@ func (c *Cell) SetLockChecker(checker func(ctx context.Context, key string) erro
 	c.lockChecker = checker
 }
 
+// SetDefaultLockChecker installs checker only if no lock checker has been
+// configured yet, allowing servers to fail closed by default without
+// overriding an explicit caller policy.
+//
+// Parameters:
+//   - checker: lock validation callback to install when none is currently set.
+func (c *Cell) SetDefaultLockChecker(checker func(ctx context.Context, key string) error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.lockChecker == nil {
+		c.lockChecker = checker
+	}
+}
+
 func (c *Cell) getLockChecker() func(ctx context.Context, key string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1029,7 +1096,7 @@ func (c *Cell) ProposeSlot(ctx context.Context, key string, targetVersion uint64
 
 	var beforeFreshAccept func() error
 	proposedRaw := wrapSlotValue(opID, value)
-	if len(ancestorLockPaths(key)) > 0 {
+	if len(ancestorLockPaths(key)) > 0 || validate.IsLockRecordKey(key) {
 		if strings.ContainsAny(c.agentID, "\x00\x01") {
 			return false, false, backoff.Permanent(fmt.Errorf("invalid agentID containing control delimiter"))
 		}
@@ -1114,7 +1181,7 @@ func (c *Cell) ResolveSlot(ctx context.Context, key string, targetVersion uint64
 		return false, err
 	}
 	proposedRaw := wrapSlotValue(opID, value)
-	if len(ancestorLockPaths(key)) > 0 {
+	if len(ancestorLockPaths(key)) > 0 || validate.IsLockRecordKey(key) {
 		if strings.ContainsAny(c.agentID, "\x00\x01") {
 			return false, backoff.Permanent(fmt.Errorf("invalid agentID containing control delimiter"))
 		}
@@ -1226,6 +1293,9 @@ func (c *Cell) Propose(ctx context.Context, key string, value []byte, qt QuorumT
 	}
 	if key == constants.PeersKey {
 		return fmt.Errorf("membership key %s must use ProposeMembership", key)
+	}
+	if validate.IsLockRecordKey(key) {
+		return fmt.Errorf("lock key %s must use AcquireLock, RenewLock, or ReleaseLock", key)
 	}
 	opID := uuid.New().String()
 	var pendingSlot uint64
@@ -1941,7 +2011,7 @@ func (c *Cell) catchUp(ctx context.Context, p PeerClient, key string) error {
 		} else if curAccID == nil {
 			slotVal := val
 			if resp.Type != "membership" && key != constants.PeersKey {
-				if len(ancestorLockPaths(key)) > 0 {
+				if len(ancestorLockPaths(key)) > 0 || validate.IsLockRecordKey(key) {
 					slotVal = wrapAuthorSlotValue("p2c", "", "", val)
 				} else {
 					slotVal = wrapSlotValue("", val)

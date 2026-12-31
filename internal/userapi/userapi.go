@@ -13,6 +13,7 @@ import (
 	"github.com/filmil/synod/internal/constants"
 	"github.com/filmil/synod/internal/paxos"
 	"github.com/filmil/synod/internal/state"
+	"github.com/filmil/synod/internal/validate"
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
 	"github.com/golang/glog"
 	"github.com/google/uuid"
@@ -169,7 +170,9 @@ func (a *UserAPI) Read(ctx context.Context, key string, quorum paxosv1.ReadQuoru
 // CompareAndWrite performs a single-slot Compare-and-Swap on key using a
 // unique operation token so concurrent callers never overwrite a lost slot or
 // report duplicate wins for identical target values. Uncertain Phase 2 errors
-// are resolved against a quorum via ResolveSlot before retrying.
+// are resolved against a quorum via ResolveSlot before retrying. Public calls
+// reject cluster membership keys and _lockable lock-record keys before any
+// sync or consensus side effects.
 //
 // Parameters:
 //   - ctx: context bounding sync, resolution, and proposal RPCs.
@@ -180,10 +183,15 @@ func (a *UserAPI) Read(ctx context.Context, key string, quorum paxosv1.ReadQuoru
 //
 // Returns a CompareAndWriteResponse with Success=true and the committed Version
 // when this operation won consensus, or Success=false with Message explaining
-// why it failed (including invalid keys, lock refusals, or value mismatch).
-// The error return is reserved for unexpected internal errors; retry/failure
-// outcomes are reported via CompareAndWriteResponse.
+// why it failed (including invalid keys, reserved membership/lock keys, lock
+// refusals, or value mismatch). The error return is reserved for unexpected
+// internal errors; retry/failure outcomes are reported via
+// CompareAndWriteResponse.
 func (a *UserAPI) CompareAndWrite(ctx context.Context, key string, oldValue, newValue []byte, qt paxos.QuorumType) (*paxosv1.CompareAndWriteResponse, error) {
+	return a.compareAndWrite(ctx, key, oldValue, newValue, qt, false)
+}
+
+func (a *UserAPI) compareAndWrite(ctx context.Context, key string, oldValue, newValue []byte, qt paxos.QuorumType, allowLockKey bool) (*paxosv1.CompareAndWriteResponse, error) {
 	if err := state.ValidateKey(key); err != nil {
 		return &paxosv1.CompareAndWriteResponse{
 			Success: false,
@@ -194,6 +202,12 @@ func (a *UserAPI) CompareAndWrite(ctx context.Context, key string, oldValue, new
 		return &paxosv1.CompareAndWriteResponse{
 			Success: false,
 			Message: fmt.Sprintf("membership key %s must use ProposeMembership", key),
+		}, nil
+	}
+	if !allowLockKey && validate.IsLockRecordKey(key) {
+		return &paxosv1.CompareAndWriteResponse{
+			Success: false,
+			Message: fmt.Sprintf("lock key %s must use AcquireLock, RenewLock, or ReleaseLock", key),
 		}, nil
 	}
 
