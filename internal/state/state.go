@@ -961,14 +961,17 @@ func (s *Store) CommitKV(key string, value []byte, valType string, version uint6
 // CommitKVAndSeedAcceptor atomically validates and commits a KV entry and,
 // when slotKey is non-empty and kv_store actually advanced to version, seeds
 // acceptor_state in the same SQLite transaction (enforcing Paxos P2b so an
-// existing promised/accepted ballot >= slotID is never overwritten).
+// existing promised ballot > slotID or accepted ballot >= slotID is never
+// overwritten; equal promised ballots with no accepted ballot >= slotID are
+// allowed).
 //
 // Parameters:
 //   - key: validated absolute Unix-style KV key.
 //   - value: raw value bytes (empty marks the entry deleted).
 //   - valType: "membership" iff key == constants.PeersKey, else "data".
 //   - version: consensus version in [1, math.MaxInt64].
-//   - slotKey: optional versioned acceptor slot key to seed on commit ("" skips).
+//   - slotKey: optional versioned acceptor slot key to seed on commit ("" skips;
+//     when non-empty it must equal "<key>@<version>").
 //   - slotID: proposal ID to record when slotKey is non-empty (must be non-nil
 //     with Number <= math.MaxInt64).
 //   - slotVal: raw acceptor slot bytes to persist when slotKey is seeded.
@@ -996,6 +999,9 @@ func (s *Store) CommitKVAndSeedAcceptor(key string, value []byte, valType string
 	if slotKey != "" {
 		if err := ValidateSlotKey(slotKey); err != nil {
 			return false, err
+		}
+		if wantSlot := fmt.Sprintf("%s@%d", key, version); slotKey != wantSlot {
+			return false, fmt.Errorf("slot key %q does not match %q", slotKey, wantSlot)
 		}
 		if slotID == nil {
 			return false, fmt.Errorf("proposal ID is required")
@@ -1030,10 +1036,34 @@ func (s *Store) CommitKVAndSeedAcceptor(key string, value []byte, valType string
 		Deleted: deleted,
 	}
 
+	committed, err := s.commitKVAndSeedAcceptorLocked(key, value, valType, version, deleted, parsedPeers, slotKey, slotID, slotVal)
+	if err != nil || !committed {
+		return committed, err
+	}
+	s.notifyWatchers(entry)
+	return true, nil
+}
+
+// commitKVAndSeedAcceptorLocked executes the KV upsert and optional
+// acceptor_state seed inside a single SQLite transaction while holding s.mu.
+// Deferring s.mu.Unlock before deferring tx.Rollback ensures LIFO rollback
+// always completes before s.mu is released.
+func (s *Store) commitKVAndSeedAcceptorLocked(
+	key string,
+	value []byte,
+	valType string,
+	version uint64,
+	deleted bool,
+	parsedPeers map[string]PeerInfo,
+	slotKey string,
+	slotID *paxosv1.ProposalID,
+	slotVal []byte,
+) (bool, error) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	tx, err := s.db.Begin()
 	if err != nil {
-		s.mu.Unlock()
 		return false, fmt.Errorf("failed to begin KV commit transaction: %w", err)
 	}
 	defer tx.Rollback()
@@ -1048,22 +1078,18 @@ func (s *Store) CommitKVAndSeedAcceptor(key string, value []byte, valType string
 		WHERE excluded.version > COALESCE(kv_store.version, 0)`,
 		key, value, valType, int64(version), deleted)
 	if err != nil {
-		s.mu.Unlock()
 		return false, fmt.Errorf("failed to commit KV: %w", err)
 	}
 	rows, raErr := res.RowsAffected()
 	if raErr != nil {
-		s.mu.Unlock()
 		return false, fmt.Errorf("failed to check affected rows for %s: %w", key, raErr)
 	}
 	if rows == 0 {
-		s.mu.Unlock()
 		return false, nil
 	}
 	if slotKey != "" {
 		curPromised, curAccepted, _, gErr := s.getAcceptorStateWith(tx, slotKey)
 		if gErr != nil {
-			s.mu.Unlock()
 			return false, fmt.Errorf("failed to read acceptor state for %s: %w", slotKey, gErr)
 		}
 		if compareProposalID(slotID, curPromised) >= 0 && (curAccepted == nil || compareProposalID(slotID, curAccepted) > 0) {
@@ -1077,20 +1103,16 @@ func (s *Store) CommitKVAndSeedAcceptor(key string, value []byte, valType string
 					accepted_id_agent = excluded.accepted_id_agent,
 					accepted_value = excluded.accepted_value`,
 				slotKey, int64(slotID.Number), slotID.AgentId, int64(slotID.Number), slotID.AgentId, slotVal); aErr != nil {
-				s.mu.Unlock()
 				return false, fmt.Errorf("failed to seed acceptor state for %s: %w", slotKey, aErr)
 			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		s.mu.Unlock()
 		return false, fmt.Errorf("failed to commit KV transaction for %s: %w", key, err)
 	}
 	if key == constants.PeersKey {
 		s.members = parsedPeers
 	}
-	s.mu.Unlock()
-	s.notifyWatchers(entry)
 	return true, nil
 }
 

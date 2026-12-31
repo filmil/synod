@@ -473,8 +473,8 @@ func joinCluster(
 			return
 		}
 	} else {
-		if kvResp.Type != "membership" {
-			glog.Errorf("Ignoring peers response from %s with unexpected type %q", joinedAgentID, kvResp.Type)
+		if kvResp.Type != "membership" || len(kvResp.Value) == 0 {
+			glog.Errorf("Ignoring invalid peers response from %s (type=%q len=%d)", joinedAgentID, kvResp.Type, len(kvResp.Value))
 			return
 		}
 		slotKey := fmt.Sprintf("%s@%d", constants.PeersKey, kvResp.Version)
@@ -496,7 +496,18 @@ func joinCluster(
 		glog.Errorf("Failed to read local membership after joining %s: %v", joinedAgentID, mErr)
 		return
 	} else if _, exists := members[joinedAgentID]; !exists {
-		if err := store.AddMember(joinedAgentID, state.PeerInfo{ShortName: "Unknown", GRPCAddr: peerAddress}); err != nil {
+		canonAddr, aErr := validate.ValidatePeerAddr(peerAddress)
+		if aErr != nil {
+			glog.Errorf("Invalid join peer address %q for %s: %v", peerAddress, joinedAgentID, aErr)
+			return
+		}
+		candidate := state.PeerInfo{ShortName: "Unknown", GRPCAddr: canonAddr}
+		members[joinedAgentID] = candidate
+		if vErr := state.ValidatePeersMap(members); vErr != nil {
+			glog.Errorf("Refusing join peer %s at %s: %v", joinedAgentID, canonAddr, vErr)
+			return
+		}
+		if err := store.AddMember(joinedAgentID, candidate); err != nil {
 			glog.Errorf("Failed to add join peer to membership: %v", err)
 			return
 		}
