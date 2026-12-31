@@ -33,6 +33,9 @@ type Identity struct {
 
 // Generate creates a new self-signed X.509 certificate and ECDSA private key.
 func Generate(shortName string) (*Identity, error) {
+	if err := validate.ValidateShortName(shortName); err != nil {
+		return nil, fmt.Errorf("invalid short name for identity: %w", err)
+	}
 	priv, err := newPrivateKey()
 	if err != nil {
 		return nil, err

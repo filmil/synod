@@ -198,11 +198,12 @@ func (c *Cell) hasLocalActiveLock(lockPath, holder string) bool {
 	if err != nil || deleted || len(raw) == 0 {
 		return false
 	}
-	var lease lockLeaseRecord
-	if err := json.Unmarshal(raw, &lease); err != nil {
+	now := time.Now()
+	agentID, expiresAt, err := validate.DecodeLockLease(raw, now)
+	if err != nil {
 		return false
 	}
-	return lease.AgentID == holder && lease.ExpiresAt > time.Now().UnixNano()
+	return agentID == holder && expiresAt > now.UnixNano()
 }
 
 // verifyActiveLockHolder checks that holder holds an unexpired lease on every
@@ -325,9 +326,9 @@ func (c *Cell) validateMembershipAccept(ctx context.Context, reqAgentID string, 
 		return nil
 	}
 	_, payload := unwrapSlotValue(rawVal)
-	var newPeers map[string]state.PeerInfo
-	if err := json.Unmarshal(payload, &newPeers); err != nil {
-		return fmt.Errorf("failed to unmarshal proposed peers: %w", err)
+	newPeers, err := state.ParsePeersMap(payload)
+	if err != nil {
+		return fmt.Errorf("failed to parse proposed peers: %w", err)
 	}
 	if err := validateAndCanonicalizePeerMap(newPeers); err != nil {
 		return err
@@ -797,9 +798,9 @@ func (c *Cell) committedElectorateSize() (total int, isMember bool, err error) {
 	if ver == 0 || deleted || len(val) == 0 {
 		return 1, true, nil
 	}
-	var committed map[string]state.PeerInfo
-	if err := json.Unmarshal(val, &committed); err != nil {
-		glog.Warningf("Cell(%s): failed to unmarshal %s for electorate sizing: %v", c.agentID, constants.PeersKey, err)
+	committed, err := state.ParsePeersMap(val)
+	if err != nil {
+		glog.Warningf("Cell(%s): failed to parse %s for electorate sizing: %v", c.agentID, constants.PeersKey, err)
 		return 0, false, err
 	}
 	if len(committed) == 0 {
@@ -1011,8 +1012,8 @@ func (c *Cell) ProposeSlot(ctx context.Context, key string, targetVersion uint64
 	if targetVersion == 0 {
 		return false, false, backoff.Permanent(fmt.Errorf("targetVersion must be >= 1"))
 	}
-	if opID == "" || strings.ContainsAny(opID, "\x00\x01") {
-		return false, false, backoff.Permanent(fmt.Errorf("invalid proposal opID"))
+	if err := validate.ValidateToken(opID); err != nil {
+		return false, false, backoff.Permanent(fmt.Errorf("invalid proposal opID: %w", err))
 	}
 	if checker := c.getLockChecker(); checker != nil {
 		if err := checker(ctx, key); err != nil {
@@ -1097,8 +1098,8 @@ func (c *Cell) ResolveSlot(ctx context.Context, key string, targetVersion uint64
 	if targetVersion == 0 {
 		return false, backoff.Permanent(fmt.Errorf("targetVersion must be >= 1"))
 	}
-	if opID == "" || strings.ContainsAny(opID, "\x00\x01") {
-		return false, backoff.Permanent(fmt.Errorf("invalid proposal opID"))
+	if err := validate.ValidateToken(opID); err != nil {
+		return false, backoff.Permanent(fmt.Errorf("invalid proposal opID: %w", err))
 	}
 
 	beforeFreshAccept := func() error {
@@ -1326,10 +1327,11 @@ func (c *Cell) updateMembership(ctx context.Context, opName string, mutate func(
 			return backoff.Permanent(fmt.Errorf("version overflow for key %s", key))
 		}
 		peers := make(map[string]state.PeerInfo)
-		if val != nil {
-			if err := json.Unmarshal(val, &peers); err != nil {
-				glog.Errorf("Cell(%s): Failed to unmarshal peers map: %v", c.agentID, err)
-				peers = make(map[string]state.PeerInfo)
+		if len(val) > 0 {
+			var pErr error
+			peers, pErr = state.ParsePeersMap(val)
+			if pErr != nil {
+				return backoff.Permanent(fmt.Errorf("corrupt %s payload: %w", key, pErr))
 			}
 		}
 
@@ -1391,6 +1393,12 @@ func (c *Cell) updateMembership(ctx context.Context, opName string, mutate func(
 // and rejecting duplicates (including dual-stack loopback aliases) across
 // distinct members.
 func (c *Cell) ProposeMembership(ctx context.Context, agentID string, info state.PeerInfo) error {
+	if err := validate.ValidateIdentifier(agentID); err != nil {
+		return backoff.Permanent(fmt.Errorf("invalid agent_id: %w", err))
+	}
+	if err := validate.ValidateShortName(info.ShortName); err != nil {
+		return backoff.Permanent(fmt.Errorf("invalid short_name: %w", err))
+	}
 	if info.GRPCAddr != "" {
 		canon, err := validate.ValidatePeerAddr(info.GRPCAddr)
 		if err != nil {
@@ -1523,9 +1531,9 @@ func (c *Cell) UpdatePeerEndpoint(agentID, grpcAddr, httpURL string) {
 
 // ApplyMembershipChange updates the local state to reflect a new cluster membership map.
 func (c *Cell) ApplyMembershipChange(value []byte) {
-	var peers map[string]state.PeerInfo
-	if err := json.Unmarshal(value, &peers); err != nil {
-		glog.Errorf("Cell(%s): Failed to unmarshal membership map: %v", c.agentID, err)
+	peers, err := state.ParsePeersMap(value)
+	if err != nil {
+		glog.Errorf("Cell(%s): Failed to parse membership map: %v", c.agentID, err)
 		return
 	}
 	c.store.SetMembers(peers)

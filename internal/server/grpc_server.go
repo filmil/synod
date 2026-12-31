@@ -94,6 +94,20 @@ func (s *PaxosServer) JoinCluster(ctx context.Context, req *paxosv1.JoinClusterR
 		cert = certDER
 	}
 
+	if err := validate.ValidateIdentifier(req.AgentId); err != nil {
+		return &paxosv1.JoinClusterResponse{
+			AgentId: s.agentID,
+			Success: false,
+			Message: err.Error(),
+		}, nil
+	}
+	if err := validate.ValidateShortName(req.ShortName); err != nil {
+		return &paxosv1.JoinClusterResponse{
+			AgentId: s.agentID,
+			Success: false,
+			Message: err.Error(),
+		}, nil
+	}
 	canonGRPC, gErr := validate.ValidatePeerAddr(req.HostPort)
 	if gErr != nil {
 		return &paxosv1.JoinClusterResponse{

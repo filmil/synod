@@ -5,7 +5,6 @@ package state
 import (
 	"bytes"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"math"
 	"strings"
@@ -20,29 +19,27 @@ import (
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
 )
 
-const schemaVersion = 1
+const (
+	schemaVersion       = 1
+	maxPeersMapRawBytes = 4 << 20
+)
 
-// ValidateKey ensures the provided key is a valid absolute Unix path.
-// It does not support '.' or '..' segments.
+// ValidateKey delegates to validate.ValidateKey, ensuring key is a valid
+// absolute Unix-style path conforming to Synod's strict rune and segment
+// allowlist.
 func ValidateKey(key string) error {
-	if !strings.HasPrefix(key, "/") {
-		return fmt.Errorf("key must be an absolute path (starting with /): %s", key)
-	}
-	parts := strings.Split(key, "/")
-	for _, part := range parts {
-		if part == "." || part == ".." {
-			return fmt.Errorf("key cannot contain '.' or '..' segments: %s", key)
-		}
-	}
-	// Also ensure no double slashes, though Split handles them as empty strings
-	// If we want to be strict about no empty segments (other than the first one)
-	for i, part := range parts {
-		if i > 0 && part == "" && i < len(parts)-1 {
-			// This would catch /foo//bar
-			return fmt.Errorf("key cannot contain empty segments: %s", key)
-		}
-	}
-	return nil
+	return validate.ValidateKey(key)
+}
+
+// ValidateSlotKey delegates to validate.ValidateSlotKey, validating plain KV
+// keys and versioned Paxos slot keys ("<key>@<version>").
+//
+// Parameters:
+//   - slotKey: plain KV key or versioned slot key to validate.
+//
+// Returns nil if slotKey is valid, or an error otherwise.
+func ValidateSlotKey(slotKey string) error {
+	return validate.ValidateSlotKey(slotKey)
 }
 
 // Store manages the persistence of agent state, including Paxos variables,
@@ -217,7 +214,7 @@ func (s *Store) init() error {
 	var peersDeleted bool
 	err = s.db.QueryRow("SELECT value, deleted FROM kv_store WHERE key = ?", constants.PeersKey).Scan(&peersRaw, &peersDeleted)
 	if err == nil && !peersDeleted && len(peersRaw) > 0 {
-		peers, parseErr := parsePeersMap(peersRaw)
+		peers, parseErr := ParsePeersMap(peersRaw)
 		if parseErr != nil {
 			return fmt.Errorf("failed to unmarshal persisted %s: %w", constants.PeersKey, parseErr)
 		}
@@ -364,8 +361,11 @@ func (s *Store) SaveIdentity(ident *identity.Identity, passphrase string) error 
 	return tx.Commit()
 }
 
-// SetShortName updates the human-readable short name for this node.
+// SetShortName validates and updates the human-readable short name for this node.
 func (s *Store) SetShortName(shortName string) error {
+	if err := validate.ValidateShortName(shortName); err != nil {
+		return err
+	}
 	_, err := s.db.Exec("INSERT INTO agent_info (key, value) VALUES ('short_name', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", shortName)
 	if err != nil {
 		return fmt.Errorf("failed to set short name: %w", err)
@@ -441,7 +441,7 @@ func (s *Store) getAcceptorStateLocked(key string) (promisedID *paxosv1.Proposal
 // GetAcceptorState retrieves the highest promised and accepted proposal IDs, and the
 // accepted value for a given key.
 func (s *Store) GetAcceptorState(key string) (promisedID *paxosv1.ProposalID, acceptedID *paxosv1.ProposalID, acceptedValue []byte, err error) {
-	if err := ValidateKey(key); err != nil {
+	if err := ValidateSlotKey(key); err != nil {
 		return nil, nil, nil, err
 	}
 	s.mu.RLock()
@@ -478,7 +478,7 @@ func (s *Store) MaxAcceptorProposalNumber() (uint64, error) {
 // SetPromisedID records a promise not to accept proposals with a lower ID for a given key.
 // It never lowers an existing higher promise.
 func (s *Store) SetPromisedID(key string, id *paxosv1.ProposalID) error {
-	if err := ValidateKey(key); err != nil {
+	if err := ValidateSlotKey(key); err != nil {
 		return err
 	}
 	if id == nil {
@@ -486,6 +486,11 @@ func (s *Store) SetPromisedID(key string, id *paxosv1.ProposalID) error {
 	}
 	if id.Number > math.MaxInt64 {
 		return fmt.Errorf("proposal ID number %d exceeds int64 range", id.Number)
+	}
+	if id.AgentId != "" {
+		if err := validate.ValidateIdentifier(id.AgentId); err != nil {
+			return fmt.Errorf("invalid proposal agent_id: %w", err)
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -526,7 +531,7 @@ func (s *Store) SetPromisedID(key string, id *paxosv1.ProposalID) error {
 // Returns nil on commit, or an error if key/id validation or SQLite operations
 // fail (rolling back both writes).
 func (s *Store) SetPromisedIDAndLog(key string, id *paxosv1.ProposalID, msgType, sender, receiver string, message, reply []byte) error {
-	if err := ValidateKey(key); err != nil {
+	if err := ValidateSlotKey(key); err != nil {
 		return err
 	}
 	if id == nil {
@@ -534,6 +539,11 @@ func (s *Store) SetPromisedIDAndLog(key string, id *paxosv1.ProposalID, msgType,
 	}
 	if id.Number > math.MaxInt64 {
 		return fmt.Errorf("proposal ID number %d exceeds int64 range", id.Number)
+	}
+	if id.AgentId != "" {
+		if err := validate.ValidateIdentifier(id.AgentId); err != nil {
+			return fmt.Errorf("invalid proposal agent_id: %w", err)
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -574,7 +584,7 @@ func (s *Store) SetPromisedIDAndLog(key string, id *paxosv1.ProposalID, msgType,
 // To uphold Paxos P2b and prevent equivocation, calls with id < promised_id or
 // id <= accepted_id are ignored without mutating persisted state.
 func (s *Store) SetAcceptedValue(key string, id *paxosv1.ProposalID, value []byte) error {
-	if err := ValidateKey(key); err != nil {
+	if err := ValidateSlotKey(key); err != nil {
 		return err
 	}
 	if id == nil {
@@ -582,6 +592,11 @@ func (s *Store) SetAcceptedValue(key string, id *paxosv1.ProposalID, value []byt
 	}
 	if id.Number > math.MaxInt64 {
 		return fmt.Errorf("proposal ID number %d exceeds int64 range", id.Number)
+	}
+	if id.AgentId != "" {
+		if err := validate.ValidateIdentifier(id.AgentId); err != nil {
+			return fmt.Errorf("invalid proposal agent_id: %w", err)
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -630,7 +645,7 @@ func (s *Store) SetAcceptedValue(key string, id *paxosv1.ProposalID, value []byt
 // Returns nil on commit, or an error if key/id validation or SQLite operations
 // fail (rolling back both writes).
 func (s *Store) SetAcceptedValueAndLog(key string, id *paxosv1.ProposalID, value []byte, msgType, sender, receiver string, message, reply []byte) error {
-	if err := ValidateKey(key); err != nil {
+	if err := ValidateSlotKey(key); err != nil {
 		return err
 	}
 	if id == nil {
@@ -638,6 +653,11 @@ func (s *Store) SetAcceptedValueAndLog(key string, id *paxosv1.ProposalID, value
 	}
 	if id.Number > math.MaxInt64 {
 		return fmt.Errorf("proposal ID number %d exceeds int64 range", id.Number)
+	}
+	if id.AgentId != "" {
+		if err := validate.ValidateIdentifier(id.AgentId); err != nil {
+			return fmt.Errorf("invalid proposal agent_id: %w", err)
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -697,8 +717,17 @@ func (p PeerInfo) Equal(other PeerInfo) bool {
 	return bytes.Equal(p.Certificate, other.Certificate)
 }
 
-// AddMember adds or updates a peer in the in-memory membership map.
+// AddMember validates agentID and info's non-empty ShortName, then adds or
+// updates a peer in the in-memory membership map.
 func (s *Store) AddMember(agentID string, info PeerInfo) error {
+	if err := validate.ValidateIdentifier(agentID); err != nil {
+		return fmt.Errorf("invalid member agent_id: %w", err)
+	}
+	if info.ShortName != "" {
+		if err := validate.ValidateShortName(info.ShortName); err != nil {
+			return fmt.Errorf("invalid member short_name: %w", err)
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.members[agentID] = info
@@ -813,13 +842,42 @@ func (s *Store) notifyWatchers(entry KVEntry) {
 	}
 }
 
-func parsePeersMap(raw []byte) (map[string]PeerInfo, error) {
+// ParsePeersMap strictly decodes a /_internal/peers JSON object (rejecting
+// unknown fields, trailing tokens, and oversized payloads), normalizing explicit
+// JSON "null" to an empty map, and validates every entry's agent ID, non-empty
+// ShortName, non-empty GRPCAddr, and non-empty HTTPURL.
+//
+// Parameters:
+//   - raw: JSON bytes representing map[string]PeerInfo (or "null").
+//
+// Returns the validated membership map, or an error on schema or field violation.
+func ParsePeersMap(raw []byte) (map[string]PeerInfo, error) {
 	var peers map[string]PeerInfo
-	if err := json.Unmarshal(raw, &peers); err != nil {
+	if err := validate.DecodeJSONStrict(raw, maxPeersMapRawBytes, &peers); err != nil {
 		return nil, err
 	}
 	if peers == nil {
-		peers = make(map[string]PeerInfo)
+		return make(map[string]PeerInfo), nil
+	}
+	for id, info := range peers {
+		if err := validate.ValidateIdentifier(id); err != nil {
+			return nil, fmt.Errorf("invalid peer agent_id %q: %w", id, err)
+		}
+		if info.ShortName != "" {
+			if err := validate.ValidateShortName(info.ShortName); err != nil {
+				return nil, fmt.Errorf("invalid short_name for peer %s: %w", id, err)
+			}
+		}
+		if info.GRPCAddr != "" {
+			if _, err := validate.ValidatePeerAddr(info.GRPCAddr); err != nil {
+				return nil, fmt.Errorf("invalid grpc_addr for peer %s: %w", id, err)
+			}
+		}
+		if info.HTTPURL != "" {
+			if _, err := validate.ValidateHTTPURL(info.HTTPURL); err != nil {
+				return nil, fmt.Errorf("invalid http_url for peer %s: %w", id, err)
+			}
+		}
 	}
 	return peers, nil
 }
@@ -840,7 +898,7 @@ func (s *Store) CommitKV(key string, value []byte, valType string, version uint6
 			parsedPeers = make(map[string]PeerInfo)
 		} else {
 			var err error
-			parsedPeers, err = parsePeersMap(value)
+			parsedPeers, err = ParsePeersMap(value)
 			if err != nil {
 				return fmt.Errorf("invalid %s JSON payload: %w", constants.PeersKey, err)
 			}

@@ -5,7 +5,6 @@ package main
 import (
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -158,7 +157,7 @@ func resolveShortName(agentID, current string, existingPeers map[string]state.Pe
 	index := len(existingPeers)
 	shortName := current
 	for {
-		if shortName == "PendingName" || shortName == "" {
+		if shortName == "PendingName" || shortName == "" || validate.ValidateShortName(shortName) != nil {
 			shortName = names.GenerateForIndex(index)
 		}
 		taken := false
@@ -333,8 +332,12 @@ func fetchExistingPeers(joinClient *server.PaxosClient, ident *identity.Identity
 	req := &paxosv1.GetKVEntryRequest{Key: constants.PeersKey}
 	ident.Authenticate(req)
 	kvResp, err := joinClient.GetKVEntry(ctx, req)
-	if err == nil && kvResp.Value != nil {
-		json.Unmarshal(kvResp.Value, &existingPeers)
+	if err == nil && len(kvResp.Value) > 0 {
+		if parsed, pErr := state.ParsePeersMap(kvResp.Value); pErr == nil {
+			existingPeers = parsed
+		} else {
+			glog.Warningf("Ignoring invalid %s response from join peer: %v", constants.PeersKey, pErr)
+		}
 	}
 	return existingPeers
 }
@@ -444,9 +447,9 @@ func bootstrapOrResumeMembership(
 		return false, nil
 	}
 
-	var committed map[string]state.PeerInfo
-	if err := json.Unmarshal(rawPeers, &committed); err != nil {
-		return false, fmt.Errorf("failed to unmarshal persisted %s: %w", constants.PeersKey, err)
+	committed, err := state.ParsePeersMap(rawPeers)
+	if err != nil {
+		return false, fmt.Errorf("failed to parse persisted %s: %w", constants.PeersKey, err)
 	}
 	if len(committed) == 0 {
 		if err := store.AddMember(agentID, selfInfo); err != nil {
