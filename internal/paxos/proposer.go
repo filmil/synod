@@ -353,7 +353,7 @@ func (p *Proposer) proposeTracked(ctx context.Context, key string, proposed []by
 	required := requiredForTotal(total, qt)
 
 	// Phase 1: Prepare
-	promises, rejections, _ := p.sendPrepare(ctx, peers, key, proposalID, nonce, required)
+	promises, rejections, _ := p.sendPrepareForElectorate(ctx, peers, key, proposalID, nonce, required, total, false)
 
 	// Fast-forward our proposal number to be strictly greater than any promised number we saw
 	var highestPromised uint64
@@ -489,7 +489,7 @@ func (p *Proposer) resolveSlot(ctx context.Context, key string, qt QuorumType) (
 		nonce := uuid.New().String()
 		required := requiredForTotal(total, qt)
 
-		promises, rejections, _ := p.sendPrepareWithReachability(ctx, peers, key, proposalID, nonce, required, true)
+		promises, rejections, _ := p.sendPrepareForElectorate(ctx, peers, key, proposalID, nonce, required, total, true)
 		var highestPromised uint64
 		for _, resp := range promises {
 			if resp.HighestPromisedId != nil && resp.HighestPromisedId.Number > highestPromised {
@@ -618,6 +618,13 @@ func hasHigherPromised(highest, cur *paxosv1.ProposalID) bool {
 }
 
 func (p *Proposer) sendPrepareWithReachability(ctx context.Context, peers []PeerClient, key string, id *paxosv1.ProposalID, nonce string, required int, confirmReachable bool) ([]*paxosv1.PromiseResponse, []*paxosv1.PromiseResponse, int) {
+	p.mu.Lock()
+	total := p.totalLocked(peers)
+	p.mu.Unlock()
+	return p.sendPrepareForElectorate(ctx, peers, key, id, nonce, required, total, confirmReachable)
+}
+
+func (p *Proposer) sendPrepareForElectorate(ctx context.Context, peers []PeerClient, key string, id *paxosv1.ProposalID, nonce string, required, electorateTotal int, confirmReachable bool) ([]*paxosv1.PromiseResponse, []*paxosv1.PromiseResponse, int) {
 	if ctx.Err() != nil {
 		return nil, nil, 0
 	}
@@ -727,9 +734,15 @@ func (p *Proposer) sendPrepareWithReachability(ctx context.Context, peers []Peer
 					// Return immediately if not a guarded slot, if a majority
 					// already returned accepted values, or if empty promises
 					// already prove no prior value could have been chosen.
+					// Use the committed electorate size (never shrinking below
+					// connected voters) so partial peer maps cannot form a
+					// false Quorum Unchosen Certificate.
 					total := len(peers) + 1
 					if selfExcluded {
 						total = len(peers)
+					}
+					if electorateTotal > total {
+						total = electorateTotal
 					}
 					majority := total/2 + 1
 					acceptedCount := len(promises) - emptyPromises
