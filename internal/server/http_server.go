@@ -7,6 +7,7 @@ import (
 	"embed"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"html/template"
@@ -28,6 +29,7 @@ import (
 	"github.com/filmil/synod/internal/paxos"
 	"github.com/filmil/synod/internal/state"
 	"github.com/filmil/synod/internal/userapi"
+	"github.com/filmil/synod/internal/validate"
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
 	"github.com/golang/glog"
 )
@@ -127,7 +129,7 @@ type MessagesData struct {
 type KnownPeer struct {
 	ID       string
 	Name     string
-	GRPCURL  string
+	GRPCAddr string
 	HTTPLink template.HTML
 	HasCert  bool
 	CertPEM  string
@@ -293,16 +295,24 @@ func NewHTTPServer(addr string, store *state.Store, cell *paxos.Cell) *HTTPServe
 	}
 }
 
+const (
+	maxOngoingRequests = 100
+	maxFormBodyBytes   = 1 << 20
+)
+
 func (s *HTTPServer) addOngoingRequest(reqType, key string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	id := fmt.Sprintf("req-%d", len(s.ongoingRequests))
+	id := fmt.Sprintf("req-%d", time.Now().UnixNano())
 	s.ongoingRequests = append([]OngoingRequest{{
 		ID:        id,
 		Type:      reqType,
 		Key:       key,
 		StartTime: time.Now(),
 	}}, s.ongoingRequests...) // Prepend
+	if len(s.ongoingRequests) > maxOngoingRequests {
+		s.ongoingRequests = s.ongoingRequests[:maxOngoingRequests]
+	}
 	return id
 }
 
@@ -375,7 +385,13 @@ func (s *HTTPServer) Run(lis net.Listener) error {
 		http.ServeFile(w, r, path)
 	})
 
-	return http.Serve(lis, withSecurityHeaders(mux))
+	httpSrv := &http.Server{
+		Handler:           withSecurityHeaders(mux),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	return httpSrv.Serve(lis)
 }
 
 func (s *HTTPServer) getConsensusMembers() (map[string]state.PeerInfo, error) {
@@ -422,8 +438,41 @@ func renderHTTPLink(rawURL string) template.HTML {
 	if rawURL == "" {
 		return `<span class="text-muted">N/A</span>`
 	}
-	return template.HTML(fmt.Sprintf(`<a href="%s" class="text-decoration-none" target="_blank">%s</a>`,
-		html.EscapeString(sanitizeURL(rawURL)), html.EscapeString(rawURL)))
+	canon, err := validate.ValidateHTTPURL(rawURL)
+	if err != nil {
+		return `<span class="text-muted">Invalid URL</span>`
+	}
+	return template.HTML(fmt.Sprintf(`<a href="%s" class="text-decoration-none" target="_blank" rel="noopener noreferrer">%s</a>`,
+		html.EscapeString(canon), html.EscapeString(canon)))
+}
+
+func rejectCrossOriginPost(w http.ResponseWriter, r *http.Request) bool {
+	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && !strings.EqualFold(site, "same-origin") && !strings.EqualFold(site, "none") {
+		http.Error(w, "Cross-origin request rejected", http.StatusForbidden)
+		return true
+	}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || r.Host == "" || !strings.EqualFold(u.Host, r.Host) {
+			http.Error(w, "Cross-origin request rejected", http.StatusForbidden)
+			return true
+		}
+	}
+	return false
+}
+
+func parseBoundedForm(w http.ResponseWriter, r *http.Request) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxFormBodyBytes)
+	if err := r.ParseForm(); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+		} else {
+			http.Error(w, "Invalid form body", http.StatusBadRequest)
+		}
+		return false
+	}
+	return true
 }
 
 func (s *HTTPServer) prepareParticipants(members map[string]state.PeerInfo, selfID string) []Participant {
@@ -543,7 +592,7 @@ func (s *HTTPServer) handleMessages(w http.ResponseWriter, r *http.Request) {
 		}
 		endpoints := fmt.Sprintf("<code>%s</code>", html.EscapeString(grpcAddr))
 		if info.HTTPURL != "" {
-			endpoints += fmt.Sprintf(" | <a href=\"%s\" target=\"_blank\">%s</a>", html.EscapeString(sanitizeURL(info.HTTPURL)), html.EscapeString(info.HTTPURL))
+			endpoints += " | " + string(renderHTTPLink(info.HTTPURL))
 		}
 
 		data.Peers = append(data.Peers, Peer{
@@ -615,7 +664,6 @@ func (s *HTTPServer) handlePeers(w http.ResponseWriter, r *http.Request) {
 		if grpcAddr == "" {
 			grpcAddr = "unknown"
 		}
-		grpcURL := fmt.Sprintf("grpc://%s", grpcAddr)
 
 		certPEM := ""
 		if len(info.Certificate) > 0 {
@@ -627,7 +675,7 @@ func (s *HTTPServer) handlePeers(w http.ResponseWriter, r *http.Request) {
 		data.Peers = append(data.Peers, KnownPeer{
 			ID:       id,
 			Name:     info.ShortName,
-			GRPCURL:  grpcURL,
+			GRPCAddr: grpcAddr,
 			HTTPLink: renderHTTPLink(info.HTTPURL),
 			HasCert:  len(info.Certificate) > 0,
 			CertPEM:  certPEM,
@@ -669,6 +717,9 @@ func (s *HTTPServer) handleStore(w http.ResponseWriter, r *http.Request) {
 func (s *HTTPServer) handleCommand(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if rejectCrossOriginPost(w, r) || !parseBoundedForm(w, r) {
 		return
 	}
 
@@ -826,6 +877,9 @@ func (s *HTTPServer) handleUserAPIRead(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/userapi", http.StatusSeeOther)
 		return
 	}
+	if rejectCrossOriginPost(w, r) || !parseBoundedForm(w, r) {
+		return
+	}
 	key := r.FormValue("key")
 	qStr := r.FormValue("quorum")
 	quorum := paxosv1.ReadQuorum_READ_QUORUM_UNSPECIFIED
@@ -854,6 +908,9 @@ func (s *HTTPServer) handleUserAPIRead(w http.ResponseWriter, r *http.Request) {
 func (s *HTTPServer) handleUserAPIReadPrefix(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/userapi", http.StatusSeeOther)
+		return
+	}
+	if rejectCrossOriginPost(w, r) || !parseBoundedForm(w, r) {
 		return
 	}
 	prefix := r.FormValue("prefix")
@@ -887,6 +944,9 @@ func (s *HTTPServer) handleUserAPIWrite(w http.ResponseWriter, r *http.Request) 
 		http.Redirect(w, r, "/userapi", http.StatusSeeOther)
 		return
 	}
+	if rejectCrossOriginPost(w, r) || !parseBoundedForm(w, r) {
+		return
+	}
 	key := r.FormValue("key")
 	oldVal := r.FormValue("old_value")
 	newVal := r.FormValue("new_value")
@@ -906,6 +966,9 @@ func (s *HTTPServer) handleUserAPIWrite(w http.ResponseWriter, r *http.Request) 
 func (s *HTTPServer) handleUserAPILockAcquire(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/userapi", http.StatusSeeOther)
+		return
+	}
+	if rejectCrossOriginPost(w, r) || !parseBoundedForm(w, r) {
 		return
 	}
 	keyPath := r.FormValue("key_path")
@@ -932,6 +995,9 @@ func (s *HTTPServer) handleUserAPILockRelease(w http.ResponseWriter, r *http.Req
 		http.Redirect(w, r, "/userapi", http.StatusSeeOther)
 		return
 	}
+	if rejectCrossOriginPost(w, r) || !parseBoundedForm(w, r) {
+		return
+	}
 	keyPath := r.FormValue("key_path")
 
 	s.runUserAPIOp(w, r, "ReleaseLock", keyPath, func(ctx context.Context) (string, string, string, error) {
@@ -949,6 +1015,9 @@ func (s *HTTPServer) handleUserAPILockRelease(w http.ResponseWriter, r *http.Req
 func (s *HTTPServer) handleUserAPILockRenew(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/userapi", http.StatusSeeOther)
+		return
+	}
+	if rejectCrossOriginPost(w, r) || !parseBoundedForm(w, r) {
 		return
 	}
 	keyPath := r.FormValue("key_path")
@@ -975,14 +1044,11 @@ func (s *HTTPServer) handleUserAPILockRenew(w http.ResponseWriter, r *http.Reque
 // Otherwise, it returns the content wrapped in standard <pre><code> blocks.
 
 func sanitizeURL(rawURL string) string {
-	u, err := url.Parse(rawURL)
+	canon, err := validate.ValidateHTTPURL(rawURL)
 	if err != nil {
 		return "#"
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return "#"
-	}
-	return u.String()
+	return canon
 }
 
 func maybeJSONToTable(data []byte) string {
@@ -1135,6 +1201,9 @@ func (s *HTTPServer) handleSystem(w http.ResponseWriter, r *http.Request) {
 func (s *HTTPServer) handleUserAPIShutdown(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/userapi", http.StatusSeeOther)
+		return
+	}
+	if rejectCrossOriginPost(w, r) || !parseBoundedForm(w, r) {
 		return
 	}
 

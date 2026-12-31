@@ -23,6 +23,7 @@ go_library(
         "//internal/paxos",
         "//internal/state",
         "//internal/userapi",
+        "//internal/validate",
         "//proto/paxos/v1:paxosv1_go_proto",
         "@com_github_golang_glog//:glog",
         "@org_golang_google_grpc//:grpc",

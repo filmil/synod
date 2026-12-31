@@ -21,6 +21,7 @@ import (
 	"github.com/filmil/synod/internal/server"
 	"github.com/filmil/synod/internal/state"
 	"github.com/filmil/synod/internal/userapi"
+	"github.com/filmil/synod/internal/validate"
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
 	"github.com/golang/glog"
 	"google.golang.org/grpc"
@@ -29,17 +30,88 @@ import (
 
 var (
 	stateDir        = flag.String("state_dir", "", "Directory for state files (required)")
-	grpcAddr        = flag.String("grpc_addr", ":50051", "gRPC address to listen on")
-	httpAddr        = flag.String("http_addr", ":8080", "HTTP address to listen on")
+	grpcAddr        = flag.String("grpc_addr", "127.0.0.1:50051", "gRPC address to listen on")
+	httpAddr        = flag.String("http_addr", "127.0.0.1:8080", "HTTP address to listen on")
 	peerAddr        = flag.String("peer", "", "Address of an existing peer to join the cell")
 	staticPeers     = flag.String("static_peers", "", "Comma-separated static peer gRPC addresses for fixed-IP Anchor quorums")
-	pingInterval    = flag.Duration("ping_interval", 2*time.Minute, "Interval to ping peers")
+	pingInterval    = flag.Duration("ping_interval", 2*time.Minute, "Interval to ping peers (must be > 0)")
 	identityPass    = flag.String("identity_passphrase", "", "Passphrase for the agent's private key")
 	trustedCertsDir = flag.String("trusted_certs_dir", "", "Directory containing trusted peer certificates")
 	tlsCertFile     = flag.String("tls_cert", "", "Path to PEM TLS certificate for gRPC TLS 1.3 mTLS")
 	tlsKeyFile      = flag.String("tls_key", "", "Path to PEM TLS private key for gRPC TLS 1.3 mTLS")
 	tlsCAFile       = flag.String("tls_ca", "", "Path to PEM CA bundle for gRPC TLS 1.3 mTLS")
 )
+
+type validatedFlags struct {
+	stateDir     string
+	grpcAddr     string
+	httpAddr     string
+	peerAddr     string
+	staticPeers  []string
+	pingInterval time.Duration
+	tlsCertFile  string
+	tlsKeyFile   string
+	tlsCAFile    string
+}
+
+func validateAgentFlags(
+	rawStateDir, rawGRPCAddr, rawHTTPAddr, rawPeerAddr, rawStaticPeers string,
+	rawPingInterval time.Duration,
+	rawTLSCert, rawTLSKey, rawTLSCA string,
+) (validatedFlags, error) {
+	if rawStateDir == "" {
+		return validatedFlags{}, fmt.Errorf("--state_dir is required")
+	}
+	canonGRPC, err := validate.ValidateListenAddr(rawGRPCAddr)
+	if err != nil {
+		return validatedFlags{}, fmt.Errorf("invalid --grpc_addr: %w", err)
+	}
+	canonHTTP, err := validate.ValidateListenAddr(rawHTTPAddr)
+	if err != nil {
+		return validatedFlags{}, fmt.Errorf("invalid --http_addr: %w", err)
+	}
+	if !strings.HasSuffix(canonGRPC, ":0") && !strings.HasSuffix(canonHTTP, ":0") {
+		grpcKey, gErr := validate.CanonicalEndpointKey(canonGRPC)
+		httpKey, hErr := validate.CanonicalEndpointKey(canonHTTP)
+		if gErr == nil && hErr == nil && grpcKey == httpKey {
+			return validatedFlags{}, fmt.Errorf("--grpc_addr and --http_addr must not resolve to the same endpoint %q", grpcKey)
+		}
+	}
+	var canonPeer string
+	if rawPeerAddr != "" {
+		canonPeer, err = validate.ValidatePeerAddr(rawPeerAddr)
+		if err != nil {
+			return validatedFlags{}, fmt.Errorf("invalid --peer: %w", err)
+		}
+	}
+	parsedStatic, err := parseStaticPeersValidated(rawStaticPeers, canonGRPC)
+	if err != nil {
+		return validatedFlags{}, fmt.Errorf("invalid --static_peers: %w", err)
+	}
+	if rawPingInterval <= 0 {
+		return validatedFlags{}, fmt.Errorf("--ping_interval must be positive, got %v", rawPingInterval)
+	}
+	tlsSet := 0
+	for _, f := range []string{rawTLSCert, rawTLSKey, rawTLSCA} {
+		if f != "" {
+			tlsSet++
+		}
+	}
+	if tlsSet != 0 && tlsSet != 3 {
+		return validatedFlags{}, fmt.Errorf("--tls_cert, --tls_key, and --tls_ca must all be set together")
+	}
+	return validatedFlags{
+		stateDir:     rawStateDir,
+		grpcAddr:     canonGRPC,
+		httpAddr:     canonHTTP,
+		peerAddr:     canonPeer,
+		staticPeers:  parsedStatic,
+		pingInterval: rawPingInterval,
+		tlsCertFile:  rawTLSCert,
+		tlsKeyFile:   rawTLSKey,
+		tlsCAFile:    rawTLSCA,
+	}, nil
+}
 
 func configureLogging(absStateDir string) {
 	logDirSet := false
@@ -111,16 +183,45 @@ func loadTrustedCerts(dir, selfAgentID string, store *state.Store) {
 	}
 }
 
-func parseStaticPeers(raw, selfAddr string) []string {
+func parseStaticPeersValidated(raw, selfAddr string) ([]string, error) {
 	if raw == "" {
-		return nil
+		return nil, nil
 	}
+	var selfKey string
+	if selfAddr != "" && !strings.HasSuffix(selfAddr, ":0") {
+		if k, err := validate.CanonicalEndpointKey(selfAddr); err == nil {
+			selfKey = k
+		}
+	}
+	seen := make(map[string]bool)
 	var out []string
 	for _, part := range strings.Split(raw, ",") {
 		addr := strings.TrimSpace(part)
-		if addr != "" && addr != selfAddr {
-			out = append(out, addr)
+		if addr == "" {
+			continue
 		}
+		canon, err := validate.ValidatePeerAddr(addr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid static peer %q: %w", addr, err)
+		}
+		key, err := validate.CanonicalEndpointKey(canon)
+		if err != nil {
+			return nil, fmt.Errorf("invalid static peer %q: %w", addr, err)
+		}
+		if (selfKey != "" && key == selfKey) || seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, canon)
+	}
+	return out, nil
+}
+
+func parseStaticPeers(raw, selfAddr string) []string {
+	out, err := parseStaticPeersValidated(raw, selfAddr)
+	if err != nil {
+		glog.Warningf("Ignoring invalid static_peers %q: %v", raw, err)
+		return nil
 	}
 	return out
 }
@@ -307,15 +408,19 @@ func bootstrapOrResumeMembership(
 func main() {
 	flag.Parse()
 
-	if *stateDir == "" {
-		glog.Error("--state_dir is required")
-		os.Exit(1)
+	cfg, err := validateAgentFlags(
+		*stateDir, *grpcAddr, *httpAddr, *peerAddr, *staticPeers,
+		*pingInterval, *tlsCertFile, *tlsKeyFile, *tlsCAFile,
+	)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid configuration: %v\n", err)
+		os.Exit(2)
 	}
 
-	absStateDir, err := filepath.Abs(*stateDir)
+	absStateDir, err := filepath.Abs(cfg.stateDir)
 	if err != nil {
-		glog.Errorf("Failed to resolve absolute path for state_dir: %v", err)
-		os.Exit(1)
+		fmt.Fprintf(os.Stderr, "invalid --state_dir: %v\n", err)
+		os.Exit(2)
 	}
 	configureLogging(absStateDir)
 
@@ -338,14 +443,14 @@ func main() {
 		os.Exit(1)
 	}
 
-	grpcLis, err := server.ListenWithRetry(*grpcAddr)
+	grpcLis, err := server.ListenWithRetry(cfg.grpcAddr)
 	if err != nil {
 		glog.Errorf("Failed to create gRPC listener: %v", err)
 		os.Exit(1)
 	}
 	finalGrpcAddr := grpcLis.Addr().String()
 
-	httpLis, err := server.ListenWithRetry(*httpAddr)
+	httpLis, err := server.ListenWithRetry(cfg.httpAddr)
 	if err != nil {
 		glog.Errorf("Failed to create HTTP listener: %v", err)
 		os.Exit(1)
@@ -353,8 +458,8 @@ func main() {
 	httpURL := fmt.Sprintf("http://%s", httpLis.Addr().String())
 
 	var serverTLS, clientTLS *tls.Config
-	if *tlsCertFile != "" || *tlsKeyFile != "" || *tlsCAFile != "" {
-		serverTLS, clientTLS, err = server.LoadMTLSConfigs(*tlsCertFile, *tlsKeyFile, *tlsCAFile)
+	if cfg.tlsCertFile != "" {
+		serverTLS, clientTLS, err = server.LoadMTLSConfigs(cfg.tlsCertFile, cfg.tlsKeyFile, cfg.tlsCAFile)
 		if err != nil {
 			glog.Errorf("Failed to load TLS 1.3 mTLS configs: %v", err)
 			os.Exit(1)
@@ -375,7 +480,7 @@ func main() {
 		return uAPI.CheckLocks(ctx, key)
 	})
 
-	activePeerAddr, joinClient, existingPeers, err := connectJoinPeer(*peerAddr, *staticPeers, finalGrpcAddr, ident, clientTLS)
+	activePeerAddr, joinClient, existingPeers, err := connectJoinPeer(cfg.peerAddr, strings.Join(cfg.staticPeers, ","), finalGrpcAddr, ident, clientTLS)
 	if err != nil {
 		glog.Errorf("Failed to connect to join peer %s: %v", activePeerAddr, err)
 	}
@@ -418,7 +523,7 @@ func main() {
 		}()
 	}
 	cell.StartSyncLoop(ctx, 5*time.Second)
-	cell.StartPingLoop(ctx, *pingInterval)
+	cell.StartPingLoop(ctx, cfg.pingInterval)
 	cell.StartEndpointSyncLoop(ctx, 30*time.Second)
 	cell.StartSelfCheckLoop(ctx, 30*time.Second)
 
@@ -435,7 +540,7 @@ func main() {
 	}()
 
 	go func() {
-		httpSrv := server.NewHTTPServer(*httpAddr, store, cell)
+		httpSrv := server.NewHTTPServer(cfg.httpAddr, store, cell)
 		if err := httpSrv.Run(httpLis); err != nil {
 			errChan <- err
 		}
