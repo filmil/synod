@@ -47,8 +47,11 @@ func LoadMTLSConfigs(certFile, keyFile, caFile string) (serverCfg, clientCfg *tl
 	}
 
 	leafCerts, err := validate.ParseStrictPEMCertificates(certPEM)
-	if err != nil || len(leafCerts) != 1 {
+	if err != nil {
 		return nil, nil, fmt.Errorf("parse TLS leaf cert %s: %w", certFile, err)
+	}
+	if len(leafCerts) != 1 {
+		return nil, nil, fmt.Errorf("expected exactly 1 PEM certificate in %s, got %d", certFile, len(leafCerts))
 	}
 	cert, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
