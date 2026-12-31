@@ -37,8 +37,9 @@ func (a *UserAPI) Read(ctx context.Context, key string, quorum paxosv1.ReadQuoru
 	if err := state.ValidateKey(key); err != nil {
 		return nil, err
 	}
-	// First sync to ensure we are as fresh as possible before evaluating quorum locally
-	a.cell.SyncWithPeers(ctx)
+	// First sync membership and the requested key so we are fresh without
+	// pulling unrelated hot keys on every single-key read.
+	_ = a.cell.SyncKeysQuorum(ctx, paxos.QuorumMajority, constants.PeersKey, key)
 
 	if quorum == paxosv1.ReadQuorum_READ_QUORUM_LOCAL || quorum == paxosv1.ReadQuorum_READ_QUORUM_UNSPECIFIED {
 		val, valType, version, _, err := a.cell.GetStore().GetKVEntry(key)
@@ -206,6 +207,14 @@ func (a *UserAPI) CompareAndWrite(ctx context.Context, key string, oldValue, new
 }
 
 func (a *UserAPI) compareAndWrite(ctx context.Context, key string, oldValue, newValue []byte, qt paxos.QuorumType, allowLockKey bool) (*paxosv1.CompareAndWriteResponse, error) {
+	return a.compareAndWriteMode(ctx, key, oldValue, newValue, qt, allowLockKey, false)
+}
+
+func (a *UserAPI) compareAndWriteOnce(ctx context.Context, key string, oldValue, newValue []byte, qt paxos.QuorumType, allowLockKey bool) (*paxosv1.CompareAndWriteResponse, error) {
+	return a.compareAndWriteMode(ctx, key, oldValue, newValue, qt, allowLockKey, true)
+}
+
+func (a *UserAPI) compareAndWriteMode(ctx context.Context, key string, oldValue, newValue []byte, qt paxos.QuorumType, allowLockKey, singleShot bool) (*paxosv1.CompareAndWriteResponse, error) {
 	if err := state.ValidateKey(key); err != nil {
 		return &paxosv1.CompareAndWriteResponse{
 			Success: false,
@@ -225,18 +234,26 @@ func (a *UserAPI) compareAndWrite(ctx context.Context, key string, oldValue, new
 		}, nil
 	}
 
-	bo := backoff.NewContention()
-	bo.MaxElapsedTime = 0
 	opID := uuid.New().String()
 
 	var success bool
 	var version uint64
 	var pendingSlot uint64
 
-	// Sync and read-repair once at the start.
-	a.cell.SyncWithPeers(ctx)
-	_, _ = a.cell.ReadRepair(ctx, key, paxos.QuorumMajority)
-	err := bo.Retry(ctx, "CompareAndWrite", func() error {
+	// Sync membership and the target key once at the start without pulling
+	// unrelated keys. Single-shot callers (releaseSingleLock and
+	// rollbackAcquiredLocks) just completed readLockValue, so they skip this
+	// redundant pass and only re-sync on local value mismatch.
+	if !singleShot {
+		_ = a.cell.SyncKeysQuorum(ctx, paxos.QuorumMajority, constants.PeersKey, key)
+		_, _ = a.cell.ReadRepair(ctx, key, paxos.QuorumMajority)
+	}
+
+	hasCellLockChecker := a.cell.HasLockChecker()
+	runAttempt := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if pendingSlot != 0 {
 			won, rErr := a.cell.ResolveSlot(ctx, key, pendingSlot, opID, newValue, qt)
 			if rErr != nil {
@@ -253,9 +270,13 @@ func (a *UserAPI) compareAndWrite(ctx context.Context, key string, oldValue, new
 			// locks, current value, and quorum sync below.
 		}
 
-		// Verify locks before attempting write
-		if err := a.CheckLocks(ctx, key); err != nil {
-			return backoff.Permanent(fmt.Errorf("lock check failed: %w", err))
+		// When Cell has no lockChecker installed (e.g. bare unit tests), check
+		// locks here; otherwise Cell.ProposeSlot enforces CheckLocks right
+		// before Phase 1 so we avoid duplicate quorum reads on the hot path.
+		if !hasCellLockChecker {
+			if err := a.CheckLocks(ctx, key); err != nil {
+				return backoff.Permanent(fmt.Errorf("lock check failed: %w", err))
+			}
 		}
 
 		// Read current value
@@ -265,7 +286,7 @@ func (a *UserAPI) compareAndWrite(ctx context.Context, key string, oldValue, new
 		}
 
 		if !bytes.Equal(currentVal, oldValue) {
-			if sErr := a.cell.SyncKeyQuorum(ctx, key, qt); sErr != nil {
+			if sErr := a.cell.SyncKeysQuorum(ctx, qt, constants.PeersKey, key); sErr != nil {
 				return sErr
 			}
 			if _, rErr := a.cell.ReadRepair(ctx, key, qt); rErr != nil {
@@ -276,6 +297,11 @@ func (a *UserAPI) compareAndWrite(ctx context.Context, key string, oldValue, new
 				return fmt.Errorf("failed to re-read key %s: %w", key, err)
 			}
 			if !bytes.Equal(currentVal, oldValue) {
+				if hasCellLockChecker {
+					if err := a.CheckLocks(ctx, key); err != nil {
+						return backoff.Permanent(fmt.Errorf("lock check failed: %w", err))
+					}
+				}
 				return backoff.Permanent(fmt.Errorf("CompareAndWrite failed: old value mismatch"))
 			}
 		}
@@ -287,9 +313,28 @@ func (a *UserAPI) compareAndWrite(ctx context.Context, key string, oldValue, new
 		won, uncertain, err := a.cell.ProposeSlot(ctx, key, v+1, opID, newValue, qt)
 		if err != nil {
 			if uncertain {
-				pendingSlot = v + 1
+				if singleShot {
+					if ctx.Err() == nil {
+						rWon, rErr := a.cell.ResolveSlot(ctx, key, v+1, opID, newValue, qt)
+						if rErr != nil {
+							return rErr
+						}
+						if rWon {
+							success = true
+							version = v + 1
+							return nil
+						}
+						// Another proposal won v+1 and ResolveSlot committed it;
+						// fall through to afterVal check to surface mismatch cleanly.
+						err = nil
+					}
+				} else {
+					pendingSlot = v + 1
+				}
 			}
-			return err
+			if err != nil {
+				return err
+			}
 		}
 		if won {
 			success = true
@@ -302,7 +347,7 @@ func (a *UserAPI) compareAndWrite(ctx context.Context, key string, oldValue, new
 			return fmt.Errorf("failed to re-read key %s: %w", key, rErr)
 		}
 		if !bytes.Equal(afterVal, oldValue) {
-			if sErr := a.cell.SyncKeyQuorum(ctx, key, qt); sErr != nil {
+			if sErr := a.cell.SyncKeysQuorum(ctx, qt, constants.PeersKey, key); sErr != nil {
 				return sErr
 			}
 			if _, rErr := a.cell.ReadRepair(ctx, key, qt); rErr != nil {
@@ -313,11 +358,25 @@ func (a *UserAPI) compareAndWrite(ctx context.Context, key string, oldValue, new
 				return fmt.Errorf("failed to re-read key %s: %w", key, rErr)
 			}
 			if !bytes.Equal(afterVal, oldValue) {
+				if hasCellLockChecker {
+					if err := a.CheckLocks(ctx, key); err != nil {
+						return backoff.Permanent(fmt.Errorf("lock check failed: %w", err))
+					}
+				}
 				return backoff.Permanent(fmt.Errorf("CompareAndWrite failed: old value mismatch"))
 			}
 		}
 		return fmt.Errorf("slot %d won by concurrent identical-state or ABA transition; retrying", v+1)
-	})
+	}
+
+	var err error
+	if singleShot {
+		err = runAttempt()
+	} else {
+		bo := backoff.NewContention()
+		bo.MaxElapsedTime = 0
+		err = bo.Retry(ctx, "CompareAndWrite", runAttempt)
+	}
 
 	if err != nil {
 		return &paxosv1.CompareAndWriteResponse{

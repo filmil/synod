@@ -193,7 +193,9 @@ func (a *UserAPI) acquireSingleLock(ctx context.Context, lockPath, agentID strin
 	}
 	if !resp.GetSuccess() {
 		msg := resp.GetMessage()
-		isDefiniteMismatch := strings.Contains(msg, "old value mismatch") || strings.Contains(msg, "lock check failed")
+		isDefiniteMismatch := strings.Contains(msg, "old value mismatch") ||
+			strings.Contains(msg, "lock check failed") ||
+			strings.Contains(msg, "write refused by lock policy")
 		if wasActiveOwner || isDefiniteMismatch {
 			return false, false, false, nil, fmt.Sprintf("failed to acquire lock at %s: %s", lockPath, msg), nil
 		}
@@ -233,7 +235,7 @@ func (a *UserAPI) rollbackAcquiredLocks(ctx context.Context, entries []acquiredL
 		// Bound QuorumAll to maxPaxosRoundTimeout so an unreachable minority node
 		// cannot starve the QuorumMajority fallback or outer-path rollbacks.
 		allCtx, allCancel := context.WithTimeout(rbCtx, 1500*time.Millisecond)
-		resp, err := a.compareAndWrite(allCtx, entry.path, curVal, []byte{}, paxos.QuorumAll, true)
+		resp, err := a.compareAndWriteOnce(allCtx, entry.path, curVal, []byte{}, paxos.QuorumAll, true)
 		allCancel()
 		if err == nil && resp.GetSuccess() {
 			continue
@@ -315,7 +317,7 @@ func (a *UserAPI) releaseSingleLock(ctx context.Context, lockPath, agentID strin
 		// Fast-path QuorumAll bounded to 1500ms so an unreachable minority peer
 		// cannot stall release until lease expiry.
 		allCtx, allCancel := context.WithTimeout(releaseCtx, 1500*time.Millisecond)
-		resp, err = a.compareAndWrite(allCtx, lockPath, val, []byte{}, paxos.QuorumAll, true)
+		resp, err = a.compareAndWriteOnce(allCtx, lockPath, val, []byte{}, paxos.QuorumAll, true)
 		allCancel()
 		if err == nil && resp.GetSuccess() {
 			return false, nil, nil

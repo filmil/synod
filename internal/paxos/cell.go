@@ -813,6 +813,15 @@ func (c *Cell) getLockChecker() func(ctx context.Context, key string) error {
 	return c.lockChecker
 }
 
+// HasLockChecker reports whether c is non-nil and has a lock validation
+// callback installed.
+//
+// Returns true when SetLockChecker or SetDefaultLockChecker has configured a
+// non-nil callback, and false otherwise.
+func (c *Cell) HasLockChecker() bool {
+	return c != nil && c.getLockChecker() != nil
+}
+
 func (c *Cell) selfEndpoints() (string, string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1832,7 +1841,7 @@ func (c *Cell) SyncWithPeers(ctx context.Context) {
 // entries discovered from those peers were caught up cleanly (even if ctx
 // expires while waiting on slower minority peers); otherwise returns an error.
 func (c *Cell) SyncQuorum(ctx context.Context, qt QuorumType) error {
-	return c.syncQuorum(ctx, "", qt)
+	return c.syncQuorum(ctx, nil, qt)
 }
 
 // SyncKeyQuorum exchanges key version maps with all active peers concurrently
@@ -1852,15 +1861,46 @@ func (c *Cell) SyncQuorum(ctx context.Context, qt QuorumType) error {
 // version of key discovered from those peers was caught up cleanly (even if ctx
 // expires while waiting on slower minority peers); otherwise returns an error.
 func (c *Cell) SyncKeyQuorum(ctx context.Context, key string, qt QuorumType) error {
-	if err := state.ValidateKey(key); err != nil {
-		return backoff.Permanent(err)
+	return c.SyncKeysQuorum(ctx, qt, key)
+}
+
+// SyncKeysQuorum validates all keys upfront, deduplicates them while preserving
+// caller order, exchanges key version maps with active peers concurrently, and
+// catches up only the specified keys when a responding peer holds a newer
+// version. Passing constants.PeersKey first ensures membership updates are
+// applied before subsequent keys.
+//
+// Parameters:
+//   - ctx: context bounding peer Sync and CatchUp RPCs.
+//   - qt: required quorum level (QuorumMajority or QuorumAll).
+//   - keys: one or more validated absolute Unix-style key paths to catch up.
+//
+// Returns backoff.Permanent wrapping an error if keys is empty or any key fails
+// state.ValidateKey (before any RPC is issued); otherwise returns nil once qt
+// nodes (including self) responded and newer entries for keys were caught up,
+// or an error if quorum or catch-up failed.
+func (c *Cell) SyncKeysQuorum(ctx context.Context, qt QuorumType, keys ...string) error {
+	if len(keys) == 0 {
+		return backoff.Permanent(fmt.Errorf("at least one key is required"))
 	}
-	return c.syncQuorum(ctx, key, qt)
+	seen := make(map[string]struct{}, len(keys))
+	dedup := make([]string, 0, len(keys))
+	for _, key := range keys {
+		if err := state.ValidateKey(key); err != nil {
+			return backoff.Permanent(err)
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		dedup = append(dedup, key)
+	}
+	return c.syncQuorum(ctx, dedup, qt)
 }
 
 const syncStragglerGraceTimeout = 250 * time.Millisecond
 
-func (c *Cell) syncQuorum(ctx context.Context, targetKey string, qt QuorumType) error {
+func (c *Cell) syncQuorum(ctx context.Context, targetKeys []string, qt QuorumType) error {
 	if err := c.ensurePeers(ctx); err != nil {
 		return fmt.Errorf("failed to sync with quorum: %w", err)
 	}
@@ -1994,17 +2034,30 @@ func (c *Cell) syncQuorum(ctx context.Context, targetKey string, qt QuorumType) 
 				return true
 			}
 
-			if targetKey != "" {
-				if peerPropNum, ok := res.resp.Keys[targetKey]; ok {
-					if !catchKey(targetKey, peerPropNum) {
+			if len(targetKeys) > 0 {
+				for _, key := range targetKeys {
+					if peerPropNum, ok := res.resp.Keys[key]; ok {
+						if !catchKey(key, peerPropNum) {
+							if syncedNodes >= required {
+								return nil
+							}
+							return fmt.Errorf("failed to sync with quorum: got %d, need %d: %w", syncedNodes, required, ctx.Err())
+						}
+					}
+				}
+			} else {
+				if peerPropNum, ok := res.resp.Keys[constants.PeersKey]; ok {
+					if !catchKey(constants.PeersKey, peerPropNum) {
 						if syncedNodes >= required {
 							return nil
 						}
 						return fmt.Errorf("failed to sync with quorum: got %d, need %d: %w", syncedNodes, required, ctx.Err())
 					}
 				}
-			} else {
 				for key, peerPropNum := range res.resp.Keys {
+					if key == constants.PeersKey {
+						continue
+					}
 					if !catchKey(key, peerPropNum) {
 						if syncedNodes >= required {
 							return nil

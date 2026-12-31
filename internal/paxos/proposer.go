@@ -909,7 +909,9 @@ func (p *Proposer) sendAcceptTracked(ctx context.Context, peers []PeerClient, ke
 			if res.resp.Accepted {
 				accepts = append(accepts, res.resp)
 				if deferSelfAccept && !selfAttempted && len(accepts)+1 >= required {
-					acceptSelf(rpcCtx)
+					selfCtx, selfCancel := context.WithTimeout(ctx, maxPaxosRoundTimeout)
+					acceptSelf(selfCtx)
+					selfCancel()
 				}
 				if len(accepts) >= required {
 					left := remaining - 1
