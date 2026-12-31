@@ -110,8 +110,7 @@ func (a *UserAPI) AcquireLock(ctx context.Context, req *paxosv1.AcquireLockReque
 	if err := state.ValidateKey(req.KeyPath); err != nil {
 		return &paxosv1.AcquireLockResponse{Success: false, Message: err.Error()}, nil
 	}
-	duration, err := validateLockDuration(req.DurationMs)
-	if err != nil {
+	if _, err := validateLockDuration(req.DurationMs); err != nil {
 		return &paxosv1.AcquireLockResponse{Success: false, Message: err.Error()}, nil
 	}
 
@@ -131,7 +130,7 @@ func (a *UserAPI) AcquireLock(ctx context.Context, req *paxosv1.AcquireLockReque
 	// Acquire locks sequentially and record exact bytes for newly acquired or uncertain segments.
 	var newlyAcquired []acquiredLockEntry
 	for _, lockPath := range lockPaths {
-		acquired, isNew, uncertain, writtenVal, reason, err := a.acquireSingleLock(ctx, lockPath, agentID, duration)
+		acquired, isNew, uncertain, writtenVal, reason, err := a.acquireSingleLock(ctx, lockPath, agentID, req.DurationMs)
 		if err != nil {
 			if uncertain && len(writtenVal) > 0 {
 				newlyAcquired = append(newlyAcquired, acquiredLockEntry{path: lockPath, expectedVal: writtenVal})
@@ -157,7 +156,7 @@ func (a *UserAPI) AcquireLock(ctx context.Context, req *paxosv1.AcquireLockReque
 	return &paxosv1.AcquireLockResponse{Success: true, Message: "Locks acquired"}, nil
 }
 
-func (a *UserAPI) acquireSingleLock(ctx context.Context, lockPath, agentID string, duration time.Duration) (acquired bool, newlyAcquired bool, uncertain bool, writtenVal []byte, reason string, err error) {
+func (a *UserAPI) acquireSingleLock(ctx context.Context, lockPath, agentID string, durationMs int64) (acquired bool, newlyAcquired bool, uncertain bool, writtenVal []byte, reason string, err error) {
 	val, err := a.readLockValue(ctx, lockPath)
 	if err != nil {
 		return false, false, false, nil, "", fmt.Errorf("failed to read lock path %s: %w", lockPath, err)
@@ -165,7 +164,10 @@ func (a *UserAPI) acquireSingleLock(ctx context.Context, lockPath, agentID strin
 
 	nowTime := time.Now()
 	now := nowTime.UnixNano()
-	expiresAt := now + int64(duration)
+	_, expiresAt, vErr := validate.ValidateLockDuration(durationMs, nowTime)
+	if vErr != nil {
+		return false, false, false, nil, vErr.Error(), nil
+	}
 	wasActiveOwner := false
 
 	if len(val) > 0 {
@@ -218,10 +220,14 @@ func (a *UserAPI) rollbackAcquiredLocks(ctx context.Context, entries []acquiredL
 	if len(entries) == 0 {
 		return
 	}
+	const maxRollbackBudget = 60 * time.Second
 	rbCtx := ctx
 	var cancel context.CancelFunc
 	deadline, hasDeadline := ctx.Deadline()
 	minBudget := time.Duration(len(entries)) * 15 * time.Second
+	if minBudget > maxRollbackBudget {
+		minBudget = maxRollbackBudget
+	}
 	if ctx.Err() != nil || !hasDeadline || time.Until(deadline) < minBudget {
 		rbCtx, cancel = context.WithTimeout(context.Background(), minBudget)
 		defer cancel()

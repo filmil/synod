@@ -129,6 +129,10 @@ func ValidateKey(key string) error {
 //
 // Returns nil if slotKey is valid, or an error otherwise.
 func ValidateSlotKey(slotKey string) error {
+	const maxSlotVersionLen = 20 // len("18446744073709551615")
+	if len(slotKey) > MaxKeyBytes+1+maxSlotVersionLen {
+		return fmt.Errorf("slot key length %d exceeds maximum %d", len(slotKey), MaxKeyBytes+1+maxSlotVersionLen)
+	}
 	idx := strings.IndexByte(slotKey, '@')
 	if idx < 0 {
 		return ValidateKey(slotKey)
@@ -137,8 +141,8 @@ func ValidateSlotKey(slotKey string) error {
 		return fmt.Errorf("slot key missing base key before '@': %q", slotKey)
 	}
 	verStr := slotKey[idx+1:]
-	if len(verStr) == 0 {
-		return fmt.Errorf("slot key missing version after '@': %q", slotKey)
+	if len(verStr) == 0 || len(verStr) > maxSlotVersionLen {
+		return fmt.Errorf("slot key version length %d out of range [1, %d]: %q", len(verStr), maxSlotVersionLen, slotKey)
 	}
 	if len(verStr) > 1 && verStr[0] == '0' {
 		return fmt.Errorf("slot key version must not have leading zeros: %q", slotKey)
@@ -183,8 +187,8 @@ func ValidateIdentifier(id string) error {
 
 // ValidateShortName validates a human-readable agent ShortName with
 // ValidateSafeText(name, MaxShortNameBytes), requiring a leading letter/digit,
-// no trailing space or '.', no "..", and runes limited to Unicode letters/digits
-// plus ' ', '_', and '-'.
+// no trailing space, and runes limited to Unicode letters/digits plus ' ', '_',
+// and '-' ('.' is disallowed).
 //
 // Parameters:
 //   - name: agent ShortName to validate.
@@ -194,16 +198,13 @@ func ValidateShortName(name string) error {
 	if err := ValidateSafeText(name, MaxShortNameBytes); err != nil {
 		return fmt.Errorf("invalid short name: %w", err)
 	}
-	if strings.Contains(name, "..") {
-		return fmt.Errorf("invalid short name containing '..': %q", name)
-	}
 	first, _ := utf8.DecodeRuneInString(name)
 	if !unicode.IsLetter(first) && !unicode.IsDigit(first) {
 		return fmt.Errorf("short name must start with a letter or digit: %q", name)
 	}
 	last, _ := utf8.DecodeLastRuneInString(name)
-	if last == ' ' || last == '.' {
-		return fmt.Errorf("short name cannot end with space or '.': %q", name)
+	if last == ' ' {
+		return fmt.Errorf("short name cannot end with space: %q", name)
 	}
 	for _, r := range name {
 		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == ' ' || r == '_' || r == '-' {

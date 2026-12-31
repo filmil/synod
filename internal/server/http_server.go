@@ -407,7 +407,7 @@ func (s *HTTPServer) getConsensusMembers() (map[string]state.PeerInfo, error) {
 		parsed, err := state.ParsePeersMap(val)
 		if err != nil {
 			glog.Errorf("Failed to parse peers map: %v", err)
-			return members, nil
+			return nil, fmt.Errorf("failed to parse peers map: %w", err)
 		}
 		members = parsed
 	}
@@ -873,7 +873,11 @@ func (s *HTTPServer) handleUserAPI(w http.ResponseWriter, r *http.Request) {
 			Value string `json:"value"`
 		}
 		var resEntries []PrefixResEntry
-		if err := validate.DecodeJSONStrict([]byte(prefixResult), 64<<10, &resEntries); err != nil {
+		maxBytes := len(prefixResult)
+		if maxBytes == 0 {
+			maxBytes = 1
+		}
+		if err := validate.DecodeJSONStrict([]byte(prefixResult), maxBytes, &resEntries); err != nil {
 			// Fallback if not valid JSON (e.g. error message)
 			statusMsg = fmt.Sprintf(`<div class="alert alert-info mb-4" role="alert"><h6 class="alert-heading">Prefix Read Result:</h6>%s</div>`, html.EscapeString(prefixResult))
 		} else {

@@ -45,7 +45,7 @@ func ValidateLockDuration(durationMs int64, now time.Time) (time.Duration, int64
 	}
 	dur := time.Duration(durationMs) * time.Millisecond
 	durNs := int64(dur)
-	if nowNs > math.MaxInt64-durNs {
+	if nowNs >= math.MaxInt64-durNs {
 		return 0, 0, fmt.Errorf("duration_ms overflows representable lease expiry")
 	}
 	return dur, nowNs + durNs, nil
