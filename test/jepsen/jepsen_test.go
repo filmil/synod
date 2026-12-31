@@ -2313,7 +2313,12 @@ func TestJepsen_MultiNemesisCombinedChaosLinearizability(t *testing.T) {
 		n.Cell.SyncWithPeers(sCtx)
 	}
 	sCancel()
+	oldNode1 := c.Nodes[1]
 	c.RestartNode(1)
+	if _, _, _, snapErr := oldNode1.Cell.ActivePeersSnapshot(context.Background()); snapErr == nil || !strings.Contains(snapErr.Error(), "closed") {
+		lockPhaseMu.Unlock()
+		t.Fatalf("expected RestartNode(1) to close old node Cell, got err=%v", snapErr)
+	}
 	clientMu.Lock()
 	clients[1] = c.UserClient[1]
 	clientMu.Unlock()

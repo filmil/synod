@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -2595,14 +2596,17 @@ func TestCell_LockRecordPeerSyncNestedAndCanceledContext(t *testing.T) {
 
 type closeTrackPeer struct {
 	syncHookPeer
-	addr   string
-	closed atomic.Bool
-	pingFn func(ctx context.Context, req *paxosv1.PingRequest) (*paxosv1.PingResponse, error)
+	addr       string
+	closed     atomic.Bool
+	closeCount atomic.Int32
+	closeErr   error
+	pingFn     func(ctx context.Context, req *paxosv1.PingRequest) (*paxosv1.PingResponse, error)
 }
 
 func (p *closeTrackPeer) Close() error {
 	p.closed.Store(true)
-	return nil
+	p.closeCount.Add(1)
+	return p.closeErr
 }
 
 func (p *closeTrackPeer) Ping(ctx context.Context, req *paxosv1.PingRequest) (*paxosv1.PingResponse, error) {
@@ -2898,5 +2902,139 @@ func TestCell_CatchUpKeyTypeBindingAndPreWriteValidation(t *testing.T) {
 	}
 	if _, aID, _, err := store.GetAcceptorState("/ok/k@2"); err != nil || aID == nil || aID.AgentId != "peer-ok" {
 		t.Fatalf("expected stale catchUp not to overwrite acceptor_state, got aID=%+v err=%v", aID, err)
+	}
+}
+
+func TestCell_CloseAndPostCloseInvariants(t *testing.T) {
+	// 1. Nil receiver is a safe no-op.
+	var nilCell *Cell
+	if err := nilCell.Close(); err != nil {
+		t.Fatalf("expected nil Cell.Close() = nil, got %v", err)
+	}
+
+	// 2. Close joins peer errors, closes each peer exactly once, and is idempotent.
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	errP1 := errors.New("close p1 failed")
+	errP2 := errors.New("close p2 failed")
+	rawPeers, _ := json.Marshal(map[string]state.PeerInfo{
+		"self":   {ShortName: "self", GRPCAddr: "127.0.0.1:42000"},
+		"peer-1": {ShortName: "p1", GRPCAddr: "127.0.0.1:42001"},
+		"peer-2": {ShortName: "p2", GRPCAddr: "127.0.0.1:42002"},
+	})
+	if err := store.CommitKV(constants.PeersKey, rawPeers, "membership", 1); err != nil {
+		t.Fatalf("CommitKV peers: %v", err)
+	}
+
+	var dialCount atomic.Int32
+	var clientsMu sync.Mutex
+	clients := make(map[string]*closeTrackPeer)
+	factory := func(id, addr string) (PeerClient, error) {
+		dialCount.Add(1)
+		p := &closeTrackPeer{
+			syncHookPeer: syncHookPeer{mockPeer: mockPeer{agentID: id}},
+			addr:         addr,
+		}
+		if id == "peer-1" {
+			p.closeErr = errP1
+		} else if id == "peer-2" {
+			p.closeErr = errP2
+		}
+		clientsMu.Lock()
+		clients[id] = p
+		clientsMu.Unlock()
+		return p, nil
+	}
+
+	cell := NewCell("self", store, nil, NewAcceptor("self", nil, store), factory, "127.0.0.1:42000", "http://127.0.0.1:18200")
+	if got := len(cell.GetActivePeers()); got != 2 {
+		t.Fatalf("expected 2 active peers before Close, got %d", got)
+	}
+	closeErr := cell.Close()
+	if !errors.Is(closeErr, errP1) || !errors.Is(closeErr, errP2) {
+		t.Fatalf("expected joined close errors (p1, p2), got %v", closeErr)
+	}
+	if err := cell.Close(); err != nil {
+		t.Fatalf("expected second Close() to return nil, got %v", err)
+	}
+	for id, p := range clients {
+		if got := p.closeCount.Load(); got != 1 {
+			t.Fatalf("expected peer %s closed exactly once, got %d", id, got)
+		}
+	}
+	if got := len(cell.GetActivePeers()); got != 0 {
+		t.Fatalf("expected 0 active peers after Close, got %d", got)
+	}
+
+	// 3. Post-Close calls neither dial peerFactory nor retain peers.
+	dialsAfterClose := dialCount.Load()
+	cell.refreshPeers(context.Background())
+	if err := cell.ensurePeers(context.Background()); err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("expected ensurePeers after Close to return closed error, got %v", err)
+	}
+	if _, _, _, err := cell.ActivePeersSnapshot(context.Background()); err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("expected ActivePeersSnapshot after Close to return closed error, got %v", err)
+	}
+	if err := cell.pingNode(context.Background(), "peer-1", state.PeerInfo{ShortName: "p1", GRPCAddr: "127.0.0.1:42001"}); err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("expected pingNode after Close to return closed error, got %v", err)
+	}
+	evictedRaw, _ := json.Marshal(map[string]state.PeerInfo{
+		"peer-1": {ShortName: "p1", GRPCAddr: "127.0.0.1:42001"},
+	})
+	if err := store.CommitKV(constants.PeersKey, evictedRaw, "membership", 2); err != nil {
+		t.Fatalf("CommitKV evicted: %v", err)
+	}
+	if err := cell.CheckAndRejoin(context.Background()); err != nil {
+		t.Fatalf("expected CheckAndRejoin after Close to return nil, got %v", err)
+	}
+	cell.SetPeers([]PeerClient{&closeTrackPeer{syncHookPeer: syncHookPeer{mockPeer: mockPeer{agentID: "peer-x"}}}})
+	if got := len(cell.GetActivePeers()); got != 0 {
+		t.Fatalf("expected SetPeers after Close to be ignored, got %d active peers", got)
+	}
+	if got := dialCount.Load(); got != dialsAfterClose {
+		t.Fatalf("expected zero dials after Close, got %d -> %d", dialsAfterClose, got)
+	}
+
+	// 4. Concurrent Close vs refreshPeers and ActivePeersSnapshot is race-free.
+	rStore, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore race: %v", err)
+	}
+	defer rStore.Close()
+	if err := rStore.CommitKV(constants.PeersKey, rawPeers, "membership", 1); err != nil {
+		t.Fatalf("CommitKV race peers: %v", err)
+	}
+	raceCell := NewCell("self", rStore, nil, NewAcceptor("self", nil, rStore), func(id, addr string) (PeerClient, error) {
+		return &closeTrackPeer{syncHookPeer: syncHookPeer{mockPeer: mockPeer{agentID: id}}, addr: addr}, nil
+	}, "127.0.0.1:42000", "http://127.0.0.1:18200")
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			raceCell.refreshPeers(context.Background())
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			_, _, _, _ = raceCell.ActivePeersSnapshot(context.Background())
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		time.Sleep(time.Millisecond)
+		_ = raceCell.Close()
+	}()
+	wg.Wait()
+	if _, _, _, err := raceCell.ActivePeersSnapshot(context.Background()); err == nil {
+		t.Fatalf("expected raceCell to report closed after concurrent Close")
+	}
+	if got := len(raceCell.GetActivePeers()); got != 0 {
+		t.Fatalf("expected raceCell to have 0 active peers after concurrent Close, got %d", got)
 	}
 }
