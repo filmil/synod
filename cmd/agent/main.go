@@ -342,6 +342,26 @@ func fetchExistingPeers(joinClient *server.PaxosClient, ident *identity.Identity
 	return existingPeers
 }
 
+func isPermanentJoinRejection(msg string) bool {
+	lower := strings.ToLower(msg)
+	for _, marker := range []string{
+		"invalid ",
+		"duplicate ",
+		"non-canonical ",
+		"certificate ",
+		"corrupt ",
+		"version overflow",
+		"must be ",
+		"does not match ",
+		"unsafe ",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 func joinCluster(
 	joinClient *server.PaxosClient,
 	peerAddress, agentID, finalGrpcAddr, httpURL string,
@@ -354,7 +374,23 @@ func joinCluster(
 	defer joinClient.Close()
 
 	var joinedAgentID string
+	triedNames := map[string]bool{selfInfo.ShortName: true}
 	nameAttempt := 0
+	pickNextName := func() string {
+		for offset := 1; offset <= 64; offset++ {
+			cand := names.GenerateForIndex(index + nameAttempt + offset)
+			if cand != "" && cand != "PendingName" && !triedNames[cand] && validate.ValidateShortName(cand) == nil {
+				return cand
+			}
+		}
+		for i := 0; i < 64; i++ {
+			cand := names.Generate()
+			if cand != "" && cand != "PendingName" && !triedNames[cand] && validate.ValidateShortName(cand) == nil {
+				return cand
+			}
+		}
+		return fmt.Sprintf("node-%d", index+nameAttempt+1)
+	}
 	bo := backoff.New()
 	bo.MaxElapsedTime = 2 * time.Minute
 
@@ -375,15 +411,20 @@ func joinCluster(
 			return fmt.Errorf("JoinCluster failed: %w", err)
 		}
 		if !resp.Success {
-			if !strings.Contains(resp.Message, "name rejected") {
-				return backoff.Permanent(fmt.Errorf("JoinCluster rejected: %s", resp.Message))
+			if !strings.Contains(strings.ToLower(resp.Message), "name rejected") {
+				if isPermanentJoinRejection(resp.Message) {
+					return backoff.Permanent(fmt.Errorf("JoinCluster rejected: %s", resp.Message))
+				}
+				return fmt.Errorf("JoinCluster transiently rejected: %s", resp.Message)
+			}
+			nextName := pickNextName()
+			if sErr := store.SetShortName(nextName); sErr != nil {
+				return fmt.Errorf("failed to persist rotated short name %q: %w", nextName, sErr)
 			}
 			nameAttempt++
-			glog.Warningf("JoinCluster rejected: %s. Generating new name and retrying...", resp.Message)
-			selfInfo.ShortName = names.GenerateForIndex(index + nameAttempt)
-			if sErr := store.SetShortName(selfInfo.ShortName); sErr != nil {
-				glog.Warningf("Failed to persist rotated short name %q: %v", selfInfo.ShortName, sErr)
-			}
+			triedNames[nextName] = true
+			glog.Warningf("JoinCluster rejected: %s. Generating new name %q and retrying...", resp.Message, nextName)
+			selfInfo.ShortName = nextName
 			glog.V(2).Infof("Returns error to trigger backoff retry: JoinCluster rejected: %s", resp.Message)
 			return fmt.Errorf("JoinCluster rejected: %s", resp.Message)
 		}
