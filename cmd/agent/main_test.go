@@ -601,7 +601,7 @@ func TestJoinCluster_RotatesShortNameOnlyOnNameRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewBootstrapPaxosClient: %v", err)
 	}
-	joinCluster(cli1, addr1, id1, "127.0.0.1:50111", "http://127.0.0.1:18111", 0, &self1, ident1, store1, cell1)
+	joinCluster(cli1, addr1, id1, "127.0.0.1:50111", "http://127.0.0.1:18111", 0, &self1, ident1, store1, cell1, nil)
 	if permCalls != 1 {
 		t.Fatalf("expected permanent rejection to stop after 1 call, got %d", permCalls)
 	}
@@ -644,7 +644,7 @@ func TestJoinCluster_RotatesShortNameOnlyOnNameRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewBootstrapPaxosClient2: %v", err)
 	}
-	joinCluster(cli2, addr2, id2, "127.0.0.1:50112", "http://127.0.0.1:18112", 0, &self2, ident2, store2, cell2)
+	joinCluster(cli2, addr2, id2, "127.0.0.1:50112", "http://127.0.0.1:18112", 0, &self2, ident2, store2, cell2, nil)
 	if len(seenNames) != 3 || seenNames[0] != initialName || seenNames[1] == seenNames[0] || seenNames[2] == seenNames[0] || seenNames[2] == seenNames[1] {
 		t.Fatalf("expected 3 distinct names across consecutive name rejections, got %v", seenNames)
 	}
@@ -686,7 +686,7 @@ func TestJoinCluster_RotatesShortNameOnlyOnNameRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewBootstrapPaxosClient3: %v", err)
 	}
-	joinCluster(cli3, addr3, id3, "127.0.0.1:50113", "http://127.0.0.1:18113", 0, &self3, ident3, store3, cell3)
+	joinCluster(cli3, addr3, id3, "127.0.0.1:50113", "http://127.0.0.1:18113", 0, &self3, ident3, store3, cell3, nil)
 	if len(transientNames) != 2 || transientNames[0] != "StableName" || transientNames[1] != "StableName" {
 		t.Fatalf("expected transient rejection to retry with unchanged ShortName, got %v", transientNames)
 	}

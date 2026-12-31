@@ -88,6 +88,11 @@ func (a *UserAPI) Read(ctx context.Context, key string, quorum paxosv1.ReadQuoru
 		required = totalNodes
 	}
 
+	expectedType := "data"
+	if key == constants.PeersKey {
+		expectedType = "membership"
+	}
+
 	matchCount := 1 // self matches
 	if !selfVoter {
 		matchCount = 0
@@ -105,7 +110,9 @@ func (a *UserAPI) Read(ctx context.Context, key string, quorum paxosv1.ReadQuoru
 		ch := make(chan readResult, len(peers))
 		for _, p := range peers {
 			go func(pc paxos.PeerClient) {
-				r, e := pc.GetKVEntry(rpcCtx, &paxosv1.GetKVEntryRequest{Key: key})
+				req := &paxosv1.GetKVEntryRequest{Key: key}
+				a.cell.Authenticate(req)
+				r, e := pc.GetKVEntry(rpcCtx, req)
 				if e != nil && rpcCtx.Err() == nil {
 					glog.Warningf("UserAPI: failed to read key %s from peer %s: %v", key, pc.AgentID(), e)
 				}
@@ -117,6 +124,11 @@ func (a *UserAPI) Read(ctx context.Context, key string, quorum paxosv1.ReadQuoru
 			select {
 			case res := <-ch:
 				if res.err == nil && res.resp != nil {
+					if (res.resp.Key != "" && res.resp.Key != key) || (res.resp.Version > 0 && res.resp.Type != "" && res.resp.Type != expectedType) {
+						glog.Warningf("UserAPI: ignoring mismatched GetKVEntryResponse for %s (got key=%q type=%q ver=%d)",
+							key, res.resp.Key, res.resp.Type, res.resp.Version)
+						continue
+					}
 					switch {
 					case res.resp.Version == version && bytes.Equal(res.resp.Value, val):
 						matchCount++
