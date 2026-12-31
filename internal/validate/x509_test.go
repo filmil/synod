@@ -167,8 +167,59 @@ func TestVerifyMTLSCAAndLeafAndStrictPEM(t *testing.T) {
 	if _, err := ParseStrictPEMCertificates(append(append([]byte(nil), goodPEM...), []byte("garbage")...)); err == nil {
 		t.Errorf("expected trailing garbage after PEM to be rejected")
 	}
+	if _, err := ParseStrictPEMCertificates(append([]byte("leading garbage\n"), goodPEM...)); err == nil {
+		t.Errorf("expected leading garbage before PEM to be rejected")
+	}
+	interleaved := append(append(append([]byte(nil), goodPEM...), []byte("interleaved\n")...), goodPEM...)
+	if _, err := ParseStrictPEMCertificates(interleaved); err == nil {
+		t.Errorf("expected interleaved garbage between PEM blocks to be rejected")
+	}
+	keyBlock := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: []byte{1, 2, 3}})
+	if _, err := ParseStrictPEMCertificates(keyBlock); err == nil {
+		t.Errorf("expected non-CERTIFICATE PEM block to be rejected")
+	}
 	withHdr := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Headers: map[string]string{"X-Test": "1"}, Bytes: leaf.Raw})
 	if _, err := ParseStrictPEMCertificates(withHdr); err == nil {
 		t.Errorf("expected PEM CERTIFICATE with headers to be rejected")
+	}
+	multi := append(append([]byte(nil), goodPEM...), goodPEM...)
+	if certs, err := ParseStrictPEMCertificates(multi); err != nil || len(certs) != 2 {
+		t.Errorf("expected 2 valid certs in multi-PEM bundle, got (%d, %v)", len(certs), err)
+	}
+
+	// VerifyAgentIdentityCertStatic stays valid after expiry while VerifyAgentIdentityCert rejects it.
+	expiredTmpl := *leafTmpl
+	expiredTmpl.NotBefore = now.Add(-2 * time.Hour)
+	expiredTmpl.NotAfter = now.Add(-time.Hour)
+	expiredSelf := mustMintCert(t, &expiredTmpl, &expiredTmpl, &leafKey.PublicKey, leafKey)
+	if err := VerifyAgentIdentityCertStatic(expiredSelf); err != nil {
+		t.Errorf("expected static check to pass expired-window cert, got %v", err)
+	}
+	if err := VerifyAgentIdentityCert(expiredSelf, now); err == nil {
+		t.Errorf("expected wall-clock check to reject expired cert")
+	}
+
+	// VerifyMTLSLeaf honors CertClockSkewGrace and (false, false) usage flags.
+	skewTmpl := *leafTmpl
+	skewTmpl.NotBefore = now.Add(30 * time.Second)
+	skewTmpl.NotAfter = now.Add(time.Hour)
+	skewLeaf := mustMintCert(t, &skewTmpl, ca, &leafKey.PublicKey, caKey)
+	if err := VerifyMTLSLeaf(skewLeaf, pool, now, true, true); err != nil {
+		t.Errorf("expected VerifyMTLSLeaf within CertClockSkewGrace to pass, got %v", err)
+	}
+	clientOnly := *leafTmpl
+	clientOnly.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
+	clientOnlyLeaf := mustMintCert(t, &clientOnly, ca, &leafKey.PublicKey, caKey)
+	if err := VerifyMTLSLeaf(clientOnlyLeaf, pool, now, false, false); err != nil {
+		t.Errorf("expected VerifyMTLSLeaf(false, false) on ClientAuth-only leaf to pass, got %v", err)
+	}
+	if err := VerifyMTLSLeaf(clientOnlyLeaf, pool, now, true, false); err == nil {
+		t.Errorf("expected VerifyMTLSLeaf(true, false) to reject missing ServerAuth EKU")
+	}
+	untrustedKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	untrustedCA := mustMintCert(t, caTmpl, caTmpl, &untrustedKey.PublicKey, untrustedKey)
+	untrustedLeaf := mustMintCert(t, leafTmpl, untrustedCA, &leafKey.PublicKey, untrustedKey)
+	if err := VerifyMTLSLeaf(untrustedLeaf, pool, now, true, true); err == nil {
+		t.Errorf("expected untrusted-issuer leaf to be rejected")
 	}
 }
