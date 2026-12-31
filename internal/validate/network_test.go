@@ -60,6 +60,10 @@ func TestValidatePeerAddr(t *testing.T) {
 		"localhost.:80",
 		".localhost:80",
 		"127.0.0.01:80",
+		"0177.0.0.1:80",
+		"0x7f000001:5000",
+		"0x0:5000",
+		"0xffffffff:5000",
 		"256.0.0.1:80",
 		"2130706433:80",
 		strings.Repeat("a", 64) + ".com:80",
@@ -119,6 +123,7 @@ func TestCanonicalEndpointKeyAndHTTPURL(t *testing.T) {
 		"[::ffff:127.0.0.1]:5000",
 		"localhost:5000",
 		"LOCALHOST:5000",
+		"a.localhost:5000",
 	}
 	for _, raw := range aliases {
 		got, err := CanonicalEndpointKey(raw)
@@ -153,6 +158,7 @@ func TestCanonicalEndpointKeyAndHTTPURL(t *testing.T) {
 		"http://127.0.0.1:8080?x=1",
 		"http://127.0.0.1:8080?",
 		"http://127.0.0.1:8080#frag",
+		"http://127.0.0.1:8080#",
 		"http://127.0.0.1:8080/subpath",
 		"http://0.0.0.0:8080",
 		"http://[::ffff:0.0.0.0]:8080",

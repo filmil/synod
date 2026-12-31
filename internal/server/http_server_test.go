@@ -294,4 +294,44 @@ func TestHTTPServer_CrossOriginRejectedAndBodyBounded(t *testing.T) {
 	if len(srv.ongoingRequests) != maxOngoingRequests {
 		t.Fatalf("expected ongoingRequests capped at %d, got %d", maxOngoingRequests, len(srv.ongoingRequests))
 	}
+
+	// Same-origin case-insensitive headers and default-port normalization succeed.
+	okReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:80/api/command", strings.NewReader(form.Encode()))
+	okReq.Host = "127.0.0.1:80"
+	okReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	okReq.Header.Set("Sec-Fetch-Site", "Same-Origin")
+	okReq.Header.Set("Origin", "http://127.0.0.1")
+	okW := httptest.NewRecorder()
+	srv.handleCommand(okW, okReq)
+	if okW.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid same-origin default-port POST, got %d", okW.Code)
+	}
+
+	// Userinfo, path, fragment, and duplicate Origin headers are rejected on shutdown too.
+	for _, badOrigin := range []string{"http://user@127.0.0.1:8081", "http://127.0.0.1:8081/x", "http://127.0.0.1:8081#", "https://127.0.0.1:8081"} {
+		badReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8081/api/user/shutdown", nil)
+		badReq.Host = "127.0.0.1:8081"
+		badReq.Header.Set("Origin", badOrigin)
+		bw := httptest.NewRecorder()
+		srv.handleUserAPIShutdown(bw, badReq)
+		if bw.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for Origin %q on /api/user/shutdown, got %d", badOrigin, bw.Code)
+		}
+	}
+	dupReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8081/api/command", strings.NewReader(form.Encode()))
+	dupReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	dupReq.Header.Add("Origin", "http://127.0.0.1:8081")
+	dupReq.Header.Add("Origin", "https://evil.example")
+	dw := httptest.NewRecorder()
+	srv.handleCommand(dw, dupReq)
+	if dw.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for duplicate Origin headers, got %d", dw.Code)
+	}
+
+	// Monotonic request IDs stay distinct even in tight sequential calls.
+	idA := srv.addOngoingRequest("Read", "/a")
+	idB := srv.addOngoingRequest("Read", "/b")
+	if idA == idB {
+		t.Fatalf("expected distinct ongoing request IDs, both %q", idA)
+	}
 }
