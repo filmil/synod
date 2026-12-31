@@ -214,17 +214,25 @@ func (c *PaxosClient) Sync(ctx context.Context, req *paxosv1.SyncRequest) (*paxo
 	return resp, nil
 }
 
-// GetKVEntry forwards a GetKVEntry request and requires a valid signed
-// response. Clients created with NewPaxosClient* also require the signer to
+// GetKVEntry forwards a GetKVEntry request with a required non-empty key and
+// requires a valid signed response whose Key matches req.GetKey() (failing
+// closed on nil/empty request key, unsigned/tampered responses, or cross-key
+// substitution). Clients created with NewPaxosClient* also require the signer to
 // match c.agentID; clients created with NewBootstrapPaxosClient* skip peer-ID
 // pinning.
 func (c *PaxosClient) GetKVEntry(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
+	if req == nil || req.GetKey() == "" {
+		return nil, status.Error(codes.InvalidArgument, "GetKVEntryRequest requires a non-empty key")
+	}
 	resp, err := c.client.GetKVEntry(ctx, req)
 	if err != nil {
 		return nil, err
 	}
 	if err := c.verifyPeerResponse(resp, false); err != nil {
 		return nil, err
+	}
+	if resp.GetKey() != req.GetKey() {
+		return nil, status.Errorf(codes.Unauthenticated, "peer GetKVEntryResponse key %q does not match request key %q", resp.GetKey(), req.GetKey())
 	}
 	return resp, nil
 }

@@ -4,6 +4,7 @@ package state
 
 import (
 	"bytes"
+	"crypto/x509"
 	"database/sql"
 	"fmt"
 	"math"
@@ -852,10 +853,81 @@ func (s *Store) notifyWatchers(entry KVEntry) {
 	}
 }
 
+// ValidatePeersMap validates every entry in a cluster membership map:
+// agent IDs, non-empty ShortNames, canonical non-duplicate gRPC endpoints and
+// HTTP URLs (including dual-stack loopback aliases), and non-empty canonical
+// DER X.509 identity certificates bound to the map key's AgentID.
+//
+// Parameters:
+//   - peers: membership map keyed by agent ID to validate.
+//
+// Returns nil if every entry satisfies all invariants, or an error describing
+// the first violation.
+func ValidatePeersMap(peers map[string]PeerInfo) error {
+	seenGRPC := make(map[string]string, len(peers))
+	seenHTTP := make(map[string]string, len(peers))
+	for id, info := range peers {
+		if err := validate.ValidateIdentifier(id); err != nil {
+			return fmt.Errorf("invalid peer agent_id %q: %w", id, err)
+		}
+		if info.ShortName != "" {
+			if err := validate.ValidateShortName(info.ShortName); err != nil {
+				return fmt.Errorf("invalid short_name for peer %s: %w", id, err)
+			}
+		}
+		if info.GRPCAddr != "" {
+			canon, err := validate.ValidatePeerAddr(info.GRPCAddr)
+			if err != nil {
+				return fmt.Errorf("invalid gRPC endpoint for peer %s: %w", id, err)
+			}
+			if canon != info.GRPCAddr {
+				return fmt.Errorf("non-canonical gRPC endpoint for peer %s: got %q, want %q", id, info.GRPCAddr, canon)
+			}
+			epKey, err := validate.CanonicalEndpointKey(canon)
+			if err != nil {
+				return fmt.Errorf("invalid gRPC endpoint for peer %s: %w", id, err)
+			}
+			if otherID, dup := seenGRPC[epKey]; dup && otherID != id {
+				return fmt.Errorf("duplicate peer gRPC endpoint %q for peers %s and %s", epKey, otherID, id)
+			}
+			seenGRPC[epKey] = id
+		}
+		if info.HTTPURL != "" {
+			canonURL, err := validate.ValidateHTTPURL(info.HTTPURL)
+			if err != nil {
+				return fmt.Errorf("invalid HTTP URL for peer %s: %w", id, err)
+			}
+			if canonURL != info.HTTPURL {
+				return fmt.Errorf("non-canonical HTTP URL for peer %s: got %q, want %q", id, info.HTTPURL, canonURL)
+			}
+			httpKey, err := validate.CanonicalHTTPURLKey(canonURL)
+			if err != nil {
+				return fmt.Errorf("invalid HTTP URL for peer %s: %w", id, err)
+			}
+			if otherID, dup := seenHTTP[httpKey]; dup && otherID != id {
+				return fmt.Errorf("duplicate peer HTTP URL %q for peers %s and %s", httpKey, otherID, id)
+			}
+			seenHTTP[httpKey] = id
+		}
+		if len(info.Certificate) > 0 {
+			cert, cErr := x509.ParseCertificate(info.Certificate)
+			if cErr != nil || len(cert.Raw) != len(info.Certificate) {
+				return fmt.Errorf("certificate for peer %s must be canonical DER bytes", id)
+			}
+			if err := validate.VerifyAgentIdentityCertStatic(cert); err != nil {
+				return fmt.Errorf("invalid certificate for peer %s: %w", id, err)
+			}
+			if certID := (&identity.Identity{Certificate: cert}).AgentID(); certID != id {
+				return fmt.Errorf("certificate agent_id %q does not match peer %s", certID, id)
+			}
+		}
+	}
+	return nil
+}
+
 // ParsePeersMap strictly decodes a /_internal/peers JSON object (rejecting
 // unknown fields, trailing tokens, and oversized payloads), normalizing explicit
-// JSON "null" to an empty map, and validates every entry's agent ID, non-empty
-// ShortName, non-empty GRPCAddr, and non-empty HTTPURL.
+// JSON "null" to an empty map, and validates all entries with ValidatePeersMap.
 //
 // Parameters:
 //   - raw: JSON bytes representing map[string]PeerInfo (or "null").
@@ -869,37 +941,32 @@ func ParsePeersMap(raw []byte) (map[string]PeerInfo, error) {
 	if peers == nil {
 		return make(map[string]PeerInfo), nil
 	}
-	for id, info := range peers {
-		if err := validate.ValidateIdentifier(id); err != nil {
-			return nil, fmt.Errorf("invalid peer agent_id %q: %w", id, err)
-		}
-		if info.ShortName != "" {
-			if err := validate.ValidateShortName(info.ShortName); err != nil {
-				return nil, fmt.Errorf("invalid short_name for peer %s: %w", id, err)
-			}
-		}
-		if info.GRPCAddr != "" {
-			if _, err := validate.ValidatePeerAddr(info.GRPCAddr); err != nil {
-				return nil, fmt.Errorf("invalid grpc_addr for peer %s: %w", id, err)
-			}
-		}
-		if info.HTTPURL != "" {
-			if _, err := validate.ValidateHTTPURL(info.HTTPURL); err != nil {
-				return nil, fmt.Errorf("invalid http_url for peer %s: %w", id, err)
-			}
-		}
+	if err := ValidatePeersMap(peers); err != nil {
+		return nil, err
 	}
 	return peers, nil
 }
 
 // CommitKV saves a value to the Key-Value store after consensus is reached.
-// If the value is empty, the entry is marked as deleted.
+// If the value is empty, the entry is marked as deleted. Version must be in
+// [1, math.MaxInt64], and valType must be "membership" for constants.PeersKey
+// and "data" for all other keys.
 func (s *Store) CommitKV(key string, value []byte, valType string, version uint64) error {
 	if err := ValidateKey(key); err != nil {
 		return err
 	}
+	if version == 0 {
+		return fmt.Errorf("KV version must be >= 1")
+	}
 	if version > math.MaxInt64 {
 		return fmt.Errorf("KV version %d exceeds int64 range", version)
+	}
+	expectedType := "data"
+	if key == constants.PeersKey {
+		expectedType = "membership"
+	}
+	if valType != expectedType {
+		return fmt.Errorf("invalid KV type %q for key %s (want %q)", valType, key, expectedType)
 	}
 	deleted := len(value) == 0
 	var parsedPeers map[string]PeerInfo

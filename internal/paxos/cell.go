@@ -26,6 +26,7 @@ import (
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
 	"github.com/golang/glog"
 	"github.com/google/uuid"
+	"google.golang.org/protobuf/proto"
 )
 
 // MembershipChange describes a cluster membership change.
@@ -252,67 +253,22 @@ func (c *Cell) verifyActiveLockHolder(ctx context.Context, lockPaths []string, h
 	return nil
 }
 
-// validateAndCanonicalizePeerMap validates every peer's non-empty GRPCAddr and
-// HTTPURL in peers, canonicalizes them in place, and rejects duplicate
-// canonical endpoints (including dual-stack loopback aliases) across distinct
-// peer IDs.
-func validateAndCanonicalizePeerMap(peers map[string]state.PeerInfo) error {
-	seenGRPC := make(map[string]string, len(peers))
-	seenHTTP := make(map[string]string, len(peers))
-	for id, info := range peers {
-		origGRPC := info.GRPCAddr
-		origHTTP := info.HTTPURL
-		if info.GRPCAddr != "" {
-			canon, err := validate.ValidatePeerAddr(info.GRPCAddr)
-			if err != nil {
-				return fmt.Errorf("invalid gRPC endpoint for peer %s: %w", id, err)
-			}
-			if canon != origGRPC {
-				return fmt.Errorf("non-canonical gRPC endpoint for peer %s: got %q, want %q", id, origGRPC, canon)
-			}
-			epKey, err := validate.CanonicalEndpointKey(canon)
-			if err != nil {
-				return fmt.Errorf("invalid gRPC endpoint for peer %s: %w", id, err)
-			}
-			if otherID, dup := seenGRPC[epKey]; dup && otherID != id {
-				return fmt.Errorf("duplicate peer gRPC endpoint %q for peers %s and %s", epKey, otherID, id)
-			}
-			seenGRPC[epKey] = id
-			info.GRPCAddr = canon
-		}
-		if info.HTTPURL != "" {
-			canonURL, err := validate.ValidateHTTPURL(info.HTTPURL)
-			if err != nil {
-				return fmt.Errorf("invalid HTTP URL for peer %s: %w", id, err)
-			}
-			if canonURL != origHTTP {
-				return fmt.Errorf("non-canonical HTTP URL for peer %s: got %q, want %q", id, origHTTP, canonURL)
-			}
-			httpKey, err := validate.CanonicalHTTPURLKey(canonURL)
-			if err != nil {
-				return fmt.Errorf("invalid HTTP URL for peer %s: %w", id, err)
-			}
-			if otherID, dup := seenHTTP[httpKey]; dup && otherID != id {
-				return fmt.Errorf("duplicate peer HTTP URL %q for peers %s and %s", httpKey, otherID, id)
-			}
-			seenHTTP[httpKey] = id
-			info.HTTPURL = canonURL
-		}
-		if len(info.Certificate) > 0 {
-			cert, cErr := x509.ParseCertificate(info.Certificate)
-			if cErr != nil || len(cert.Raw) != len(info.Certificate) {
-				return fmt.Errorf("certificate for peer %s must be canonical DER bytes", id)
-			}
-			if err := validate.VerifyAgentIdentityCertStatic(cert); err != nil {
-				return fmt.Errorf("invalid certificate for peer %s: %w", id, err)
-			}
-			if certID := (&identity.Identity{Certificate: cert}).AgentID(); certID != id {
-				return fmt.Errorf("certificate agent_id %q does not match peer %s", certID, id)
-			}
-		}
-		peers[id] = info
+// Authenticate signs msg using this cell's configured identity when c,
+// c.ident, and msg are non-nil. It is a no-op otherwise.
+//
+// Parameters:
+//   - msg: protobuf RPC message to authenticate in place.
+func (c *Cell) Authenticate(msg proto.Message) {
+	if c == nil || c.ident == nil || msg == nil {
+		return
 	}
-	return nil
+	c.ident.Authenticate(msg)
+}
+
+// validateAndCanonicalizePeerMap delegates to state.ValidatePeersMap so state
+// and paxos enforce a single shared membership invariant validator.
+func validateAndCanonicalizePeerMap(peers map[string]state.PeerInfo) error {
+	return state.ValidatePeersMap(peers)
 }
 
 func (c *Cell) validateMembershipAccept(ctx context.Context, reqAgentID string, rawVal []byte) error {
@@ -513,7 +469,7 @@ func (c *Cell) pingNode(ctx context.Context, id string, info state.PeerInfo) err
 		HttpUrl:  selfHTTPURL,
 	}
 
-	c.ident.Authenticate(req)
+	c.Authenticate(req)
 
 	_, err := client.Ping(pingCtx, req)
 	return err
@@ -1750,7 +1706,7 @@ func (c *Cell) PingPeers(ctx context.Context) {
 			HttpUrl:  selfHTTPURL,
 		}
 
-		c.ident.Authenticate(req)
+		c.Authenticate(req)
 
 		resp, err := p.Ping(pingCtx, req)
 		cancel()
@@ -1877,7 +1833,7 @@ func (c *Cell) syncQuorum(ctx context.Context, targetKey string, qt QuorumType) 
 				HostPort: selfGRPCAddr,
 				HttpUrl:  selfHTTPURL,
 			}
-			c.ident.Authenticate(req)
+			c.Authenticate(req)
 			resp, err := pc.Sync(syncRPCsCtx, req)
 			if err != nil || resp == nil {
 				syncCh <- syncResult{peer: pc}
@@ -1997,17 +1953,35 @@ func (c *Cell) CatchUp(ctx context.Context, p PeerClient, key string) {
 }
 
 func (c *Cell) catchUp(ctx context.Context, p PeerClient, key string) error {
+	if err := state.ValidateKey(key); err != nil {
+		return err
+	}
 	req := &paxosv1.GetKVEntryRequest{Key: key}
-
-	c.ident.Authenticate(req)
+	c.Authenticate(req)
 
 	resp, err := p.GetKVEntry(ctx, req)
 	if err != nil {
 		glog.Errorf("Cell(%s): Failed to get KV entry %s from %s: %v", c.agentID, key, p.AgentID(), err)
 		return err
 	}
-	if resp.Version == 0 && len(resp.Value) == 0 {
+	if resp == nil {
+		return fmt.Errorf("peer %s returned nil GetKVEntryResponse for %s", p.AgentID(), key)
+	}
+	expectedType := "data"
+	if key == constants.PeersKey {
+		expectedType = "membership"
+	}
+	if resp.Version == 0 {
+		if (resp.Key != "" && resp.Key != key) || len(resp.Value) > 0 || resp.Type != "" {
+			return fmt.Errorf("invalid version-0 GetKVEntryResponse for %s from %s", key, p.AgentID())
+		}
 		return nil
+	}
+	if resp.Key != key {
+		return fmt.Errorf("peer %s returned mismatched key %q for requested %q", p.AgentID(), resp.Key, key)
+	}
+	if resp.Type != expectedType {
+		return fmt.Errorf("peer %s returned invalid type %q for %s (want %q)", p.AgentID(), resp.Type, key, expectedType)
 	}
 	if _, _, localVer, _, err := c.store.GetKVEntry(key); err == nil && localVer > 0 && resp.Version <= localVer {
 		return nil
@@ -2016,40 +1990,35 @@ func (c *Cell) catchUp(ctx context.Context, p PeerClient, key string) error {
 	if val == nil {
 		val = []byte{}
 	}
-	glog.Infof("Cell(%s): Catching up entry %s type %s version %d", c.agentID, key, resp.Type, resp.Version)
+	glog.Infof("Cell(%s): Catching up entry %s type %s version %d", c.agentID, key, expectedType, resp.Version)
 
-	// Record the caught-up value on its versioned slot key when Version > 0
-	// and no accepted value already exists. Use synthetic ballot Number 0 so a
-	// real Paxos ballot (Number >= 1) carrying the winning opID envelope always
-	// takes precedence in Phase 1, and wrap non-membership payloads with an
-	// empty opID envelope so binary bytes matching slotEnvelopeMagic round-trip
-	// intact.
-	if resp.Version > 0 {
-		slotKey := fmt.Sprintf("%s@%d", key, resp.Version)
-		if _, curAccID, _, gErr := c.store.GetAcceptorState(slotKey); gErr != nil {
-			glog.Errorf("Cell(%s): Failed to read acceptor state for %s during catchup: %v", c.agentID, slotKey, gErr)
-		} else if curAccID == nil {
-			slotVal := val
-			if resp.Type != "membership" && key != constants.PeersKey {
-				if len(ancestorLockPaths(key)) > 0 || validate.IsLockRecordKey(key) {
-					slotVal = wrapAuthorSlotValue("p2c", "", "", val)
-				} else {
-					slotVal = wrapSlotValue("", val)
-				}
-			}
-			if err := c.store.SetAcceptedValue(slotKey, &paxosv1.ProposalID{Number: 0, AgentId: p.AgentID()}, slotVal); err != nil {
-				glog.Errorf("Cell(%s): Failed to set accepted value during catchup: %v", c.agentID, err)
-			}
-		}
-	}
-
-	if err := c.store.CommitKV(key, val, resp.Type, resp.Version); err != nil {
+	// Validate and commit the KV entry BEFORE touching acceptor_state so corrupt
+	// payloads or Sybil membership maps can never poison acceptor_state.
+	if err := c.store.CommitKV(key, val, expectedType, resp.Version); err != nil {
 		glog.Errorf("Cell(%s): Failed to commit caught up KV entry %s: %v", c.agentID, key, err)
 		return err
 	}
-	// CommitKV already keeps store.members in sync for constants.PeersKey (including deletions).
-	if resp.Type == "membership" && key != constants.PeersKey && len(val) > 0 {
-		c.ApplyMembershipChange(val)
+
+	// Record the caught-up value on its versioned slot key when no accepted value
+	// already exists. Use synthetic ballot Number 0 so a real Paxos ballot
+	// (Number >= 1) carrying the winning opID envelope always takes precedence in
+	// Phase 1, and wrap non-membership payloads with an empty opID envelope so
+	// binary bytes matching slotEnvelopeMagic round-trip intact.
+	slotKey := fmt.Sprintf("%s@%d", key, resp.Version)
+	if _, curAccID, _, gErr := c.store.GetAcceptorState(slotKey); gErr != nil {
+		glog.Errorf("Cell(%s): Failed to read acceptor state for %s during catchup: %v", c.agentID, slotKey, gErr)
+	} else if curAccID == nil {
+		slotVal := val
+		if key != constants.PeersKey {
+			if len(ancestorLockPaths(key)) > 0 || validate.IsLockRecordKey(key) {
+				slotVal = wrapAuthorSlotValue("p2c", "", "", val)
+			} else {
+				slotVal = wrapSlotValue("", val)
+			}
+		}
+		if err := c.store.SetAcceptedValue(slotKey, &paxosv1.ProposalID{Number: 0, AgentId: p.AgentID()}, slotVal); err != nil {
+			glog.Errorf("Cell(%s): Failed to set accepted value during catchup: %v", c.agentID, err)
+		}
 	}
 	return nil
 }
@@ -2130,7 +2099,7 @@ func (c *Cell) syncMissingEndpoints(ctx context.Context) {
 			AgentId: c.agentID,
 		}
 
-		c.ident.Authenticate(req)
+		c.Authenticate(req)
 
 		resp, err := targetPeer.GetPeerEndpoints(reqCtx, req)
 
