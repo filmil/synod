@@ -2047,4 +2047,32 @@ func TestUserAPI_CompareAndWriteRejectsLockRecordKeys(t *testing.T) {
 	if _, _, ver, _, _ := store.GetKVEntry("/a/_lockable"); ver != 0 {
 		t.Fatalf("expected /a/_lockable untouched, got ver=%d", ver)
 	}
+
+	// Trailing-slash child path beneath an active foreign lock must be refused.
+	foreignRaw, _ := json.Marshal(LockData{AgentID: "other-agent", ExpiresAt: time.Now().Add(time.Minute).UnixNano()})
+	if err := store.CommitKV("/a/_lockable", foreignRaw, "data", 1); err != nil {
+		t.Fatalf("CommitKV foreign lock: %v", err)
+	}
+	if resp, err := api.CompareAndWrite(context.Background(), "/a/_lockable/", nil, []byte("bypass"), paxos.QuorumMajority); err != nil || resp.GetSuccess() {
+		t.Fatalf("expected trailing-slash CompareAndWrite beneath foreign lock to fail, got (%+v, %v)", resp, err)
+	}
+
+	// Internal lock lifecycle still succeeds on root /_lockable and nested lock keys.
+	for _, keyPath := range []string{"/_lockable/item", "/nest/_lockable/sub/_lockable/item"} {
+		if acq, err := api.AcquireLock(context.Background(), &paxosv1.AcquireLockRequest{
+			KeyPath: keyPath, DurationMs: 30_000,
+		}); err != nil || !acq.GetSuccess() {
+			t.Fatalf("AcquireLock(%q) failed: (%+v, %v)", keyPath, acq, err)
+		}
+		if ren, err := api.RenewLock(context.Background(), &paxosv1.RenewLockRequest{
+			KeyPath: keyPath, DurationMs: 60_000,
+		}); err != nil || !ren.GetSuccess() {
+			t.Fatalf("RenewLock(%q) failed: (%+v, %v)", keyPath, ren, err)
+		}
+		if rel, err := api.ReleaseLock(context.Background(), &paxosv1.ReleaseLockRequest{
+			KeyPath: keyPath,
+		}); err != nil || !rel.GetSuccess() {
+			t.Fatalf("ReleaseLock(%q) failed: (%+v, %v)", keyPath, rel, err)
+		}
+	}
 }

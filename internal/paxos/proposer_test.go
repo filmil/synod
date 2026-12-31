@@ -1324,3 +1324,95 @@ func TestProposer_SeedsNextNumFromStoreAndPreemptionGrace(t *testing.T) {
 		t.Fatalf("expected non-higher rejection not to trigger 500ms grace timer, got rej=%d elapsed=%v", len(negRej), elapsed)
 	}
 }
+
+func TestProposer_DeferredSelfCountedInResolveSlotAndSendAcceptTracked(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	acc := NewAcceptor("self", nil, store)
+	p := NewProposer("self", nil, nil, acc)
+
+	// 1. 3-node resolveSlot on a guarded _lockable slot: 1 peer rejects Phase 2,
+	// 1 peer is offline. Deferred self must be counted as a live voter so
+	// resolveSlot classifies this as ErrResolveSlotContention (not partition).
+	var acceptCalls int
+	rejPeer := &hookPeer{
+		mockPeer: mockPeer{agentID: "peer-1"},
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			return &paxosv1.PromiseResponse{
+				AgentId:              "peer-1",
+				Promised:             true,
+				HighestAcceptedId:    &paxosv1.ProposalID{Number: 1, AgentId: "peer-1"},
+				HighestAcceptedValue: wrapAuthorSlotValue("fresh", "peer-1", "op-1", []byte("v")),
+				HighestPromisedId:    req.ProposalId,
+			}, nil
+		},
+		acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+			acceptCalls++
+			return &paxosv1.AcceptedResponse{
+				AgentId:           "peer-1",
+				Accepted:          false,
+				HighestPromisedId: &paxosv1.ProposalID{Number: req.ProposalId.Number + 1, AgentId: "peer-1"},
+			}, nil
+		},
+	}
+	offlinePeer := &mockPeer{agentID: "peer-2", err: errors.New("offline")}
+	p.SetPeers([]PeerClient{rejPeer, offlinePeer})
+
+	_, _, rErr := p.resolveSlot(context.Background(), "/defer/_lockable@1", QuorumMajority)
+	if !errors.Is(rErr, ErrResolveSlotContention) {
+		t.Fatalf("expected ErrResolveSlotContention with deferred self voter, got %v", rErr)
+	}
+	if acceptCalls < maxResolveSlotAttempts {
+		t.Fatalf("expected %d resolveSlot retry attempts, got %d", maxResolveSlotAttempts, acceptCalls)
+	}
+
+	// 2. 5-node sendAcceptTracked on a guarded _lockable slot (required=3):
+	// 2 peer rejections + 1 error + 1 slow peer. Counting deferred self gives
+	// responded=3 >= required immediately without waiting for 500ms grace timer.
+	makeRej := func(id string) PeerClient {
+		return &hookPeer{
+			mockPeer: mockPeer{agentID: id},
+			acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+				return &paxosv1.AcceptedResponse{
+					AgentId:           id,
+					Accepted:          false,
+					HighestPromisedId: &paxosv1.ProposalID{Number: req.ProposalId.Number + 1, AgentId: id},
+				}, nil
+			},
+		}
+	}
+	slowPeer := &hookPeer{
+		mockPeer: mockPeer{agentID: "slow"},
+		acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+			select {
+			case <-time.After(1 * time.Second):
+				return &paxosv1.AcceptedResponse{AgentId: "slow", Accepted: false}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+	}
+	errPeer := &mockPeer{agentID: "err", err: errors.New("down")}
+	peers5 := []PeerClient{makeRej("r1"), makeRej("r2"), errPeer, slowPeer}
+	p.SetPeers(peers5)
+
+	start := time.Now()
+	accepts, rejections, selfDeferred, _ := p.sendAcceptTracked(
+		context.Background(),
+		peers5,
+		"/defer5/_lockable@1",
+		&paxosv1.ProposalID{Number: 100, AgentId: "self"},
+		wrapAuthorSlotValue("fresh", "self", "op-5", []byte("v")),
+		"n-5",
+		3,
+		true,
+	)
+	if elapsed := time.Since(start); len(accepts) != 0 || len(rejections) != 2 || !selfDeferred || elapsed >= 300*time.Millisecond {
+		t.Fatalf("sendAcceptTracked deferred self early-exit mismatch: accepts=%d rej=%d selfDeferred=%v elapsed=%v",
+			len(accepts), len(rejections), selfDeferred, elapsed)
+	}
+}

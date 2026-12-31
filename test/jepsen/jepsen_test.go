@@ -3912,8 +3912,8 @@ func TestJepsen_LockRecordProtectionTrailingSlashAndConsensusLockSlotFencing(t *
 		ProposalId: &paxosv1.ProposalID{Number: 1, AgentId: c.Nodes[1].ID}, Nonce: "ts-1",
 	}
 	c.Nodes[1].Ident.Authenticate(prepTS)
-	if _, err := pCli.Prepare(ctx, prepTS); err != nil {
-		t.Fatalf("Prepare trailing-slash: %v", err)
+	if pResp, err := pCli.Prepare(ctx, prepTS); err != nil || !pResp.GetPromised() {
+		t.Fatalf("Prepare trailing-slash failed: resp=%+v err=%v", pResp, err)
 	}
 	accTS := &paxosv1.AcceptRequest{
 		AgentId: c.Nodes[1].ID, Key: "/jepsen/w5/_lockable/@1",
@@ -3932,8 +3932,8 @@ func TestJepsen_LockRecordProtectionTrailingSlashAndConsensusLockSlotFencing(t *
 		ProposalId: &paxosv1.ProposalID{Number: 1, AgentId: c.Nodes[1].ID}, Nonce: "rec-1",
 	}
 	c.Nodes[1].Ident.Authenticate(prepRec)
-	if _, err := pCli.Prepare(ctx, prepRec); err != nil {
-		t.Fatalf("Prepare lock-record: %v", err)
+	if pResp, err := pCli.Prepare(ctx, prepRec); err != nil || !pResp.GetPromised() {
+		t.Fatalf("Prepare lock-record failed: resp=%+v err=%v", pResp, err)
 	}
 	accRec := &paxosv1.AcceptRequest{
 		AgentId: c.Nodes[1].ID, Key: "/jepsen/w5/_lockable@2",

@@ -3,7 +3,10 @@
 package server
 
 import (
+	"context"
 	"encoding/base64"
+	"errors"
+	"fmt"
 	"html"
 	"io"
 	"net/http"
@@ -12,9 +15,11 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/filmil/synod/internal/paxos"
 	"github.com/filmil/synod/internal/state"
+	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
 )
 
 func setupTestServer(t *testing.T) (*HTTPServer, func()) {
@@ -380,5 +385,52 @@ func TestHTTPServer_HandleCommandRejectsLockRecordKey(t *testing.T) {
 	srv.handleCommand(w, req)
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 Bad Request for _lockable command, got %d", w.Code)
+	}
+}
+
+func TestNewHTTPServer_InstallsDefaultLockCheckerWithoutOverriding(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+	acceptor := paxos.NewAcceptor("http-1", nil, store)
+	cell := paxos.NewCell("http-1", store, nil, acceptor, nil, "127.0.0.1:50001", "http://127.0.0.1:8081")
+	_ = NewHTTPServer(":8081", store, cell)
+
+	lockRaw := fmt.Sprintf(`{"agent_id":"holder-1","expires_at":%d}`, time.Now().Add(time.Minute).UnixNano())
+	if err := store.CommitKV("/hdef/_lockable", []byte(lockRaw), "data", 1); err != nil {
+		t.Fatalf("CommitKV: %v", err)
+	}
+	if pResp, err := acceptor.Prepare(context.Background(), &paxosv1.PrepareRequest{
+		AgentId: "other-2", Key: "/hdef/_lockable@2",
+		ProposalId: &paxosv1.ProposalID{Number: 1, AgentId: "other-2"},
+	}); err != nil || !pResp.GetPromised() {
+		t.Fatalf("Prepare failed: resp=%+v err=%v", pResp, err)
+	}
+	accResp, err := acceptor.Accept(context.Background(), &paxosv1.AcceptRequest{
+		AgentId: "other-2", Key: "/hdef/_lockable@2",
+		ProposalId: &paxosv1.ProposalID{Number: 1, AgentId: "other-2"},
+		Value:      []byte("\x00synod-slot-v1:\x01v2:fresh\x01other-2\x01op-1\x00"),
+	})
+	if err != nil || accResp.GetAccepted() {
+		t.Fatalf("expected NewHTTPServer default checker to fence _lockable Accept, got (%+v, %v)", accResp, err)
+	}
+
+	store2, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore2: %v", err)
+	}
+	defer store2.Close()
+	acc2 := paxos.NewAcceptor("http-2", nil, store2)
+	cell2 := paxos.NewCell("http-2", store2, nil, acc2, nil, "127.0.0.1:50002", "http://127.0.0.1:8082")
+	customCalled := false
+	cell2.SetLockChecker(func(ctx context.Context, key string) error {
+		customCalled = true
+		return errors.New("http-custom-policy")
+	})
+	_ = NewHTTPServer(":8082", store2, cell2)
+	if err := cell2.Propose(context.Background(), "/x", []byte("v"), paxos.QuorumMajority); err == nil || !customCalled || !strings.Contains(err.Error(), "http-custom-policy") {
+		t.Fatalf("expected custom lock checker preserved, called=%v err=%v", customCalled, err)
 	}
 }

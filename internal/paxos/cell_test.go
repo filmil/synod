@@ -2505,3 +2505,89 @@ func TestCell_LockRecordFencingAndTrailingSlash(t *testing.T) {
 		t.Fatalf("expected corrupt existing lock record to fail closed")
 	}
 }
+
+func TestCell_LockRecordPeerSyncNestedAndCanceledContext(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	now := time.Now()
+	outerLock := "/n/_lockable"
+	innerLock := outerLock + "/b/_lockable"
+	holder1Raw, _ := json.Marshal(lockLeaseRecord{AgentID: "holder-1", ExpiresAt: now.Add(30 * time.Second).UnixNano()})
+	otherRaw, _ := json.Marshal(lockLeaseRecord{AgentID: "other-2", ExpiresAt: now.Add(30 * time.Second).UnixNano()})
+	expiredRaw, _ := json.Marshal(lockLeaseRecord{AgentID: "holder-1", ExpiresAt: now.Add(-10 * time.Second).UnixNano()})
+
+	// Seed stale local holder-1 lease while peer has newer other-2 lease.
+	if err := store.CommitKV(outerLock, holder1Raw, "data", 1); err != nil {
+		t.Fatalf("CommitKV outer: %v", err)
+	}
+	if err := store.CommitKV(innerLock, holder1Raw, "data", 1); err != nil {
+		t.Fatalf("CommitKV inner: %v", err)
+	}
+
+	var syncFail atomic.Bool
+	peer := &syncHookPeer{
+		mockPeer: mockPeer{agentID: "peer-1"},
+		syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+			if syncFail.Load() {
+				return nil, errors.New("partitioned")
+			}
+			return &paxosv1.SyncResponse{
+				AgentId: "peer-1",
+				Keys:    map[string]uint64{outerLock: 1, innerLock: 2},
+			}, nil
+		},
+		getFn: func(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
+			if req.Key == innerLock {
+				return &paxosv1.GetKVEntryResponse{Key: innerLock, Value: otherRaw, Type: "data", Version: 2}, nil
+			}
+			return &paxosv1.GetKVEntryResponse{Key: req.Key, Value: holder1Raw, Type: "data", Version: 1}, nil
+		},
+	}
+
+	cell := NewCell("holder-1", store, nil, NewAcceptor("holder-1", nil, store), nil, "127.0.0.1:50001", "")
+	cell.SetLockChecker(func(ctx context.Context, key string) error { return nil })
+	cell.SetPeers([]PeerClient{peer})
+
+	// Nested lock record: outer lock held by holder-1, but peer refresh pulls
+	// newer innerLock held by other-2 -> validateAccept must reject.
+	if err := cell.validateAccept(context.Background(), &paxosv1.AcceptRequest{
+		AgentId:    "holder-1",
+		ProposalId: &paxosv1.ProposalID{Number: 3, AgentId: "holder-1"},
+		Key:        innerLock + "@3",
+		Value:      wrapAuthorSlotValue("fresh", "holder-1", "op-nested", holder1Raw),
+	}); err == nil {
+		t.Fatalf("expected validateAccept to refresh innerLock from peer and reject foreign holder")
+	}
+
+	// Sync error fails closed on validateAccept even with local unexpired lease.
+	syncFail.Store(true)
+	if err := cell.validateAccept(context.Background(), &paxosv1.AcceptRequest{
+		AgentId:    "holder-1",
+		ProposalId: &paxosv1.ProposalID{Number: 2, AgentId: "holder-1"},
+		Key:        outerLock + "@2",
+		Value:      wrapAuthorSlotValue("fresh", "holder-1", "op-sync-fail", holder1Raw),
+	}); err == nil {
+		t.Fatalf("expected validateAccept to fail closed when peer SyncKeyQuorum fails")
+	}
+
+	// Canceled context in verifyLockRecordMutation (failOpenOnSyncErr=true)
+	// must still validate local state and proposed payload instead of returning nil.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := cell.verifyLockRecordMutation(canceledCtx, innerLock, "holder-1", holder1Raw, true); err == nil {
+		t.Fatalf("expected canceled verifyLockRecordMutation to still reject active foreign lease")
+	}
+	if err := cell.verifyLockRecordMutation(canceledCtx, outerLock, "holder-1", expiredRaw, true); err == nil {
+		t.Fatalf("expected canceled verifyLockRecordMutation to still reject expired proposed lease")
+	}
+	if err := cell.verifyLockRecordMutation(canceledCtx, outerLock, "holder-1", otherRaw, true); err == nil || !strings.Contains(err.Error(), "author") {
+		t.Fatalf("expected author mismatch error on canceled ctx, got %v", err)
+	}
+	if err := cell.verifyLockRecordMutation(canceledCtx, outerLock, "holder-1", holder1Raw, true); err != nil {
+		t.Fatalf("expected valid local+payload check on canceled ctx to pass, got %v", err)
+	}
+}
