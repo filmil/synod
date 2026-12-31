@@ -1639,3 +1639,54 @@ func TestNewPaxosServer_InstallsDefaultLockCheckerWithoutOverriding(t *testing.T
 		t.Fatalf("expected custom lock checker preserved, called=%v err=%v", customCalled, err)
 	}
 }
+
+type spoofKeyKVServer struct {
+	paxosv1.UnimplementedPaxosServiceServer
+	ident *identity.Identity
+}
+
+func (s *spoofKeyKVServer) GetKVEntry(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
+	resp := &paxosv1.GetKVEntryResponse{
+		Key:     "/public/k",
+		Value:   []byte("spoofed"),
+		Type:    "data",
+		Version: 1,
+	}
+	s.ident.Authenticate(resp)
+	return resp, nil
+}
+
+func TestPaxosClient_GetKVEntryBindsKey(t *testing.T) {
+	srvIdent, err := identity.Generate("kv-spoof")
+	if err != nil {
+		t.Fatalf("identity.Generate: %v", err)
+	}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer lis.Close()
+	gs := grpc.NewServer()
+	paxosv1.RegisterPaxosServiceServer(gs, &spoofKeyKVServer{ident: srvIdent})
+	go gs.Serve(lis)
+	defer gs.Stop()
+
+	cli, err := NewPaxosClient(srvIdent.AgentID(), lis.Addr().String())
+	if err != nil {
+		t.Fatalf("NewPaxosClient: %v", err)
+	}
+	defer cli.Close()
+
+	if _, err := cli.GetKVEntry(context.Background(), nil); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument for nil GetKVEntryRequest, got %v", err)
+	}
+	if _, err := cli.GetKVEntry(context.Background(), &paxosv1.GetKVEntryRequest{Key: ""}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument for empty key GetKVEntryRequest, got %v", err)
+	}
+	if _, err := cli.GetKVEntry(context.Background(), &paxosv1.GetKVEntryRequest{Key: "/target/k"}); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("expected Unauthenticated for cross-key GetKVEntryResponse, got %v", err)
+	}
+	if resp, err := cli.GetKVEntry(context.Background(), &paxosv1.GetKVEntryRequest{Key: "/public/k"}); err != nil || resp.GetKey() != "/public/k" {
+		t.Fatalf("expected matching GetKVEntryResponse to succeed, got (%+v, %v)", resp, err)
+	}
+}

@@ -28,6 +28,7 @@ type mockPeer struct {
 	prepareResp *paxosv1.PromiseResponse
 	acceptResp  *paxosv1.AcceptedResponse
 	syncFn      func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error)
+	getFn       func(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error)
 	prepareFn   func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error)
 	acceptFn    func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error)
 	err         error
@@ -75,6 +76,9 @@ func (m *mockPeer) Sync(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1
 }
 
 func (m *mockPeer) GetKVEntry(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
+	if m.getFn != nil {
+		return m.getFn(ctx, req)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.err != nil {
@@ -2074,5 +2078,52 @@ func TestUserAPI_CompareAndWriteRejectsLockRecordKeys(t *testing.T) {
 		}); err != nil || !rel.GetSuccess() {
 			t.Fatalf("ReleaseLock(%q) failed: (%+v, %v)", keyPath, rel, err)
 		}
+	}
+}
+
+func TestUserAPI_ReadAuthenticatesAndIgnoresMismatchedKeyOrType(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+	agentID, _, err := store.InitializeAgentID("")
+	if err != nil {
+		t.Fatalf("InitializeAgentID: %v", err)
+	}
+	ident, err := store.GetIdentity("")
+	if err != nil {
+		t.Fatalf("GetIdentity: %v", err)
+	}
+	cell := paxos.NewCell(agentID, store, ident, paxos.NewAcceptor(agentID, ident, store), nil, "127.0.0.1:50051", "http://127.0.0.1:8080")
+	api := New(cell)
+
+	if err := store.CommitKV("/read/target", []byte("good"), "data", 1); err != nil {
+		t.Fatalf("CommitKV: %v", err)
+	}
+
+	var sawAuth atomic.Bool
+	spoofKeyPeer := &mockPeer{
+		agentID: "peer-1",
+		getFn: func(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
+			if req.GetAuth() != nil {
+				sawAuth.Store(true)
+			}
+			return &paxosv1.GetKVEntryResponse{Key: "/other/key", Value: []byte("good"), Type: "data", Version: 1}, nil
+		},
+	}
+	wrongTypePeer := &mockPeer{
+		agentID: "peer-2",
+		getFn: func(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
+			return &paxosv1.GetKVEntryResponse{Key: "/read/target", Value: []byte("good"), Type: "membership", Version: 1}, nil
+		},
+	}
+	api.cell.SetPeers([]paxos.PeerClient{spoofKeyPeer, wrongTypePeer})
+
+	if resp, err := api.Read(context.Background(), "/read/target", paxosv1.ReadQuorum_READ_QUORUM_MAJORITY); err == nil {
+		t.Fatalf("expected READ_QUORUM_MAJORITY to ignore mismatched key/type responses, got %+v", resp)
+	}
+	if !sawAuth.Load() {
+		t.Fatalf("expected UserAPI.Read to authenticate outgoing GetKVEntryRequest")
 	}
 }
