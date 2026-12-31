@@ -717,8 +717,8 @@ func (p PeerInfo) Equal(other PeerInfo) bool {
 	return bytes.Equal(p.Certificate, other.Certificate)
 }
 
-// AddMember validates agentID and info's non-empty ShortName, then adds or
-// updates a peer in the in-memory membership map.
+// AddMember validates agentID and info's non-empty ShortName, GRPCAddr, and
+// HTTPURL, then adds or updates a peer in the in-memory membership map.
 func (s *Store) AddMember(agentID string, info PeerInfo) error {
 	if err := validate.ValidateIdentifier(agentID); err != nil {
 		return fmt.Errorf("invalid member agent_id: %w", err)
@@ -726,6 +726,16 @@ func (s *Store) AddMember(agentID string, info PeerInfo) error {
 	if info.ShortName != "" {
 		if err := validate.ValidateShortName(info.ShortName); err != nil {
 			return fmt.Errorf("invalid member short_name: %w", err)
+		}
+	}
+	if info.GRPCAddr != "" {
+		if _, err := validate.ValidatePeerAddr(info.GRPCAddr); err != nil {
+			return fmt.Errorf("invalid member grpc_addr: %w", err)
+		}
+	}
+	if info.HTTPURL != "" {
+		if _, err := validate.ValidateHTTPURL(info.HTTPURL); err != nil {
+			return fmt.Errorf("invalid member http_url: %w", err)
 		}
 	}
 	s.mu.Lock()
