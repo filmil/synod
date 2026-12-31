@@ -2020,3 +2020,31 @@ func TestUserAPI_PreSideEffectLockBoundsAndCorruptLockData(t *testing.T) {
 		}
 	}
 }
+
+func TestUserAPI_CompareAndWriteRejectsLockRecordKeys(t *testing.T) {
+	api, store, cleanup := setupTest(t)
+	defer cleanup()
+
+	var syncCalls int32
+	peer := &mockPeer{
+		agentID: "peer-1",
+		syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+			atomic.AddInt32(&syncCalls, 1)
+			return &paxosv1.SyncResponse{AgentId: "peer-1"}, nil
+		},
+	}
+	api.cell.SetPeers([]paxos.PeerClient{peer})
+
+	for _, lk := range []string{"/_lockable", "/a/_lockable", "/a/_lockable/b/_lockable"} {
+		resp, err := api.CompareAndWrite(context.Background(), lk, nil, []byte("evil"), paxos.QuorumMajority)
+		if err != nil || resp.GetSuccess() {
+			t.Fatalf("CompareAndWrite(%q) = (%+v, %v), want Success=false", lk, resp, err)
+		}
+	}
+	if got := atomic.LoadInt32(&syncCalls); got != 0 {
+		t.Fatalf("expected zero SyncWithPeers calls for rejected lock-record CAS, got %d", got)
+	}
+	if _, _, ver, _, _ := store.GetKVEntry("/a/_lockable"); ver != 0 {
+		t.Fatalf("expected /a/_lockable untouched, got ver=%d", ver)
+	}
+}

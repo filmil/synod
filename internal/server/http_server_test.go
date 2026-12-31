@@ -365,3 +365,20 @@ func TestHTTPServer_HandleUserAPIPrefixResultStrictJSONAndLargePayload(t *testin
 		}
 	}
 }
+
+func TestHTTPServer_HandleCommandRejectsLockRecordKey(t *testing.T) {
+	srv, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	form := url.Values{}
+	form.Set("key", "/res/_lockable")
+	form.Set("value", "tamper")
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8081/api/command", strings.NewReader(form.Encode()))
+	req.Host = "127.0.0.1:8081"
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	w := httptest.NewRecorder()
+	srv.handleCommand(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request for _lockable command, got %d", w.Code)
+	}
+}

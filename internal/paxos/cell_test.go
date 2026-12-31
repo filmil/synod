@@ -1777,10 +1777,13 @@ func TestCell_ZombieLockHolderFencedOnFreshAcceptAndUnchosenOrphan(t *testing.T)
 		if nMode, nAuthor, nOp, nGot, nV2 := unwrapSlotEnvelope(nulWrapped); !nV2 || nMode != "fresh" || nAuthor != "agent" || nOp != "op1" || string(nGot) != "safe" {
 			t.Fatalf("expected delimiter-sanitized v2 envelope, got mode=%q author=%q op=%q got=%q isV2=%v", nMode, nAuthor, nOp, nGot, nV2)
 		}
-		for _, bad := range []string{"/a//_lockable", "/a/_lockable/", "/a/_lockable", "a/_lockable/reg"} {
+		for _, bad := range []string{"/a//_lockable", "/a/_lockable", "a/_lockable/reg"} {
 			if got := ancestorLockPaths(bad); len(got) != 0 {
 				t.Fatalf("ancestorLockPaths(%q) = %v, want empty", bad, got)
 			}
+		}
+		if got := ancestorLockPaths("/a/_lockable/"); len(got) != 1 || got[0] != "/a/_lockable" {
+			t.Fatalf("ancestorLockPaths(/a/_lockable/) = %v, want [/a/_lockable]", got)
 		}
 		if got := ancestorLockPaths("/a/_lockable/b/_lockable"); len(got) != 1 || got[0] != "/a/_lockable" {
 			t.Fatalf("ancestorLockPaths(/a/_lockable/b/_lockable) = %v, want [/a/_lockable]", got)
@@ -2389,5 +2392,116 @@ func TestCell_StrictJSONTokenAndLockLeaseInvariants(t *testing.T) {
 	if reopened, rErr := state.NewStore(dir); rErr == nil {
 		reopened.Close()
 		t.Fatalf("expected state.NewStore to fail closed on corrupt /_internal/peers")
+	}
+}
+
+func TestCell_LockRecordFencingAndTrailingSlash(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	cell := NewCell("holder-1", store, nil, NewAcceptor("holder-1", nil, store), nil, "127.0.0.1:50001", "")
+	if err := cell.Propose(context.Background(), "/rec/_lockable", []byte("x"), QuorumMajority); err == nil {
+		t.Fatalf("expected Cell.Propose to reject _lockable lock-record key")
+	}
+
+	called := false
+	custom := func(ctx context.Context, key string) error { called = true; return nil }
+	cell.SetDefaultLockChecker(custom)
+	cell.SetDefaultLockChecker(func(ctx context.Context, key string) error { return errors.New("should-not-override") })
+	if err := cell.getLockChecker()(context.Background(), "/k"); err != nil || !called {
+		t.Fatalf("expected SetDefaultLockChecker to set only when nil, called=%v err=%v", called, err)
+	}
+
+	lockKey := "/rec/_lockable"
+	now := time.Now()
+	holder1Raw, _ := json.Marshal(lockLeaseRecord{AgentID: "holder-1", ExpiresAt: now.Add(30 * time.Second).UnixNano()})
+	otherRaw, _ := json.Marshal(lockLeaseRecord{AgentID: "other-2", ExpiresAt: now.Add(30 * time.Second).UnixNano()})
+	expiredRaw, _ := json.Marshal(lockLeaseRecord{AgentID: "holder-1", ExpiresAt: now.Add(-10 * time.Second).UnixNano()})
+	if err := store.CommitKV(lockKey, holder1Raw, "data", 1); err != nil {
+		t.Fatalf("CommitKV lock: %v", err)
+	}
+
+	// Trailing-slash key under active lock must be rejected for non-holder.
+	if err := cell.validateAccept(context.Background(), &paxosv1.AcceptRequest{
+		AgentId:    "other-2",
+		ProposalId: &paxosv1.ProposalID{Number: 1, AgentId: "other-2"},
+		Key:        lockKey + "/@1",
+		Value:      wrapAuthorSlotValue("fresh", "other-2", "op-ts", []byte("bypass")),
+	}); err == nil {
+		t.Fatalf("expected validateAccept to reject trailing-slash key from non-holder")
+	}
+
+	// Lock-record slot itself rejects non-holder delete/overwrite and corrupt/foreign/expired payloads.
+	badAccepts := []struct {
+		name   string
+		sender string
+		val    []byte
+	}{
+		{"non_holder_delete", "other-2", []byte{}},
+		{"non_holder_steal", "other-2", otherRaw},
+		{"holder_corrupt_payload", "holder-1", []byte("{bad")},
+		{"holder_foreign_agent_payload", "holder-1", otherRaw},
+		{"holder_expired_payload", "holder-1", expiredRaw},
+	}
+	for _, tc := range badAccepts {
+		if err := cell.validateAccept(context.Background(), &paxosv1.AcceptRequest{
+			AgentId:    tc.sender,
+			ProposalId: &paxosv1.ProposalID{Number: 2, AgentId: tc.sender},
+			Key:        lockKey + "@2",
+			Value:      wrapAuthorSlotValue("fresh", tc.sender, "op-bad", tc.val),
+		}); err == nil {
+			t.Errorf("validateAccept(%s) unexpectedly succeeded", tc.name)
+		}
+		if err := cell.validateAdopt(context.Background(), lockKey+"@2", &paxosv1.ProposalID{Number: 2, AgentId: tc.sender}, wrapAuthorSlotValue("fresh", tc.sender, "op-bad", tc.val)); err == nil {
+			t.Errorf("validateAdopt(%s) unexpectedly succeeded", tc.name)
+		}
+	}
+
+	// Own renewal and release succeed; p2c adoption succeeds.
+	if err := cell.validateAccept(context.Background(), &paxosv1.AcceptRequest{
+		AgentId:    "holder-1",
+		ProposalId: &paxosv1.ProposalID{Number: 2, AgentId: "holder-1"},
+		Key:        lockKey + "@2",
+		Value:      wrapAuthorSlotValue("fresh", "holder-1", "op-ren", holder1Raw),
+	}); err != nil {
+		t.Fatalf("expected holder renewal Accept to succeed, got %v", err)
+	}
+	if err := cell.validateAccept(context.Background(), &paxosv1.AcceptRequest{
+		AgentId:    "holder-1",
+		ProposalId: &paxosv1.ProposalID{Number: 2, AgentId: "holder-1"},
+		Key:        lockKey + "@2",
+		Value:      wrapAuthorSlotValue("fresh", "holder-1", "op-rel", []byte{}),
+	}); err != nil {
+		t.Fatalf("expected holder release Accept to succeed, got %v", err)
+	}
+	if err := cell.validateAdopt(context.Background(), lockKey+"@2", &paxosv1.ProposalID{Number: 2, AgentId: "other-2"}, wrapAuthorSlotValue("p2c", "other-2", "op-p2c", otherRaw)); err != nil {
+		t.Fatalf("expected p2c lock-record adopt to succeed, got %v", err)
+	}
+
+	// Expired foreign lock may be taken over; corrupt existing lock fails closed.
+	if err := store.CommitKV(lockKey, expiredRaw, "data", 2); err != nil {
+		t.Fatalf("CommitKV expired: %v", err)
+	}
+	if err := cell.validateAccept(context.Background(), &paxosv1.AcceptRequest{
+		AgentId:    "other-2",
+		ProposalId: &paxosv1.ProposalID{Number: 3, AgentId: "other-2"},
+		Key:        lockKey + "@3",
+		Value:      wrapAuthorSlotValue("fresh", "other-2", "op-take", otherRaw),
+	}); err != nil {
+		t.Fatalf("expected expired lock takeover Accept to succeed, got %v", err)
+	}
+	if err := store.CommitKV(lockKey, []byte("{corrupt"), "data", 3); err != nil {
+		t.Fatalf("CommitKV corrupt: %v", err)
+	}
+	if err := cell.validateAccept(context.Background(), &paxosv1.AcceptRequest{
+		AgentId:    "other-2",
+		ProposalId: &paxosv1.ProposalID{Number: 4, AgentId: "other-2"},
+		Key:        lockKey + "@4",
+		Value:      wrapAuthorSlotValue("fresh", "other-2", "op-c", otherRaw),
+	}); err == nil {
+		t.Fatalf("expected corrupt existing lock record to fail closed")
 	}
 }

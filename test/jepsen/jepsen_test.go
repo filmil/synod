@@ -3874,3 +3874,92 @@ func TestJepsen_StrictJSONLockTimestampBoundsAndSafeTextInvariants(t *testing.T)
 		t.Fatalf("JoinCluster(unsafe ShortName) = (%+v, %v), want Success=false", jResp, err)
 	}
 }
+
+// TestJepsen_LockRecordProtectionTrailingSlashAndConsensusLockSlotFencing
+// verifies on a 3-node cluster that public CompareAndWrite cannot mutate active
+// _lockable records, trailing-slash keys beneath _lockable/ stay fenced, and
+// direct consensus Accept messages against _lockable slots from non-holders
+// are rejected while normal lock lifecycle operations continue to succeed.
+func TestJepsen_LockRecordProtectionTrailingSlashAndConsensusLockSlotFencing(t *testing.T) {
+	c := NewJepsenCluster(t, ClusterOptions{NumNodes: 3})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// 1. Public CompareAndWrite cannot delete or overwrite Node 0's active lock record.
+	if acq, err := c.UserClient[0].AcquireLock(ctx, &paxosv1.AcquireLockRequest{
+		KeyPath: "/jepsen/w5/_lockable/secret", DurationMs: 60_000,
+	}); err != nil || !acq.GetSuccess() {
+		t.Fatalf("AcquireLock failed: (%+v, %v)", acq, err)
+	}
+	lockRaw, _, lockVer, _, _ := c.Nodes[0].Store.GetKVEntry("/jepsen/w5/_lockable")
+	if w, err := c.UserClient[1].CompareAndWrite(ctx, &paxosv1.CompareAndWriteRequest{
+		Key: "/jepsen/w5/_lockable", OldValue: lockRaw, NewValue: []byte{},
+	}); err != nil || w.GetSuccess() {
+		t.Fatalf("CompareAndWrite unexpectedly mutated /jepsen/w5/_lockable: (%+v, %v)", w, err)
+	}
+	if got, _, ver, _, _ := c.Nodes[0].Store.GetKVEntry("/jepsen/w5/_lockable"); ver != lockVer || !bytes.Equal(got, lockRaw) {
+		t.Fatalf("lock record altered after rejected CompareAndWrite: ver=%d got=%q", ver, got)
+	}
+
+	// 2. Trailing-slash key /jepsen/w5/_lockable/ is fenced against non-holder Accept.
+	pCli, err := server.NewPaxosClient(c.Nodes[0].ID, c.Nodes[0].RealGRPCAddr)
+	if err != nil {
+		t.Fatalf("NewPaxosClient: %v", err)
+	}
+	defer pCli.Close()
+	prepTS := &paxosv1.PrepareRequest{
+		AgentId: c.Nodes[1].ID, Key: "/jepsen/w5/_lockable/@1",
+		ProposalId: &paxosv1.ProposalID{Number: 1, AgentId: c.Nodes[1].ID}, Nonce: "ts-1",
+	}
+	c.Nodes[1].Ident.Authenticate(prepTS)
+	if _, err := pCli.Prepare(ctx, prepTS); err != nil {
+		t.Fatalf("Prepare trailing-slash: %v", err)
+	}
+	accTS := &paxosv1.AcceptRequest{
+		AgentId: c.Nodes[1].ID, Key: "/jepsen/w5/_lockable/@1",
+		ProposalId: &paxosv1.ProposalID{Number: 1, AgentId: c.Nodes[1].ID},
+		Value:      []byte("\x00synod-slot-v1:\x01v2:fresh\x01" + c.Nodes[1].ID + "\x01op-ts\x00bypass"),
+		Nonce:      "ts-1",
+	}
+	c.Nodes[1].Ident.Authenticate(accTS)
+	if resp, err := pCli.Accept(ctx, accTS); err != nil || resp.GetAccepted() {
+		t.Fatalf("Accept trailing-slash /jepsen/w5/_lockable/@1 unexpectedly accepted: (%+v, %v)", resp, err)
+	}
+
+	// 3. Direct non-holder fresh Accept against /jepsen/w5/_lockable@2 is rejected.
+	prepRec := &paxosv1.PrepareRequest{
+		AgentId: c.Nodes[1].ID, Key: "/jepsen/w5/_lockable@2",
+		ProposalId: &paxosv1.ProposalID{Number: 1, AgentId: c.Nodes[1].ID}, Nonce: "rec-1",
+	}
+	c.Nodes[1].Ident.Authenticate(prepRec)
+	if _, err := pCli.Prepare(ctx, prepRec); err != nil {
+		t.Fatalf("Prepare lock-record: %v", err)
+	}
+	accRec := &paxosv1.AcceptRequest{
+		AgentId: c.Nodes[1].ID, Key: "/jepsen/w5/_lockable@2",
+		ProposalId: &paxosv1.ProposalID{Number: 1, AgentId: c.Nodes[1].ID},
+		Value:      []byte("\x00synod-slot-v1:\x01v2:fresh\x01" + c.Nodes[1].ID + "\x01op-rec\x00"),
+		Nonce:      "rec-1",
+	}
+	c.Nodes[1].Ident.Authenticate(accRec)
+	if resp, err := pCli.Accept(ctx, accRec); err != nil || resp.GetAccepted() {
+		t.Fatalf("Accept unfenced /jepsen/w5/_lockable@2 unexpectedly accepted: (%+v, %v)", resp, err)
+	}
+
+	// 4. Legitimate holder renew, guarded write, and release succeed end to end.
+	if ren, err := c.UserClient[0].RenewLock(ctx, &paxosv1.RenewLockRequest{
+		KeyPath: "/jepsen/w5/_lockable/secret", DurationMs: 90_000,
+	}); err != nil || !ren.GetSuccess() {
+		t.Fatalf("valid RenewLock failed: (%+v, %v)", ren, err)
+	}
+	if w, err := c.UserClient[0].CompareAndWrite(ctx, &paxosv1.CompareAndWriteRequest{
+		Key: "/jepsen/w5/_lockable/secret", NewValue: []byte("ok"),
+	}); err != nil || !w.GetSuccess() {
+		t.Fatalf("valid guarded write failed: (%+v, %v)", w, err)
+	}
+	if rel, err := c.UserClient[0].ReleaseLock(ctx, &paxosv1.ReleaseLockRequest{
+		KeyPath: "/jepsen/w5/_lockable/secret",
+	}); err != nil || !rel.GetSuccess() {
+		t.Fatalf("valid ReleaseLock failed: (%+v, %v)", rel, err)
+	}
+}
