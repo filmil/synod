@@ -4,6 +4,7 @@ package server
 
 import (
 	"encoding/base64"
+	"html"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -333,5 +334,34 @@ func TestHTTPServer_CrossOriginRejectedAndBodyBounded(t *testing.T) {
 	idB := srv.addOngoingRequest("Read", "/b")
 	if idA == idB {
 		t.Fatalf("expected distinct ongoing request IDs, both %q", idA)
+	}
+}
+
+func TestHTTPServer_HandleUserAPIPrefixResultStrictJSONAndLargePayload(t *testing.T) {
+	srv, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	// Valid payload exceeding 64 KiB must decode and render table cells (no raw fallback).
+	bigVal := strings.Repeat("v", 70<<10)
+	bigJSON := `[{"key":"/k/large","value":"` + bigVal + `"}]`
+	req := httptest.NewRequest(http.MethodGet, "/userapi?prefix_result="+url.QueryEscape(bigJSON), nil)
+	w := httptest.NewRecorder()
+	srv.handleUserAPI(w, req)
+	body := w.Body.String()
+	if w.Code != http.StatusOK || !strings.Contains(body, "/k/large") || !strings.Contains(body, bigVal) || strings.Contains(body, `[{&quot;key&quot;`) {
+		t.Fatalf("expected >64 KiB prefix_result JSON rendered as table, code=%d len=%d", w.Code, len(body))
+	}
+
+	// Unknown field or trailing JSON triggers strict decode fallback (HTML-escaped).
+	for _, bad := range []string{
+		`[{"key":"/k","value":"v","extra":true}]`,
+		`[{"key":"/k","value":"v"}]{}`,
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/userapi?prefix_result="+url.QueryEscape(bad), nil)
+		rec := httptest.NewRecorder()
+		srv.handleUserAPI(rec, r)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), html.EscapeString(bad)) {
+			t.Fatalf("expected strict fallback for %q, code=%d", bad, rec.Code)
+		}
 	}
 }

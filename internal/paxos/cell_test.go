@@ -2345,6 +2345,20 @@ func TestCell_StrictJSONTokenAndLockLeaseInvariants(t *testing.T) {
 		}
 	}
 
+	// ProposeMembership rejects invalid agent_id and short_name before consensus.
+	if err := cell.ProposeMembership(context.Background(), "-bad", state.PeerInfo{
+		ShortName: "Valid", GRPCAddr: "127.0.0.1:50031",
+	}); err == nil {
+		t.Fatalf("expected ProposeMembership to reject invalid agent_id")
+	}
+	for _, badSN := range []string{"ansi\x1b[31mname", "a.b", "bidi\u202ex"} {
+		if err := cell.ProposeMembership(context.Background(), "valid-id", state.PeerInfo{
+			ShortName: badSN, GRPCAddr: "127.0.0.1:50031",
+		}); err == nil {
+			t.Errorf("expected ProposeMembership to reject ShortName %q", badSN)
+		}
+	}
+
 	// Strict JSON enforcement on membership accept and local membership apply.
 	corruptPeers := []byte(`{"self":{"short_name":"Self","extra":true}}`)
 	if err := cell.validateMembershipAccept(context.Background(), "self", corruptPeers); err == nil {

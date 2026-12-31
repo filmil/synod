@@ -350,3 +350,11 @@ func TestVerifyAuthenticatedSender_DomainSeparationAndStrictCert(t *testing.T) {
 		t.Fatalf("expected expired cert rejected, got verified=%v err=%v", verified, err)
 	}
 }
+
+func TestGenerate_RejectsInvalidShortName(t *testing.T) {
+	for _, bad := range []string{"", "ansi\x1b[31m", "bidi\u202e", "dot.name", "lead ", "trail "} {
+		if _, err := Generate(bad); err == nil {
+			t.Errorf("Generate(%q) unexpectedly succeeded", bad)
+		}
+	}
+}
