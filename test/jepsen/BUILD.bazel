@@ -28,6 +28,7 @@ go_test(
         "//internal/state",
         "//internal/userapi",
         "//proto/paxos/v1:paxosv1_go_proto",
+        "@com_github_golang_glog//:glog",
         "@org_golang_google_grpc//:grpc",
         "@org_golang_google_grpc//codes",
         "@org_golang_google_grpc//credentials",

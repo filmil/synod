@@ -27,6 +27,7 @@ import (
 	"github.com/filmil/synod/internal/state"
 	"github.com/filmil/synod/internal/userapi"
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
+	"github.com/golang/glog"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
@@ -191,14 +192,18 @@ func (n *JepsenNode) Stop() {
 	if lis != nil {
 		_ = lis.Close()
 	}
+	// Close cell before waiting on done so hung outbound PeerClient RPCs abort
+	// promptly instead of stalling Stop() for the full 5s server wait.
+	if cell != nil {
+		if err := cell.Close(); err != nil {
+			glog.Warningf("JepsenNode(%d): cell.Close error: %v", n.Index, err)
+		}
+	}
 	if done != nil {
 		select {
 		case <-done:
 		case <-time.After(5 * time.Second):
 		}
-	}
-	if cell != nil {
-		_ = cell.Close()
 	}
 	if store != nil {
 		_ = store.Close()

@@ -744,8 +744,12 @@ func main() {
 		httpLis.Close()
 		time.Sleep(1 * time.Minute)
 		cancel()
-		_ = cell.Close()
-		_ = store.Close()
+		if err := cell.Close(); err != nil {
+			glog.Errorf("Failed to close cell during shutdown: %v", err)
+		}
+		if err := store.Close(); err != nil {
+			glog.Errorf("Failed to close store during shutdown: %v", err)
+		}
 		glog.Infof("Lame duck mode finished. Shutting down gracefully.")
 		os.Exit(0)
 	}
