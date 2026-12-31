@@ -6,10 +6,12 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"sync"
 
 	"github.com/filmil/synod/internal/identity"
 	"github.com/filmil/synod/internal/state"
+	"github.com/filmil/synod/internal/validate"
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
 	"github.com/golang/glog"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -61,8 +63,40 @@ func (a *Acceptor) maxProposalNumber() (uint64, error) {
 	return a.store.MaxAcceptorProposalNumber()
 }
 
+func validateProposalRequest(agentID, key, nonce string, propID *paxosv1.ProposalID) error {
+	if propID == nil {
+		return fmt.Errorf("proposal_id is required")
+	}
+	if propID.Number > math.MaxInt64 {
+		return fmt.Errorf("proposal_id.number %d exceeds int64 range", propID.Number)
+	}
+	if agentID != "" {
+		if err := validate.ValidateIdentifier(agentID); err != nil {
+			return fmt.Errorf("invalid agent_id: %w", err)
+		}
+	}
+	if propID.AgentId != "" {
+		if err := validate.ValidateIdentifier(propID.AgentId); err != nil {
+			return fmt.Errorf("invalid proposal_id.agent_id: %w", err)
+		}
+	}
+	if nonce != "" {
+		if err := validate.ValidateToken(nonce); err != nil {
+			return fmt.Errorf("invalid nonce: %w", err)
+		}
+	}
+	return state.ValidateSlotKey(key)
+}
+
 // Prepare processes a PrepareRequest (Phase 1a) and determines whether to issue a promise (Phase 1b).
 func (a *Acceptor) Prepare(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+	if req == nil {
+		return nil, fmt.Errorf("prepare request is required")
+	}
+	if err := validateProposalRequest(req.AgentId, req.Key, req.Nonce, req.ProposalId); err != nil {
+		return nil, err
+	}
+
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
@@ -75,7 +109,7 @@ func (a *Acceptor) Prepare(ctx context.Context, req *paxosv1.PrepareRequest) (*p
 	}
 
 	var resp *paxosv1.PromiseResponse
-	if isGreater(req.ProposalId, promisedID) {
+	if req.ProposalId.Number > 0 && isGreater(req.ProposalId, promisedID) {
 		glog.Infof("Acceptor(%s): Promised key %s to proposal %v", a.agentID, req.Key, req.ProposalId)
 		resp = &paxosv1.PromiseResponse{
 			AgentId:              a.agentID,
@@ -109,6 +143,13 @@ func (a *Acceptor) Prepare(ctx context.Context, req *paxosv1.PrepareRequest) (*p
 
 // Accept processes an AcceptRequest (Phase 2a) and determines whether to accept the proposed value (Phase 2b).
 func (a *Acceptor) Accept(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+	if req == nil {
+		return nil, fmt.Errorf("accept request is required")
+	}
+	if err := validateProposalRequest(req.AgentId, req.Key, req.Nonce, req.ProposalId); err != nil {
+		return nil, err
+	}
+
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
@@ -122,7 +163,38 @@ func (a *Acceptor) Accept(ctx context.Context, req *paxosv1.AcceptRequest) (*pax
 
 	var resp *paxosv1.AcceptedResponse
 
-	// Execute external validation hook if present
+	// Reject ballot 0 or stale ballots before running external validators (which
+	// may issue network RPCs).
+	if req.ProposalId.Number == 0 || !isGreaterEqual(req.ProposalId, promisedID) {
+		glog.Warningf("Acceptor(%s): Rejected Accept for key %s: proposal %v < promised %v",
+			a.agentID, req.Key, req.ProposalId, promisedID)
+		resp = &paxosv1.AcceptedResponse{
+			AgentId:           a.agentID,
+			Accepted:          false,
+			HighestPromisedId: promisedID,
+		}
+		a.ident.Authenticate(resp)
+		a.logMessage("Accept", req.AgentId, req, resp)
+		return resp, nil
+	}
+
+	// Refuse equivocating Accept requests carrying the same ProposalID as an
+	// already-accepted ballot but a different value (Paxos P2b) before running
+	// external validators.
+	if isEqual(req.ProposalId, acceptedID) && !bytes.Equal(req.Value, acceptedValue) {
+		glog.Warningf("Acceptor(%s): Rejected equivocating Accept for key %s: proposal %v already accepted different value",
+			a.agentID, req.Key, req.ProposalId)
+		resp = &paxosv1.AcceptedResponse{
+			AgentId:           a.agentID,
+			Accepted:          false,
+			HighestPromisedId: promisedID,
+		}
+		a.ident.Authenticate(resp)
+		a.logMessage("Accept", req.AgentId, req, resp)
+		return resp, nil
+	}
+
+	// Execute external validation hook if present.
 	if a.validator != nil {
 		if err := a.validator(ctx, req); err != nil {
 			glog.Warningf("Acceptor(%s): Validator rejected Accept for key %s: %v", a.agentID, req.Key, err)
@@ -137,49 +209,20 @@ func (a *Acceptor) Accept(ctx context.Context, req *paxosv1.AcceptRequest) (*pax
 		}
 	}
 
-	// Refuse equivocating Accept requests carrying the same ProposalID as an
-	// already-accepted ballot but a different value (Paxos P2b).
-	if isEqual(req.ProposalId, acceptedID) && !bytes.Equal(req.Value, acceptedValue) {
-		glog.Warningf("Acceptor(%s): Rejected equivocating Accept for key %s: proposal %v already accepted different value",
-			a.agentID, req.Key, req.ProposalId)
-		resp = &paxosv1.AcceptedResponse{
-			AgentId:           a.agentID,
-			Accepted:          false,
-			HighestPromisedId: promisedID,
-		}
-		a.ident.Authenticate(resp)
-		a.logMessage("Accept", req.AgentId, req, resp)
-		return resp, nil
-	}
-
-	// Accept if proposal ID is >= promised ID
-	if isGreaterEqual(req.ProposalId, promisedID) {
-		glog.Infof("Acceptor(%s): Accepted proposal %v for key %s", a.agentID, req.ProposalId, req.Key)
-		resp = &paxosv1.AcceptedResponse{
-			AgentId:           a.agentID,
-			Accepted:          true,
-			HighestPromisedId: req.ProposalId,
-		}
-		a.ident.Authenticate(resp)
-		if reqBytes, respBytes, ok := a.marshalLogPair("Accept", req, resp); ok {
-			if err := a.store.SetAcceptedValueAndLog(req.Key, req.ProposalId, req.Value, "Accept", req.AgentId, a.agentID, reqBytes, respBytes); err != nil {
-				return nil, fmt.Errorf("failed to set accepted value: %w", err)
-			}
-		} else if err := a.store.SetAcceptedValue(req.Key, req.ProposalId, req.Value); err != nil {
-			return nil, fmt.Errorf("failed to set accepted value: %w", err)
-		}
-		return resp, nil
-	}
-
-	glog.Warningf("Acceptor(%s): Rejected Accept for key %s: proposal %v < promised %v",
-		a.agentID, req.Key, req.ProposalId, promisedID)
+	glog.Infof("Acceptor(%s): Accepted proposal %v for key %s", a.agentID, req.ProposalId, req.Key)
 	resp = &paxosv1.AcceptedResponse{
 		AgentId:           a.agentID,
-		Accepted:          false,
-		HighestPromisedId: promisedID,
+		Accepted:          true,
+		HighestPromisedId: req.ProposalId,
 	}
 	a.ident.Authenticate(resp)
-	a.logMessage("Accept", req.AgentId, req, resp)
+	if reqBytes, respBytes, ok := a.marshalLogPair("Accept", req, resp); ok {
+		if err := a.store.SetAcceptedValueAndLog(req.Key, req.ProposalId, req.Value, "Accept", req.AgentId, a.agentID, reqBytes, respBytes); err != nil {
+			return nil, fmt.Errorf("failed to set accepted value: %w", err)
+		}
+	} else if err := a.store.SetAcceptedValue(req.Key, req.ProposalId, req.Value); err != nil {
+		return nil, fmt.Errorf("failed to set accepted value: %w", err)
+	}
 	return resp, nil
 }
 
@@ -209,6 +252,9 @@ func (a *Acceptor) logMessage(msgType, sender string, req, resp proto.Message) {
 }
 
 func isGreater(a, b *paxosv1.ProposalID) bool {
+	if a == nil {
+		return false
+	}
 	if b == nil {
 		return true
 	}
@@ -222,6 +268,9 @@ func isGreater(a, b *paxosv1.ProposalID) bool {
 }
 
 func isGreaterEqual(a, b *paxosv1.ProposalID) bool {
+	if a == nil {
+		return b == nil
+	}
 	if b == nil {
 		return true
 	}
