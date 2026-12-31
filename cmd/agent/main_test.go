@@ -165,7 +165,13 @@ func TestConnectJoinPeer_MTLS(t *testing.T) {
 	}
 
 	// --static_peers path over TLS 1.3 mTLS discovers the quorum and fetches existing peers.
-	staticAddr, staticCli, staticPeersMap, err := connectJoinPeer("", "127.0.0.1:59999,"+addr, "127.0.0.1:0", ident, cliTLS)
+	unusedLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen unused: %v", err)
+	}
+	unusedAddr := unusedLis.Addr().String()
+	_ = unusedLis.Close()
+	staticAddr, staticCli, staticPeersMap, err := connectJoinPeer("", unusedAddr+","+addr, "127.0.0.1:0", ident, cliTLS)
 	if err != nil || staticCli == nil {
 		t.Fatalf("connectJoinPeer(--static_peers) failed: cli=%v err=%v", staticCli, err)
 	}
@@ -233,12 +239,12 @@ func TestParseStaticPeers(t *testing.T) {
 
 func TestValidateAgentFlags(t *testing.T) {
 	dir := t.TempDir()
-	ok, err := validateAgentFlags(dir, "127.0.0.1:50051", "127.0.0.1:8080", "127.0.0.1:50052", "localhost:50053,[::ffff:127.0.0.1]:50053", time.Minute, "", "", "")
+	ok, err := validateAgentFlags(dir, "127.0.0.1:50051", "127.0.0.1:8080", "127.0.0.1:50052", "127.0.0.1:50051,localhost:50053,[::ffff:127.0.0.1]:50053", time.Minute, "", "", "")
 	if err != nil {
 		t.Fatalf("expected valid flags to pass, got %v", err)
 	}
-	if len(ok.staticPeers) != 1 || ok.staticPeers[0] != "localhost:50053" {
-		t.Fatalf("expected deduplicated staticPeers, got %v", ok.staticPeers)
+	if len(ok.staticPeers) != 2 || ok.staticPeers[0] != "127.0.0.1:50051" || ok.staticPeers[1] != "localhost:50053" {
+		t.Fatalf("expected deduplicated staticPeers preserving requested self port until bind, got %v", ok.staticPeers)
 	}
 
 	cases := []struct {

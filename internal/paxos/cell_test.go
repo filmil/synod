@@ -2148,3 +2148,92 @@ func TestCell_ZombieLockHolderFencedOnFreshAcceptAndUnchosenOrphan(t *testing.T)
 		_ = slotKey
 	})
 }
+
+type endpointsPeer struct {
+	mockPeer
+	resp *paxosv1.GetPeerEndpointsResponse
+}
+
+func (e *endpointsPeer) GetPeerEndpoints(ctx context.Context, req *paxosv1.GetPeerEndpointsRequest) (*paxosv1.GetPeerEndpointsResponse, error) {
+	return e.resp, nil
+}
+
+func TestCell_EndpointValidationAndSyncMissingEndpoints(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	peers := map[string]state.PeerInfo{
+		"self": {ShortName: "self", GRPCAddr: "127.0.0.1:50001", HTTPURL: "http://127.0.0.1:18001"},
+		"p1":   {ShortName: "p1", GRPCAddr: "127.0.0.1:50002", HTTPURL: "http://127.0.0.1:18002"},
+		"miss": {ShortName: "miss", GRPCAddr: "", HTTPURL: ""},
+	}
+	raw, err := json.Marshal(peers)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if err := store.CommitKV(constants.PeersKey, raw, "membership", 1); err != nil {
+		t.Fatalf("CommitKV peers: %v", err)
+	}
+	cell := NewCell("self", store, nil, NewAcceptor("self", nil, store), nil, "127.0.0.1:50001", "http://127.0.0.1:18001")
+
+	// UpdatePeerEndpoint preserves existing HTTPURL when httpURL is omitted.
+	cell.UpdatePeerEndpoint("p1", "127.0.0.1:50012", "")
+	members, _ := store.GetMembers()
+	if got := members["p1"]; got.GRPCAddr != "127.0.0.1:50012" || got.HTTPURL != "http://127.0.0.1:18002" {
+		t.Fatalf("expected UpdatePeerEndpoint to preserve HTTPURL, got %+v", got)
+	}
+
+	// UpdatePeerEndpoint rejects colliding gRPC and HTTP endpoints (including loopback aliases).
+	cell.UpdatePeerEndpoint("p1", "localhost:50001", "http://127.0.0.1:18002")
+	cell.UpdatePeerEndpoint("p1", "127.0.0.1:50012", "http://localhost:18001")
+	members, _ = store.GetMembers()
+	if got := members["p1"]; got.GRPCAddr != "127.0.0.1:50012" || got.HTTPURL != "http://127.0.0.1:18002" {
+		t.Fatalf("colliding UpdatePeerEndpoint mutated membership: %+v", got)
+	}
+
+	// validateMembershipAccept rejects non-canonical endpoints and duplicate/aliased HTTPURLs.
+	for _, tc := range []struct {
+		name string
+		mapV map[string]state.PeerInfo
+	}{
+		{"non-canonical grpc", map[string]state.PeerInfo{"self": {ShortName: "self", GRPCAddr: "[::ffff:127.0.0.1]:50001"}}},
+		{"non-canonical http", map[string]state.PeerInfo{"self": {ShortName: "self", GRPCAddr: "127.0.0.1:50001", HTTPURL: "http://127.0.0.1:18001/"}}},
+		{"aliased http", map[string]state.PeerInfo{
+			"self": {ShortName: "self", GRPCAddr: "127.0.0.1:50001", HTTPURL: "http://127.0.0.1:18001"},
+			"p1":   {ShortName: "p1", GRPCAddr: "127.0.0.1:50012", HTTPURL: "http://localhost:18001"},
+		}},
+	} {
+		b, _ := json.Marshal(tc.mapV)
+		if err := cell.validateMembershipAccept(context.Background(), "self", b); err == nil {
+			t.Errorf("validateMembershipAccept(%s) succeeded, want error", tc.name)
+		}
+	}
+
+	// syncMissingEndpoints ignores non-member IDs, nil entries, invalid addresses, and colliding addresses.
+	epPeer := &endpointsPeer{
+		mockPeer: mockPeer{agentID: "p1"},
+		resp: &paxosv1.GetPeerEndpointsResponse{
+			Endpoints: map[string]*paxosv1.EndpointInfo{
+				"unknown-peer": {HostPort: "127.0.0.1:50099"},
+				"miss":         nil,
+			},
+		},
+	}
+	cell.SetPeers([]PeerClient{epPeer})
+	syncCtx, syncCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer syncCancel()
+	cell.syncMissingEndpoints(syncCtx)
+	cell.mu.Lock()
+	missCount := cell.missedEndpointCount["miss"]
+	cell.mu.Unlock()
+	if missCount != 1 {
+		t.Fatalf("expected missedEndpointCount[miss] == 1 after unknown/nil EndpointInfo, got %d", missCount)
+	}
+	members, _ = store.GetMembers()
+	if _, ok := members["unknown-peer"]; ok {
+		t.Fatalf("syncMissingEndpoints unexpectedly added unknown-peer")
+	}
+}
