@@ -39,7 +39,7 @@ func setupTestServer(t *testing.T) (*HTTPServer, func()) {
 	factory := func(agentID, addr string) (paxos.PeerClient, error) {
 		return nil, nil // Dummy factory
 	}
-	cell := paxos.NewCell(agentID, store, ident, acceptor, factory, ":50101", "http://localhost:8081")
+	cell := paxos.NewCell(agentID, store, ident, acceptor, factory, "127.0.0.1:50101", "http://127.0.0.1:8081")
 
 	server := NewHTTPServer(":8081", store, cell)
 
@@ -238,5 +238,60 @@ func TestHTTPServer_UserAPIWriteAndRead(t *testing.T) {
 	}
 	if loc := rw.Header().Get("Location"); loc != "/userapi?result=hello" {
 		t.Fatalf("expected redirect to /userapi?result=hello, got %q", loc)
+	}
+}
+
+func TestHTTPServer_CrossOriginRejectedAndBodyBounded(t *testing.T) {
+	srv, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	form := url.Values{"key": {"/csrf/test"}, "value": {"pwned"}}
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8081/api/command", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	w := httptest.NewRecorder()
+	srv.handleCommand(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for Sec-Fetch-Site cross-site, got %d", w.Code)
+	}
+
+	req2 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8081/api/user/write", strings.NewReader(form.Encode()))
+	req2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req2.Header.Set("Origin", "https://evil.example")
+	w2 := httptest.NewRecorder()
+	srv.handleUserAPIWrite(w2, req2)
+	if w2.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for mismatched Origin, got %d", w2.Code)
+	}
+
+	req3 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8081/api/command", strings.NewReader(form.Encode()))
+	req3.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req3.Header.Set("Origin", "null")
+	w3 := httptest.NewRecorder()
+	srv.handleCommand(w3, req3)
+	if w3.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for Origin null, got %d", w3.Code)
+	}
+
+	bigBody := "key=/x&value=" + strings.Repeat("a", maxFormBodyBytes+10)
+	req4 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8081/api/command", strings.NewReader(bigBody))
+	req4.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	w4 := httptest.NewRecorder()
+	srv.handleCommand(w4, req4)
+	if w4.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized form body, got %d", w4.Code)
+	}
+
+	if got := sanitizeURL("javascript:alert(1)"); got != "#" {
+		t.Fatalf("expected sanitizeURL(javascript:) = #, got %q", got)
+	}
+	if got := string(renderHTTPLink("javascript:alert(1)")); strings.Contains(got, "<a ") {
+		t.Fatalf("expected renderHTTPLink to omit <a> for invalid URL, got %q", got)
+	}
+	for i := 0; i < maxOngoingRequests+25; i++ {
+		srv.addOngoingRequest("Read", "/k")
+	}
+	if len(srv.ongoingRequests) != maxOngoingRequests {
+		t.Fatalf("expected ongoingRequests capped at %d, got %d", maxOngoingRequests, len(srv.ongoingRequests))
 	}
 }

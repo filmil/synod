@@ -165,7 +165,7 @@ func TestConnectJoinPeer_MTLS(t *testing.T) {
 	}
 
 	// --static_peers path over TLS 1.3 mTLS discovers the quorum and fetches existing peers.
-	staticAddr, staticCli, staticPeersMap, err := connectJoinPeer("", "127.0.0.1:0,"+addr, "127.0.0.1:0", ident, cliTLS)
+	staticAddr, staticCli, staticPeersMap, err := connectJoinPeer("", "127.0.0.1:59999,"+addr, "127.0.0.1:0", ident, cliTLS)
 	if err != nil || staticCli == nil {
 		t.Fatalf("connectJoinPeer(--static_peers) failed: cli=%v err=%v", staticCli, err)
 	}
@@ -224,6 +224,46 @@ func TestParseStaticPeers(t *testing.T) {
 	}
 	if onlySelf := parseStaticPeers("127.0.0.1:5002", "127.0.0.1:5002"); len(onlySelf) != 0 {
 		t.Fatalf("expected empty slice when only self is listed, got %v", onlySelf)
+	}
+	dedup := parseStaticPeers("127.0.0.1:5001,localhost:5001,[::ffff:127.0.0.1]:5001,[::1]:5002", "127.0.0.1:5002")
+	if len(dedup) != 1 || dedup[0] != "127.0.0.1:5001" {
+		t.Fatalf("expected loopback aliases deduplicated and self excluded, got %v", dedup)
+	}
+}
+
+func TestValidateAgentFlags(t *testing.T) {
+	dir := t.TempDir()
+	ok, err := validateAgentFlags(dir, "127.0.0.1:50051", "127.0.0.1:8080", "127.0.0.1:50052", "localhost:50053,[::ffff:127.0.0.1]:50053", time.Minute, "", "", "")
+	if err != nil {
+		t.Fatalf("expected valid flags to pass, got %v", err)
+	}
+	if len(ok.staticPeers) != 1 || ok.staticPeers[0] != "localhost:50053" {
+		t.Fatalf("expected deduplicated staticPeers, got %v", ok.staticPeers)
+	}
+
+	cases := []struct {
+		name         string
+		stateDir     string
+		grpc, http   string
+		peer, static string
+		ping         time.Duration
+		cert, key    string
+		ca           string
+	}{
+		{"empty state_dir", "", "127.0.0.1:50051", "127.0.0.1:8080", "", "", time.Minute, "", "", ""},
+		{"wildcard grpc", dir, ":50051", "127.0.0.1:8080", "", "", time.Minute, "", "", ""},
+		{"unspecified http", dir, "127.0.0.1:50051", "[::ffff:0.0.0.0]:8080", "", "", time.Minute, "", "", ""},
+		{"same grpc and http alias", dir, "127.0.0.1:50051", "localhost:50051", "", "", time.Minute, "", "", ""},
+		{"invalid peer", dir, "127.0.0.1:50051", "127.0.0.1:8080", "not-a-peer", "", time.Minute, "", "", ""},
+		{"invalid static peer", dir, "127.0.0.1:50051", "127.0.0.1:8080", "", "127.0.0.1:080", time.Minute, "", "", ""},
+		{"zero ping interval", dir, "127.0.0.1:50051", "127.0.0.1:8080", "", "", 0, "", "", ""},
+		{"negative ping interval", dir, "127.0.0.1:50051", "127.0.0.1:8080", "", "", -time.Second, "", "", ""},
+		{"partial tls flags", dir, "127.0.0.1:50051", "127.0.0.1:8080", "", "", time.Minute, "c.pem", "", "ca.pem"},
+	}
+	for _, tc := range cases {
+		if _, err := validateAgentFlags(tc.stateDir, tc.grpc, tc.http, tc.peer, tc.static, tc.ping, tc.cert, tc.key, tc.ca); err == nil {
+			t.Errorf("validateAgentFlags(%s) succeeded, want error", tc.name)
+		}
 	}
 }
 
