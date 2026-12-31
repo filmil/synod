@@ -700,7 +700,7 @@ func (c *Cell) CheckAndRejoin(ctx context.Context) error {
 		}
 		c.mu.Lock()
 		client, ok := c.peers[peerID]
-		if ok && !c.manualPeers && c.peerAddrs[peerID] != members[peerID].GRPCAddr {
+		if ok && !c.manualPeers && (members[peerID].GRPCAddr == "" || c.peerAddrs[peerID] != members[peerID].GRPCAddr) {
 			client = nil
 			ok = false
 		}
@@ -1644,13 +1644,14 @@ func (c *Cell) refreshPeers(ctx context.Context) {
 	committedTotal, isMember, committedErr := c.committedElectorateSize()
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.manualPeers {
+		c.mu.Unlock()
 		return
 	}
 	if c.peerFactory != nil && committedErr != nil {
 		// Fail closed on store/unmarshal errors without shrinking prior electorateSize.
 		c.electorateUnknown = true
+		c.mu.Unlock()
 		return
 	}
 
@@ -1679,13 +1680,12 @@ func (c *Cell) refreshPeers(ctx context.Context) {
 		}
 	}
 
-	// Close old peers that were removed, cleared, rotated, or failed redial.
+	// Close old peers outside c.mu so teardown does not contend with readers.
+	var toClose []PeerClient
 	for id, p := range c.peers {
 		if newP, keep := newPeers[id]; !keep || newP != p {
 			glog.Infof("Cell(%s): Closing stale or removed client for peer %s", c.agentID, id)
-			if err := p.Close(); err != nil {
-				glog.Errorf("Cell(%s): Error closing connection to peer %s: %v", c.agentID, id, err)
-			}
+			toClose = append(toClose, p)
 		}
 	}
 
@@ -1704,6 +1704,13 @@ func (c *Cell) refreshPeers(ctx context.Context) {
 	c.electorateSize = total
 	c.proposer.setSelfExcluded(selfExcluded)
 	c.proposer.SetElectorate(peerList, total)
+	c.mu.Unlock()
+
+	for _, p := range toClose {
+		if err := p.Close(); err != nil {
+			glog.Errorf("Cell(%s): Error closing connection to peer %s: %v", c.agentID, p.AgentID(), err)
+		}
+	}
 }
 
 // StartSyncLoop periodically triggers synchronization of state with all active peers.
