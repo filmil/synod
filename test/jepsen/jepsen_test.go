@@ -4355,3 +4355,139 @@ func TestJepsen_PartialElectorateUnchosenCertAndBallotZeroFencing(t *testing.T) 
 		t.Fatalf("post-probe Read failed: (%+v, %v)", r, err)
 	}
 }
+
+type adversarialKVServer struct {
+	paxosv1.UnimplementedPaxosServiceServer
+	ident *identity.Identity
+	resp  *paxosv1.GetKVEntryResponse
+}
+
+func (s *adversarialKVServer) GetKVEntry(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
+	out := &paxosv1.GetKVEntryResponse{
+		Key:     s.resp.Key,
+		Value:   s.resp.Value,
+		Type:    s.resp.Type,
+		Version: s.resp.Version,
+	}
+	s.ident.Authenticate(out)
+	return out, nil
+}
+
+// TestJepsen_GetKVEntryBindingTypeIsolationAndPeersMapSybilDefense verifies end
+// to end that cross-key GetKVEntry substitution is rejected by PaxosClient and
+// Cell.CatchUp, Type="membership" on non-membership keys cannot hijack
+// store.members, CommitKV rejects version 0 and mismatched types, corrupt
+// /_internal/peers catchup leaves acceptor_state clean, and ParsePeersMap /
+// CommitKV reject dual-stack Sybil endpoint aliases while normal consensus
+// remains linearizable.
+func TestJepsen_GetKVEntryBindingTypeIsolationAndPeersMapSybilDefense(t *testing.T) {
+	c := NewJepsenCluster(t, ClusterOptions{NumNodes: 3})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	advIdent, err := identity.Generate("adv-kv")
+	if err != nil {
+		t.Fatalf("identity.Generate: %v", err)
+	}
+	startAdv := func(t *testing.T, resp *paxosv1.GetKVEntryResponse) (*server.PaxosClient, func()) {
+		t.Helper()
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen adv: %v", err)
+		}
+		gs := grpc.NewServer()
+		paxosv1.RegisterPaxosServiceServer(gs, &adversarialKVServer{ident: advIdent, resp: resp})
+		go gs.Serve(lis)
+		cli, err := server.NewPaxosClient(advIdent.AgentID(), lis.Addr().String())
+		if err != nil {
+			gs.Stop()
+			_ = lis.Close()
+			t.Fatalf("NewPaxosClient adv: %v", err)
+		}
+		return cli, func() {
+			_ = cli.Close()
+			gs.Stop()
+			_ = lis.Close()
+		}
+	}
+
+	origMembers, err := c.Nodes[0].Store.GetMembers()
+	if err != nil {
+		t.Fatalf("GetMembers: %v", err)
+	}
+
+	// 4a. Cross-key GetKVEntry substitution rejected by PaxosClient and CatchUp.
+	subCli, stopSub := startAdv(t, &paxosv1.GetKVEntryResponse{
+		Key: "/public/k", Value: []byte("spoof"), Type: "data", Version: 2,
+	})
+	defer stopSub()
+	if _, err := subCli.GetKVEntry(ctx, &paxosv1.GetKVEntryRequest{Key: "/target/k"}); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("expected cross-key GetKVEntry Unauthenticated, got %v", err)
+	}
+	c.Nodes[0].Cell.CatchUp(ctx, subCli, "/target/k")
+	if _, _, ver, _, _ := c.Nodes[0].Store.GetKVEntry("/target/k"); ver != 0 {
+		t.Fatalf("CatchUp applied substituted /public/k onto /target/k (ver=%d)", ver)
+	}
+
+	// 4b. Type="membership" on /evil/k cannot hijack store.members.
+	evilPeers, _ := json.Marshal(map[string]state.PeerInfo{
+		"attacker": {ShortName: "Evil", GRPCAddr: "127.0.0.1:59999"},
+	})
+	hijackCli, stopHijack := startAdv(t, &paxosv1.GetKVEntryResponse{
+		Key: "/evil/k", Value: evilPeers, Type: "membership", Version: 5,
+	})
+	defer stopHijack()
+	c.Nodes[0].Cell.CatchUp(ctx, hijackCli, "/evil/k")
+	if m, _ := c.Nodes[0].Store.GetMembers(); len(m) != len(origMembers) {
+		t.Fatalf("CatchUp(/evil/k, Type=membership) mutated store.members: %+v", m)
+	}
+
+	// 4c. Store.CommitKV rejects version 0 and mismatched valType.
+	if err := c.Nodes[0].Store.CommitKV("/jepsen/w31-v0", []byte("x"), "data", 0); err == nil {
+		t.Fatalf("Store.CommitKV unexpectedly accepted version 0")
+	}
+	if err := c.Nodes[0].Store.CommitKV("/jepsen/w31-type", []byte("{}"), "membership", 1); err == nil {
+		t.Fatalf("Store.CommitKV unexpectedly accepted membership type on data key")
+	}
+
+	// 4d-1. Corrupt /_internal/peers catchup fails before writing acceptor_state.
+	corruptCli, stopCorrupt := startAdv(t, &paxosv1.GetKVEntryResponse{
+		Key: constants.PeersKey, Value: []byte("{corrupt"), Type: "membership", Version: 99,
+	})
+	defer stopCorrupt()
+	c.Nodes[0].Cell.CatchUp(ctx, corruptCli, constants.PeersKey)
+	if pID, aID, aVal, err := c.Nodes[0].Store.GetAcceptorState(constants.PeersKey + "@99"); err != nil || pID != nil || aID != nil || len(aVal) != 0 {
+		t.Fatalf("CatchUp poisoned acceptor_state /_internal/peers@99: p=%+v a=%+v v=%q err=%v", pID, aID, aVal, err)
+	}
+
+	// 4d-2. CommitKV(/_internal/peers) rejects Sybil aliased loopback endpoints.
+	sybilRaw := []byte(`{"syb-1":{"short_name":"Syb1","grpc_addr":"127.0.0.1:5000"},"syb-2":{"short_name":"Syb2","grpc_addr":"[::ffff:127.0.0.1]:5000"}}`)
+	if err := c.Nodes[0].Store.CommitKV(constants.PeersKey, sybilRaw, "membership", 99); err == nil {
+		t.Fatalf("CommitKV(/_internal/peers) unexpectedly accepted Sybil aliased endpoints")
+	}
+
+	// Normal CAS + READ_QUORUM_ALL remain linearizable after adversarial attempts.
+	inv1 := time.Now().UnixNano()
+	w1, err := c.UserClient[0].CompareAndWrite(ctx, &paxosv1.CompareAndWriteRequest{
+		Key: "/jepsen/w31-reg", NewValue: []byte("safe"),
+	})
+	done1 := time.Now().UnixNano()
+	if err != nil || !w1.GetSuccess() {
+		t.Fatalf("normal CAS failed: (%+v, %v)", w1, err)
+	}
+	inv2 := time.Now().UnixNano()
+	r1, err := c.UserClient[1].Read(ctx, &paxosv1.ReadRequest{
+		Key: "/jepsen/w31-reg", Quorum: paxosv1.ReadQuorum_READ_QUORUM_ALL,
+	})
+	done2 := time.Now().UnixNano()
+	if err != nil || string(r1.GetValue()) != "safe" {
+		t.Fatalf("normal READ_QUORUM_ALL failed: (%+v, %v)", r1, err)
+	}
+	history := []HistoryOp{
+		{ID: 1, Client: 0, Type: OpCAS, Expected: "", Value: "safe", Outcome: OpOk, InvokeNs: inv1, CompleteNs: done1},
+		{ID: 2, Client: 1, Type: OpRead, Value: "safe", Outcome: OpOk, InvokeNs: inv2, CompleteNs: done2},
+	}
+	if ok, witness := CheckLinearizableRegister("", history); !ok {
+		t.Fatalf("linearizability violation in workload 31:\n%s", witness)
+	}
+}

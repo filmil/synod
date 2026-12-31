@@ -2780,3 +2780,77 @@ func TestCell_EndpointRotationRedialsAndClosesStaleClients(t *testing.T) {
 		t.Fatalf("expected SetPeers manual client reused without dialing, ping=%v dials=%d->%d", manualPingCalled.Load(), dialsBefore, len(dialedAddrs))
 	}
 }
+
+func TestCell_CatchUpKeyTypeBindingAndPreWriteValidation(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	cell := NewCell("self", store, nil, NewAcceptor("self", nil, store), nil, "127.0.0.1:50001", "")
+	// Seed known membership so we can confirm hijack attempts leave it intact.
+	origPeersRaw, _ := json.Marshal(map[string]state.PeerInfo{
+		"self": {ShortName: "Self", GRPCAddr: "127.0.0.1:50001"},
+	})
+	if err := store.CommitKV(constants.PeersKey, origPeersRaw, "membership", 1); err != nil {
+		t.Fatalf("seed peers: %v", err)
+	}
+
+	// 1. Cross-key response substitution rejected without writing store or acceptor_state.
+	subPeer := &kvResponsePeer{
+		mockPeer: mockPeer{agentID: "peer-1"},
+		kvResp:   &paxosv1.GetKVEntryResponse{Key: "/public/k", Value: []byte("spoof"), Type: "data", Version: 2},
+	}
+	if err := cell.catchUp(context.Background(), subPeer, "/target/k"); err == nil {
+		t.Fatalf("expected catchUp to reject cross-key substitution")
+	}
+	if _, _, ver, _, _ := store.GetKVEntry("/target/k"); ver != 0 {
+		t.Fatalf("expected /target/k untouched, got ver=%d", ver)
+	}
+
+	// 2. Type="membership" on non-PeersKey rejected without mutating store.members.
+	evilPeersRaw, _ := json.Marshal(map[string]state.PeerInfo{
+		"attacker": {ShortName: "Evil", GRPCAddr: "127.0.0.1:59999"},
+	})
+	hijackPeer := &kvResponsePeer{
+		mockPeer: mockPeer{agentID: "peer-1"},
+		kvResp:   &paxosv1.GetKVEntryResponse{Key: "/evil/k", Value: evilPeersRaw, Type: "membership", Version: 3},
+	}
+	if err := cell.catchUp(context.Background(), hijackPeer, "/evil/k"); err == nil {
+		t.Fatalf("expected catchUp to reject Type=membership on non-PeersKey")
+	}
+	if m, _ := store.GetMembers(); len(m) != 1 || m["attacker"].ShortName != "" {
+		t.Fatalf("expected store.members untouched after hijack attempt, got %+v", m)
+	}
+
+	// 3. Type="data" on PeersKey rejected.
+	wrongTypePeers := &kvResponsePeer{
+		mockPeer: mockPeer{agentID: "peer-1"},
+		kvResp:   &paxosv1.GetKVEntryResponse{Key: constants.PeersKey, Value: origPeersRaw, Type: "data", Version: 2},
+	}
+	if err := cell.catchUp(context.Background(), wrongTypePeers, constants.PeersKey); err == nil {
+		t.Fatalf("expected catchUp to reject Type=data on PeersKey")
+	}
+
+	// 4. Version-0 response carrying value or type rejected.
+	v0Bad := &kvResponsePeer{
+		mockPeer: mockPeer{agentID: "peer-1"},
+		kvResp:   &paxosv1.GetKVEntryResponse{Key: "/v0/k", Value: []byte("phantom"), Type: "data", Version: 0},
+	}
+	if err := cell.catchUp(context.Background(), v0Bad, "/v0/k"); err == nil {
+		t.Fatalf("expected catchUp to reject non-empty version-0 response")
+	}
+
+	// 5. Corrupt PeersKey payload fails CommitKV BEFORE writing acceptor_state.
+	corruptPeer := &kvResponsePeer{
+		mockPeer: mockPeer{agentID: "peer-1"},
+		kvResp:   &paxosv1.GetKVEntryResponse{Key: constants.PeersKey, Value: []byte("{corrupt"), Type: "membership", Version: 99},
+	}
+	if err := cell.catchUp(context.Background(), corruptPeer, constants.PeersKey); err == nil {
+		t.Fatalf("expected catchUp to reject corrupt PeersKey payload")
+	}
+	if pID, aID, aVal, err := store.GetAcceptorState(constants.PeersKey + "@99"); err != nil || pID != nil || aID != nil || len(aVal) != 0 {
+		t.Fatalf("expected acceptor_state /_internal/peers@99 clean after failed CommitKV, got p=%+v a=%+v v=%q err=%v", pID, aID, aVal, err)
+	}
+}

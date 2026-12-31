@@ -3,7 +3,9 @@
 package state
 
 import (
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"math"
 	"os"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/filmil/synod/internal/constants"
+	"github.com/filmil/synod/internal/identity"
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
 )
 
@@ -380,17 +383,27 @@ func TestCommitKV_RejectsStaleVersionRegression(t *testing.T) {
 		t.Fatalf("stale membership commit regressed s.members: %+v", m)
 	}
 
-	// version == 0 over existing version == 0 must not fire watchers (RowsAffected == 0).
-	if err := s.CommitKV("/mono/z", []byte("z0"), "data", 0); err != nil {
-		t.Fatalf("CommitKV z0: %v", err)
-	}
-	<-ch
-	if err := s.CommitKV("/mono/z", []byte("z0-dup"), "data", 0); err != nil {
-		t.Fatalf("CommitKV z0-dup: %v", err)
+	// version == 0 is rejected without firing watchers.
+	if err := s.CommitKV("/mono/z", []byte("z0"), "data", 0); err == nil {
+		t.Fatalf("expected CommitKV with version 0 to fail")
 	}
 	select {
 	case ev := <-ch:
-		t.Fatalf("unexpected watch notification for duplicate v0 commit: %+v", ev)
+		t.Fatalf("unexpected watch notification for rejected v0 commit: %+v", ev)
+	default:
+	}
+
+	// Duplicate version == 1 over existing version == 1 must not fire watchers (RowsAffected == 0).
+	if err := s.CommitKV("/mono/z", []byte("z1"), "data", 1); err != nil {
+		t.Fatalf("CommitKV z1: %v", err)
+	}
+	<-ch
+	if err := s.CommitKV("/mono/z", []byte("z1-dup"), "data", 1); err != nil {
+		t.Fatalf("CommitKV z1-dup: %v", err)
+	}
+	select {
+	case ev := <-ch:
+		t.Fatalf("unexpected watch notification for duplicate v1 commit: %+v", ev)
 	default:
 	}
 }
@@ -962,5 +975,59 @@ func TestParsePeersMapAndStoreValidation(t *testing.T) {
 	}
 	if err := s.CommitKV("/slot/k@1", []byte("v"), "data", 1); err == nil {
 		t.Fatalf("expected CommitKV to reject '@' in user KV key")
+	}
+
+	// ValidatePeersMap / ParsePeersMap Sybil, canonicalization, and DER cert checks.
+	identA, err := identity.Generate("peer-a")
+	if err != nil {
+		t.Fatalf("identity.Generate: %v", err)
+	}
+	idA := identA.AgentID()
+	derB64 := base64.StdEncoding.EncodeToString(identA.Certificate.Raw)
+	pemB64 := base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: identA.Certificate.Raw}))
+	trailingDER := append(append([]byte(nil), identA.Certificate.Raw...), 0x00)
+	trailingB64 := base64.StdEncoding.EncodeToString(trailingDER)
+
+	if _, err := ParsePeersMap([]byte(fmt.Sprintf(`{%q:{"short_name":"Alpha","grpc_addr":"127.0.0.1:5000","http_url":"http://127.0.0.1:8080","certificate":%q}}`, idA, derB64))); err != nil {
+		t.Fatalf("expected valid canonical DER peers map to pass: %v", err)
+	}
+	sybilAndCertCases := []struct {
+		name string
+		raw  string
+	}{
+		{"sybil_grpc_ipv4_mapped", `{"a":{"grpc_addr":"127.0.0.1:5000"},"b":{"grpc_addr":"[::ffff:127.0.0.1]:5000"}}`},
+		{"sybil_grpc_localhost_alias", `{"a":{"grpc_addr":"127.0.0.1:5000"},"b":{"grpc_addr":"localhost:5000"}}`},
+		{"sybil_http_alias", `{"a":{"http_url":"http://127.0.0.1:8080"},"b":{"http_url":"http://localhost:8080"}}`},
+		{"non_canonical_grpc", `{"a":{"grpc_addr":"[::ffff:127.0.0.1]:5000"}}`},
+		{"non_canonical_http", `{"a":{"http_url":"HTTP://127.0.0.1:8080"}}`},
+		{"pem_cert_rejected", fmt.Sprintf(`{%q:{"certificate":%q}}`, idA, pemB64)},
+		{"trailing_der_cert_rejected", fmt.Sprintf(`{%q:{"certificate":%q}}`, idA, trailingB64)},
+		{"cert_id_mismatch", fmt.Sprintf(`{"other-id":{"certificate":%q}}`, derB64)},
+	}
+	for _, tc := range sybilAndCertCases {
+		if _, err := ParsePeersMap([]byte(tc.raw)); err == nil {
+			t.Errorf("ParsePeersMap(%s) unexpectedly succeeded", tc.name)
+		}
+	}
+
+	// CommitKV enforces version >= 1 and strict valType binding.
+	badCommits := []struct {
+		name    string
+		key     string
+		val     []byte
+		valType string
+		ver     uint64
+	}{
+		{"version_zero_data", "/k", []byte("v"), "data", 0},
+		{"version_zero_peers", constants.PeersKey, []byte(`{}`), "membership", 0},
+		{"membership_type_on_data_key", "/evil/k", []byte(`{}`), "membership", 1},
+		{"data_type_on_peers_key", constants.PeersKey, []byte(`{}`), "data", 1},
+		{"empty_type", "/k", []byte("v"), "", 1},
+		{"unknown_type", "/k", []byte("v"), "other", 1},
+	}
+	for _, tc := range badCommits {
+		if err := s.CommitKV(tc.key, tc.val, tc.valType, tc.ver); err == nil {
+			t.Errorf("CommitKV(%s) unexpectedly succeeded", tc.name)
+		}
 	}
 }

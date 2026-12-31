@@ -486,13 +486,18 @@ func TestBootstrapOrResumeMembership(t *testing.T) {
 
 type corruptPeersServer struct {
 	paxosv1.UnimplementedPaxosServiceServer
+	ident *identity.Identity
 }
 
-func (corruptPeersServer) GetKVEntry(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
-	return &paxosv1.GetKVEntryResponse{
-		Key:   req.Key,
-		Value: []byte(`{"peer-1":{"short_name":"Alpha","extra":true}}`),
-	}, nil
+func (s corruptPeersServer) GetKVEntry(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
+	resp := &paxosv1.GetKVEntryResponse{
+		Key:     req.Key,
+		Value:   []byte(`{"peer-1":{"short_name":"Alpha","extra":true}}`),
+		Type:    "membership",
+		Version: 1,
+	}
+	s.ident.Authenticate(resp)
+	return resp, nil
 }
 
 func TestResolveShortNameAndFetchExistingPeersValidation(t *testing.T) {
@@ -503,13 +508,17 @@ func TestResolveShortNameAndFetchExistingPeersValidation(t *testing.T) {
 		}
 	}
 
+	srvIdent, err := identity.Generate("corrupt-peers-srv")
+	if err != nil {
+		t.Fatalf("identity.Generate: %v", err)
+	}
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
 	defer lis.Close()
 	gs := grpc.NewServer()
-	paxosv1.RegisterPaxosServiceServer(gs, corruptPeersServer{})
+	paxosv1.RegisterPaxosServiceServer(gs, corruptPeersServer{ident: srvIdent})
 	go gs.Serve(lis)
 	defer gs.Stop()
 
@@ -522,7 +531,7 @@ func TestResolveShortNameAndFetchExistingPeersValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetIdentity: %v", err)
 	}
-	cli, err := server.NewPaxosClient("join", lis.Addr().String())
+	cli, err := server.NewPaxosClient(srvIdent.AgentID(), lis.Addr().String())
 	if err != nil {
 		t.Fatalf("NewPaxosClient: %v", err)
 	}
@@ -689,5 +698,96 @@ func TestJoinCluster_RotatesShortNameOnlyOnNameRejected(t *testing.T) {
 	joinCluster(cli3, addr3, id3, "127.0.0.1:50113", "http://127.0.0.1:18113", 0, &self3, ident3, store3, cell3, nil)
 	if len(transientNames) != 2 || transientNames[0] != "StableName" || transientNames[1] != "StableName" {
 		t.Fatalf("expected transient rejection to retry with unchanged ShortName, got %v", transientNames)
+	}
+}
+
+type badPostJoinPeersServer struct {
+	paxosv1.UnimplementedPaxosServiceServer
+	joinIdent *identity.Identity
+	kvIdent   *identity.Identity
+	kvValue   []byte
+	kvType    string
+}
+
+func (s *badPostJoinPeersServer) JoinCluster(ctx context.Context, req *paxosv1.JoinClusterRequest) (*paxosv1.JoinClusterResponse, error) {
+	resp := &paxosv1.JoinClusterResponse{AgentId: s.joinIdent.AgentID(), Success: true, Message: "Join accepted"}
+	s.joinIdent.Authenticate(resp)
+	return resp, nil
+}
+
+func (s *badPostJoinPeersServer) GetKVEntry(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
+	resp := &paxosv1.GetKVEntryResponse{Key: req.Key, Value: s.kvValue, Type: s.kvType, Version: 9}
+	s.kvIdent.Authenticate(resp)
+	return resp, nil
+}
+
+func TestJoinCluster_PinsPostJoinPeerAndSkipsAcceptorOnCorruptPeers(t *testing.T) {
+	joinIdent, err := identity.Generate("join-host")
+	if err != nil {
+		t.Fatalf("identity.Generate join: %v", err)
+	}
+	impostorIdent, err := identity.Generate("impostor")
+	if err != nil {
+		t.Fatalf("identity.Generate impostor: %v", err)
+	}
+
+	cases := []struct {
+		name    string
+		kvIdent *identity.Identity
+		kvVal   []byte
+		kvType  string
+	}{
+		{"wrong_signer_on_post_join_get", impostorIdent, []byte(`{}`), "membership"},
+		{"corrupt_peers_payload", joinIdent, []byte(`{corrupt`), "membership"},
+		{"wrong_type_on_peers_key", joinIdent, []byte(`{}`), "data"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen: %v", err)
+			}
+			gs := grpc.NewServer()
+			paxosv1.RegisterPaxosServiceServer(gs, &badPostJoinPeersServer{
+				joinIdent: joinIdent,
+				kvIdent:   tc.kvIdent,
+				kvValue:   tc.kvVal,
+				kvType:    tc.kvType,
+			})
+			go gs.Serve(lis)
+			defer func() {
+				gs.Stop()
+				_ = lis.Close()
+			}()
+
+			store, err := state.NewStore(t.TempDir())
+			if err != nil {
+				t.Fatalf("NewStore: %v", err)
+			}
+			defer store.Close()
+			id, _, err := store.InitializeAgentID("")
+			if err != nil {
+				t.Fatalf("InitializeAgentID: %v", err)
+			}
+			ident, err := store.GetIdentity("")
+			if err != nil {
+				t.Fatalf("GetIdentity: %v", err)
+			}
+			self := buildSelfInfo("Joiner", "127.0.0.1:50120", "http://127.0.0.1:18120", ident)
+			cell := paxos.NewCell(id, store, ident, paxos.NewAcceptor(id, ident, store), nil, "127.0.0.1:50120", "http://127.0.0.1:18120")
+			cli, err := server.NewBootstrapPaxosClient(lis.Addr().String())
+			if err != nil {
+				t.Fatalf("NewBootstrapPaxosClient: %v", err)
+			}
+			joinCluster(cli, lis.Addr().String(), id, "127.0.0.1:50120", "http://127.0.0.1:18120", 0, &self, ident, store, cell, nil)
+			if pID, aID, aVal, err := store.GetAcceptorState(constants.PeersKey + "@9"); err != nil || pID != nil || aID != nil || len(aVal) != 0 {
+				t.Fatalf("expected acceptor_state /_internal/peers@9 clean, got p=%+v a=%+v v=%q err=%v", pID, aID, aVal, err)
+			}
+			// joinCluster subsequently calls ProposeMembership for self (version 1);
+			// verify the rejected version-9 response from the server was never committed.
+			if _, _, ver, _, err := store.GetKVEntry(constants.PeersKey); err != nil || ver >= 9 {
+				t.Fatalf("expected rejected version-9 PeersKey not committed, got ver=%d err=%v", ver, err)
+			}
+		})
 	}
 }
