@@ -21,6 +21,7 @@ import (
 	"github.com/filmil/synod/internal/identity"
 	"github.com/filmil/synod/internal/names"
 	"github.com/filmil/synod/internal/state"
+	"github.com/filmil/synod/internal/validate"
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
 	"github.com/golang/glog"
 	"github.com/google/uuid"
@@ -255,6 +256,49 @@ func (c *Cell) verifyActiveLockHolder(ctx context.Context, lockPaths []string, h
 	return nil
 }
 
+// validateAndCanonicalizePeerMap validates every peer's non-empty GRPCAddr and
+// HTTPURL in peers, canonicalizes them in place, and rejects duplicate
+// canonical endpoints (including dual-stack loopback aliases) across distinct
+// peer IDs.
+func validateAndCanonicalizePeerMap(peers map[string]state.PeerInfo) error {
+	seenGRPC := make(map[string]string, len(peers))
+	seenHTTP := make(map[string]string, len(peers))
+	for id, info := range peers {
+		if info.GRPCAddr != "" {
+			canon, err := validate.ValidatePeerAddr(info.GRPCAddr)
+			if err != nil {
+				return fmt.Errorf("invalid gRPC endpoint for peer %s: %w", id, err)
+			}
+			epKey, err := validate.CanonicalEndpointKey(canon)
+			if err != nil {
+				return fmt.Errorf("invalid gRPC endpoint for peer %s: %w", id, err)
+			}
+			if otherID, dup := seenGRPC[epKey]; dup && otherID != id {
+				return fmt.Errorf("duplicate peer gRPC endpoint %q for peers %s and %s", epKey, otherID, id)
+			}
+			seenGRPC[epKey] = id
+			info.GRPCAddr = canon
+		}
+		if info.HTTPURL != "" {
+			canonURL, err := validate.ValidateHTTPURL(info.HTTPURL)
+			if err != nil {
+				return fmt.Errorf("invalid HTTP URL for peer %s: %w", id, err)
+			}
+			httpKey, err := validate.CanonicalHTTPURLKey(canonURL)
+			if err != nil {
+				return fmt.Errorf("invalid HTTP URL for peer %s: %w", id, err)
+			}
+			if otherID, dup := seenHTTP[httpKey]; dup && otherID != id {
+				return fmt.Errorf("duplicate peer HTTP URL %q for peers %s and %s", httpKey, otherID, id)
+			}
+			seenHTTP[httpKey] = id
+			info.HTTPURL = canonURL
+		}
+		peers[id] = info
+	}
+	return nil
+}
+
 func (c *Cell) validateMembershipAccept(ctx context.Context, reqAgentID string, rawVal []byte) error {
 	if isScrubbedSlotEnvelope(rawVal) {
 		return nil
@@ -263,6 +307,9 @@ func (c *Cell) validateMembershipAccept(ctx context.Context, reqAgentID string, 
 	var newPeers map[string]state.PeerInfo
 	if err := json.Unmarshal(payload, &newPeers); err != nil {
 		return fmt.Errorf("failed to unmarshal proposed peers: %w", err)
+	}
+	if err := validateAndCanonicalizePeerMap(newPeers); err != nil {
+		return err
 	}
 
 	members, err := c.store.GetMembers()
@@ -1318,8 +1365,25 @@ func (c *Cell) updateMembership(ctx context.Context, opName string, mutate func(
 	})
 }
 
-// ProposeMembership initiates a proposal to add or update an agent's membership in the cluster.
+// ProposeMembership initiates a proposal to add or update an agent's membership
+// in the cluster after validating and canonicalizing any non-empty endpoints
+// and rejecting duplicates (including dual-stack loopback aliases) across
+// distinct members.
 func (c *Cell) ProposeMembership(ctx context.Context, agentID string, info state.PeerInfo) error {
+	if info.GRPCAddr != "" {
+		canon, err := validate.ValidatePeerAddr(info.GRPCAddr)
+		if err != nil {
+			return backoff.Permanent(fmt.Errorf("invalid gRPC endpoint: %w", err))
+		}
+		info.GRPCAddr = canon
+	}
+	if info.HTTPURL != "" {
+		canonURL, err := validate.ValidateHTTPURL(info.HTTPURL)
+		if err != nil {
+			return backoff.Permanent(fmt.Errorf("invalid HTTP URL: %w", err))
+		}
+		info.HTTPURL = canonURL
+	}
 	return c.updateMembership(ctx, "ProposeMembership", func(peers map[string]state.PeerInfo) (bool, error) {
 		if existing, ok := peers[agentID]; ok && existing.Equal(info) {
 			glog.V(2).Infof("Cell(%s): Membership for %s is already correct", c.agentID, agentID)
@@ -1335,6 +1399,9 @@ func (c *Cell) ProposeMembership(ctx context.Context, agentID string, info state
 		}
 
 		peers[agentID] = info
+		if err := validateAndCanonicalizePeerMap(peers); err != nil {
+			return false, backoff.Permanent(err)
+		}
 		return true, nil
 	})
 }
@@ -1351,8 +1418,25 @@ func (c *Cell) ProposeRemoval(ctx context.Context, agentID string) error {
 	})
 }
 
-// UpdatePeerEndpoint proposes a membership update if a known peer's gRPC or HTTP endpoint changed.
+// UpdatePeerEndpoint proposes a membership update if a known peer's validated,
+// canonicalized gRPC or HTTP endpoint changed and does not collide with another
+// member's canonical endpoint. Invalid or empty grpcAddr values and invalid
+// non-empty httpURL values are ignored without mutating membership.
 func (c *Cell) UpdatePeerEndpoint(agentID, grpcAddr, httpURL string) {
+	canonGRPC, err := validate.ValidatePeerAddr(grpcAddr)
+	if err != nil {
+		glog.V(2).Infof("Cell(%s): Ignoring invalid gRPC endpoint %q for %s: %v", c.agentID, grpcAddr, agentID, err)
+		return
+	}
+	var canonHTTP string
+	if httpURL != "" {
+		canonHTTP, err = validate.ValidateHTTPURL(httpURL)
+		if err != nil {
+			glog.V(2).Infof("Cell(%s): Ignoring invalid HTTP URL %q for %s: %v", c.agentID, httpURL, agentID, err)
+			return
+		}
+	}
+
 	members, err := c.store.GetMembers()
 	if err != nil {
 		return
@@ -1361,11 +1445,42 @@ func (c *Cell) UpdatePeerEndpoint(agentID, grpcAddr, httpURL string) {
 	if !ok {
 		return
 	}
-	if info.GRPCAddr == grpcAddr && info.HTTPURL == httpURL {
+	if info.GRPCAddr == canonGRPC && (httpURL == "" || info.HTTPURL == canonHTTP) {
 		return
 	}
-	info.GRPCAddr = grpcAddr
-	info.HTTPURL = httpURL
+	if httpURL == "" {
+		canonHTTP = info.HTTPURL
+	}
+	grpcKey, err := validate.CanonicalEndpointKey(canonGRPC)
+	if err != nil {
+		return
+	}
+	var httpKey string
+	if canonHTTP != "" {
+		httpKey, err = validate.CanonicalHTTPURLKey(canonHTTP)
+		if err != nil {
+			return
+		}
+	}
+	for otherID, otherInfo := range members {
+		if otherID == agentID {
+			continue
+		}
+		if otherInfo.GRPCAddr != "" {
+			if okKey, kErr := validate.CanonicalEndpointKey(otherInfo.GRPCAddr); kErr == nil && okKey == grpcKey {
+				glog.Warningf("Cell(%s): Refusing endpoint update for %s colliding with %s (%s)", c.agentID, agentID, otherID, grpcKey)
+				return
+			}
+		}
+		if httpKey != "" && otherInfo.HTTPURL != "" {
+			if okKey, kErr := validate.CanonicalHTTPURLKey(otherInfo.HTTPURL); kErr == nil && okKey == httpKey {
+				glog.Warningf("Cell(%s): Refusing HTTP URL update for %s colliding with %s (%s)", c.agentID, agentID, otherID, httpKey)
+				return
+			}
+		}
+	}
+	info.GRPCAddr = canonGRPC
+	info.HTTPURL = canonHTTP
 	c.ProposeMembership(context.Background(), agentID, info)
 }
 
@@ -1890,20 +2005,42 @@ func (c *Cell) syncMissingEndpoints(ctx context.Context) {
 
 		foundAny := false
 		for missingID, info := range resp.Endpoints {
-			if info.HostPort != "" {
-				// Discovered via endpoint sync, propose membership update
-				if existing, ok := members[missingID]; ok {
-					existing.GRPCAddr = info.HostPort
-					existing.HTTPURL = info.HttpUrl
-					c.ProposeMembership(context.Background(), missingID, existing)
-				}
-				glog.Infof("Cell(%s): EndpointSync: Discovered endpoints for %s via %s: %s", c.agentID, missingID, targetPeer.AgentID(), info.HostPort)
-				foundAny = true
-
-				c.mu.Lock()
-				delete(c.missedEndpointCount, missingID)
-				c.mu.Unlock()
+			if info == nil || info.HostPort == "" {
+				continue
 			}
+			canonGRPC, err := validate.ValidatePeerAddr(info.HostPort)
+			if err != nil {
+				glog.V(2).Infof("Cell(%s): EndpointSync: Ignoring invalid gRPC endpoint %q for %s from %s: %v",
+					c.agentID, info.HostPort, missingID, targetPeer.AgentID(), err)
+				continue
+			}
+			var canonHTTP string
+			if info.HttpUrl != "" {
+				canonHTTP, err = validate.ValidateHTTPURL(info.HttpUrl)
+				if err != nil {
+					glog.V(2).Infof("Cell(%s): EndpointSync: Ignoring invalid HTTP URL %q for %s from %s: %v",
+						c.agentID, info.HttpUrl, missingID, targetPeer.AgentID(), err)
+					continue
+				}
+			}
+			// Discovered via endpoint sync, propose membership update
+			if existing, ok := members[missingID]; ok {
+				existing.GRPCAddr = canonGRPC
+				if httpURL := canonHTTP; httpURL != "" {
+					existing.HTTPURL = httpURL
+				}
+				if err := c.ProposeMembership(context.Background(), missingID, existing); err != nil {
+					glog.Warningf("Cell(%s): EndpointSync: Rejected endpoint update for %s from %s: %v",
+						c.agentID, missingID, targetPeer.AgentID(), err)
+					continue
+				}
+			}
+			glog.Infof("Cell(%s): EndpointSync: Discovered endpoints for %s via %s: %s", c.agentID, missingID, targetPeer.AgentID(), canonGRPC)
+			foundAny = true
+
+			c.mu.Lock()
+			delete(c.missedEndpointCount, missingID)
+			c.mu.Unlock()
 		}
 
 		// Track misses for unresolved peers

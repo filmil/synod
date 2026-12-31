@@ -16,6 +16,7 @@ import (
 	"github.com/filmil/synod/internal/paxos"
 	"github.com/filmil/synod/internal/state"
 	"github.com/filmil/synod/internal/userapi"
+	"github.com/filmil/synod/internal/validate"
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
 	"github.com/golang/glog"
 	"google.golang.org/grpc"
@@ -93,10 +94,31 @@ func (s *PaxosServer) JoinCluster(ctx context.Context, req *paxosv1.JoinClusterR
 		cert = certDER
 	}
 
+	canonGRPC, gErr := validate.ValidatePeerAddr(req.HostPort)
+	if gErr != nil {
+		return &paxosv1.JoinClusterResponse{
+			AgentId: s.agentID,
+			Success: false,
+			Message: gErr.Error(),
+		}, nil
+	}
+	var canonHTTP string
+	if req.HttpUrl != "" {
+		var hErr error
+		canonHTTP, hErr = validate.ValidateHTTPURL(req.HttpUrl)
+		if hErr != nil {
+			return &paxosv1.JoinClusterResponse{
+				AgentId: s.agentID,
+				Success: false,
+				Message: hErr.Error(),
+			}, nil
+		}
+	}
+
 	info := state.PeerInfo{
 		ShortName:   req.ShortName,
-		GRPCAddr:    req.HostPort,
-		HTTPURL:     req.HttpUrl,
+		GRPCAddr:    canonGRPC,
+		HTTPURL:     canonHTTP,
 		Certificate: cert,
 	}
 	err := s.cell.ProposeMembership(ctx, req.AgentId, info)

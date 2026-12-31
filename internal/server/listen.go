@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/filmil/synod/internal/backoff"
+	"github.com/filmil/synod/internal/validate"
 	"github.com/golang/glog"
 )
 
@@ -19,16 +20,34 @@ var (
 	backoffMaxInterval = 2 * time.Second
 )
 
-// ListenWithRetry attempts to listen on the given address.
-// If the port is occupied, it tries to find any free port using an exponential backoff strategy for up to 1 minute.
+// ListenWithRetry attempts to listen on the validated host:port address. If the
+// requested port is occupied, it retries with an ephemeral port on the same
+// host interface (never widening a loopback or specific-interface bind to
+// wildcard ":0") for up to 1 minute. Invalid addresses fail immediately.
+//
+// Parameters:
+//   - addr: local listen host:port validated by validate.ValidateListenAddr.
+//
+// Returns the bound net.Listener, or an error if addr is invalid or binding
+// fails after retrying.
 func ListenWithRetry(addr string) (net.Listener, error) {
-	lis, err := netListen("tcp", addr)
+	canonical, err := validate.ValidateListenAddr(addr)
+	if err != nil {
+		return nil, fmt.Errorf("invalid listen address %q: %w", addr, err)
+	}
+	host, _, err := net.SplitHostPort(canonical)
+	if err != nil {
+		return nil, fmt.Errorf("invalid listen address %q: %w", addr, err)
+	}
+	fallbackAddr := net.JoinHostPort(host, "0")
+
+	lis, err := netListen("tcp", canonical)
 	if err == nil {
 		glog.Infof("Listening on %v", lis.Addr())
 		return lis, nil
 	}
 
-	glog.Warningf("Failed to listen on %s: %v. Retrying for 1 minute to find a free port...", addr, err)
+	glog.Warningf("Failed to listen on %s: %v. Retrying for 1 minute to find a free port on %s...", canonical, err, host)
 
 	bo := backoff.New()
 	bo.MaxElapsedTime = backoffMaxTime
@@ -37,8 +56,7 @@ func ListenWithRetry(addr string) (net.Listener, error) {
 
 	var finalLis net.Listener
 	err = bo.Retry(context.Background(), "ListenWithRetry", func() error {
-		// Try a random port
-		tempLis, err := netListen("tcp", ":0")
+		tempLis, err := netListen("tcp", fallbackAddr)
 		if err == nil {
 			finalLis = tempLis
 			return nil
