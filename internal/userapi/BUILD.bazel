@@ -28,6 +28,7 @@ go_test(
     embed = [":userapi"],
     deps = [
         "//internal/constants",
+        "//internal/identity",
         "//internal/paxos",
         "//internal/state",
         "//internal/validate",

@@ -724,7 +724,7 @@ func (s *syncHookPeer) GetKVEntry(ctx context.Context, req *paxosv1.GetKVEntryRe
 	if s.getFn != nil {
 		return s.getFn(ctx, req)
 	}
-	return &paxosv1.GetKVEntryResponse{}, nil
+	return &paxosv1.GetKVEntryResponse{Key: req.Key}, nil
 }
 
 func TestCell_SyncQuorumAndSyncKeyQuorum(t *testing.T) {
@@ -1936,7 +1936,7 @@ func TestCell_ZombieLockHolderFencedOnFreshAcceptAndUnchosenOrphan(t *testing.T)
 				if req.Key == innerLock {
 					return &paxosv1.GetKVEntryResponse{Key: innerLock, Value: nil, Type: "data", Version: 2}, nil
 				}
-				return &paxosv1.GetKVEntryResponse{}, nil
+				return &paxosv1.GetKVEntryResponse{Key: req.Key}, nil
 			},
 		}
 		cell := NewCell("holder-1", store, nil, NewAcceptor("holder-1", nil, store), nil, "127.0.0.1:1", "http://127.0.0.1:2")
@@ -2022,7 +2022,7 @@ func TestCell_ZombieLockHolderFencedOnFreshAcceptAndUnchosenOrphan(t *testing.T)
 				if req.Key == innerLock {
 					return &paxosv1.GetKVEntryResponse{Key: innerLock, Value: holder1Raw, Type: "data", Version: 4}, nil
 				}
-				return &paxosv1.GetKVEntryResponse{}, nil
+				return &paxosv1.GetKVEntryResponse{Key: req.Key}, nil
 			},
 		}
 		p2Nested := &syncHookPeer{
@@ -2823,6 +2823,12 @@ func TestCell_CatchUpKeyTypeBindingAndPreWriteValidation(t *testing.T) {
 	if m, _ := store.GetMembers(); len(m) != 1 || m["attacker"].ShortName != "" {
 		t.Fatalf("expected store.members untouched after hijack attempt, got %+v", m)
 	}
+	if _, _, ver, _, _ := store.GetKVEntry("/evil/k"); ver != 0 {
+		t.Fatalf("expected /evil/k uncommitted after hijack attempt, got ver=%d", ver)
+	}
+	if pID, aID, aVal, err := store.GetAcceptorState("/evil/k@3"); err != nil || pID != nil || aID != nil || len(aVal) != 0 {
+		t.Fatalf("expected /evil/k@3 acceptor_state clean after hijack attempt, got p=%+v a=%+v v=%q err=%v", pID, aID, aVal, err)
+	}
 
 	// 3. Type="data" on PeersKey rejected.
 	wrongTypePeers := &kvResponsePeer{
@@ -2833,7 +2839,7 @@ func TestCell_CatchUpKeyTypeBindingAndPreWriteValidation(t *testing.T) {
 		t.Fatalf("expected catchUp to reject Type=data on PeersKey")
 	}
 
-	// 4. Version-0 response carrying value or type rejected.
+	// 4. Version-0 response carrying value, type, or empty key rejected; nil/invalid key rejected.
 	v0Bad := &kvResponsePeer{
 		mockPeer: mockPeer{agentID: "peer-1"},
 		kvResp:   &paxosv1.GetKVEntryResponse{Key: "/v0/k", Value: []byte("phantom"), Type: "data", Version: 0},
@@ -2841,8 +2847,22 @@ func TestCell_CatchUpKeyTypeBindingAndPreWriteValidation(t *testing.T) {
 	if err := cell.catchUp(context.Background(), v0Bad, "/v0/k"); err == nil {
 		t.Fatalf("expected catchUp to reject non-empty version-0 response")
 	}
+	v0EmptyKey := &kvResponsePeer{
+		mockPeer: mockPeer{agentID: "peer-1"},
+		kvResp:   &paxosv1.GetKVEntryResponse{Key: "", Version: 0},
+	}
+	if err := cell.catchUp(context.Background(), v0EmptyKey, "/v0/k"); err == nil {
+		t.Fatalf("expected catchUp to reject version-0 response with empty key")
+	}
+	nilPeer := &kvResponsePeer{mockPeer: mockPeer{agentID: "peer-1"}, kvResp: nil}
+	if err := cell.catchUp(context.Background(), nilPeer, "/nil/k"); err == nil {
+		t.Fatalf("expected catchUp to reject nil response")
+	}
+	if err := cell.catchUp(context.Background(), nilPeer, "relative"); err == nil {
+		t.Fatalf("expected catchUp to reject invalid key")
+	}
 
-	// 5. Corrupt PeersKey payload fails CommitKV BEFORE writing acceptor_state.
+	// 5. Corrupt PeersKey payload fails atomically without writing acceptor_state.
 	corruptPeer := &kvResponsePeer{
 		mockPeer: mockPeer{agentID: "peer-1"},
 		kvResp:   &paxosv1.GetKVEntryResponse{Key: constants.PeersKey, Value: []byte("{corrupt"), Type: "membership", Version: 99},
@@ -2852,5 +2872,31 @@ func TestCell_CatchUpKeyTypeBindingAndPreWriteValidation(t *testing.T) {
 	}
 	if pID, aID, aVal, err := store.GetAcceptorState(constants.PeersKey + "@99"); err != nil || pID != nil || aID != nil || len(aVal) != 0 {
 		t.Fatalf("expected acceptor_state /_internal/peers@99 clean after failed CommitKV, got p=%+v a=%+v v=%q err=%v", pID, aID, aVal, err)
+	}
+
+	// 6. Happy-path catchUp commits kv_store and seeds acceptor_state atomically;
+	// stale catchUp leaves acceptor_state untouched.
+	okPeer := &kvResponsePeer{
+		mockPeer: mockPeer{agentID: "peer-ok"},
+		kvResp:   &paxosv1.GetKVEntryResponse{Key: "/ok/k", Value: []byte("good"), Type: "data", Version: 2},
+	}
+	if err := cell.catchUp(context.Background(), okPeer, "/ok/k"); err != nil {
+		t.Fatalf("expected happy-path catchUp to succeed, got %v", err)
+	}
+	if got, valType, ver, _, err := store.GetKVEntry("/ok/k"); err != nil || ver != 2 || valType != "data" || string(got) != "good" {
+		t.Fatalf("unexpected kv_store after happy-path catchUp: got=%q type=%q ver=%d err=%v", got, valType, ver, err)
+	}
+	if _, aID, _, err := store.GetAcceptorState("/ok/k@2"); err != nil || aID == nil || aID.Number != 0 || aID.AgentId != "peer-ok" {
+		t.Fatalf("expected synthetic ballot 0 seeded on /ok/k@2, got aID=%+v err=%v", aID, err)
+	}
+	stalePeer := &kvResponsePeer{
+		mockPeer: mockPeer{agentID: "peer-stale"},
+		kvResp:   &paxosv1.GetKVEntryResponse{Key: "/ok/k", Value: []byte("stale"), Type: "data", Version: 2},
+	}
+	if err := cell.catchUp(context.Background(), stalePeer, "/ok/k"); err != nil {
+		t.Fatalf("expected stale catchUp to no-op cleanly, got %v", err)
+	}
+	if _, aID, _, err := store.GetAcceptorState("/ok/k@2"); err != nil || aID == nil || aID.AgentId != "peer-ok" {
+		t.Fatalf("expected stale catchUp not to overwrite acceptor_state, got aID=%+v err=%v", aID, err)
 	}
 }

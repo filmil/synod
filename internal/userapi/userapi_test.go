@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/filmil/synod/internal/constants"
+	"github.com/filmil/synod/internal/identity"
 	"github.com/filmil/synod/internal/paxos"
 	"github.com/filmil/synod/internal/state"
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
@@ -85,9 +86,25 @@ func (m *mockPeer) GetKVEntry(ctx context.Context, req *paxosv1.GetKVEntryReques
 		return nil, m.err
 	}
 	if resp, ok := m.kvEntries[req.Key]; ok {
-		return resp, nil
+		cp := &paxosv1.GetKVEntryResponse{
+			Key:     resp.Key,
+			Value:   resp.Value,
+			Type:    resp.Type,
+			Version: resp.Version,
+		}
+		if cp.Key == "" {
+			cp.Key = req.Key
+		}
+		if cp.Version > 0 && cp.Type == "" {
+			if req.Key == constants.PeersKey {
+				cp.Type = "membership"
+			} else {
+				cp.Type = "data"
+			}
+		}
+		return cp, nil
 	}
-	return &paxosv1.GetKVEntryResponse{}, nil
+	return &paxosv1.GetKVEntryResponse{Key: req.Key}, nil
 }
 
 func (m *mockPeer) Ping(ctx context.Context, req *paxosv1.PingRequest) (*paxosv1.PingResponse, error) {
@@ -2102,12 +2119,12 @@ func TestUserAPI_ReadAuthenticatesAndIgnoresMismatchedKeyOrType(t *testing.T) {
 		t.Fatalf("CommitKV: %v", err)
 	}
 
-	var sawAuth atomic.Bool
+	var sawValidSig atomic.Bool
 	spoofKeyPeer := &mockPeer{
 		agentID: "peer-1",
 		getFn: func(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
-			if req.GetAuth() != nil {
-				sawAuth.Store(true)
+			if verified, signerID, _, vErr := identity.VerifyAuthenticatedSender(req); vErr == nil && verified && signerID == agentID {
+				sawValidSig.Store(true)
 			}
 			return &paxosv1.GetKVEntryResponse{Key: "/other/key", Value: []byte("good"), Type: "data", Version: 1}, nil
 		},
@@ -2118,12 +2135,42 @@ func TestUserAPI_ReadAuthenticatesAndIgnoresMismatchedKeyOrType(t *testing.T) {
 			return &paxosv1.GetKVEntryResponse{Key: "/read/target", Value: []byte("good"), Type: "membership", Version: 1}, nil
 		},
 	}
-	api.cell.SetPeers([]paxos.PeerClient{spoofKeyPeer, wrongTypePeer})
+	emptyKeyPeer := &mockPeer{
+		agentID: "peer-3",
+		getFn: func(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
+			return &paxosv1.GetKVEntryResponse{Key: "", Value: []byte("good"), Type: "data", Version: 1}, nil
+		},
+	}
+	emptyTypePeer := &mockPeer{
+		agentID: "peer-4",
+		getFn: func(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
+			return &paxosv1.GetKVEntryResponse{Key: "/read/target", Value: []byte("good"), Type: "", Version: 1}, nil
+		},
+	}
+	v0BadPeer := &mockPeer{
+		agentID: "peer-5",
+		getFn: func(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
+			return &paxosv1.GetKVEntryResponse{Key: "/read/target", Value: nil, Type: "membership", Version: 0}, nil
+		},
+	}
+	api.cell.SetPeers([]paxos.PeerClient{spoofKeyPeer, wrongTypePeer, emptyKeyPeer, emptyTypePeer, v0BadPeer})
 
 	if resp, err := api.Read(context.Background(), "/read/target", paxosv1.ReadQuorum_READ_QUORUM_MAJORITY); err == nil {
-		t.Fatalf("expected READ_QUORUM_MAJORITY to ignore mismatched key/type responses, got %+v", resp)
+		t.Fatalf("expected READ_QUORUM_MAJORITY to ignore mismatched key/type/version-0 responses, got %+v", resp)
 	}
-	if !sawAuth.Load() {
-		t.Fatalf("expected UserAPI.Read to authenticate outgoing GetKVEntryRequest")
+	if !sawValidSig.Load() {
+		t.Fatalf("expected UserAPI.Read to sign outgoing GetKVEntryRequest with agent identity %s", agentID)
+	}
+
+	// Absent key with version-0 response carrying non-empty Value must also be ignored.
+	v0ValPeer := &mockPeer{
+		agentID: "peer-6",
+		getFn: func(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
+			return &paxosv1.GetKVEntryResponse{Key: "/absent/k", Value: []byte("phantom"), Version: 0}, nil
+		},
+	}
+	api.cell.SetPeers([]paxos.PeerClient{v0ValPeer})
+	if resp, err := api.Read(context.Background(), "/absent/k", paxosv1.ReadQuorum_READ_QUORUM_MAJORITY); err == nil {
+		t.Fatalf("expected READ_QUORUM_MAJORITY to ignore version-0 response with non-empty Value, got %+v", resp)
 	}
 }

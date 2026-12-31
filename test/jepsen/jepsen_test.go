@@ -4460,10 +4460,14 @@ func TestJepsen_GetKVEntryBindingTypeIsolationAndPeersMapSybilDefense(t *testing
 		t.Fatalf("CatchUp poisoned acceptor_state /_internal/peers@99: p=%+v a=%+v v=%q err=%v", pID, aID, aVal, err)
 	}
 
-	// 4d-2. CommitKV(/_internal/peers) rejects Sybil aliased loopback endpoints.
-	sybilRaw := []byte(`{"syb-1":{"short_name":"Syb1","grpc_addr":"127.0.0.1:5000"},"syb-2":{"short_name":"Syb2","grpc_addr":"[::ffff:127.0.0.1]:5000"}}`)
-	if err := c.Nodes[0].Store.CommitKV(constants.PeersKey, sybilRaw, "membership", 99); err == nil {
-		t.Fatalf("CommitKV(/_internal/peers) unexpectedly accepted Sybil aliased endpoints")
+	// 4d-2. CommitKV(/_internal/peers) rejects canonical dual-stack/hostname Sybil aliases.
+	for _, sybil := range []string{
+		`{"syb-1":{"short_name":"Syb1","grpc_addr":"127.0.0.1:5000"},"syb-2":{"short_name":"Syb2","grpc_addr":"[::1]:5000"}}`,
+		`{"syb-1":{"short_name":"Syb1","grpc_addr":"127.0.0.1:5001"},"syb-2":{"short_name":"Syb2","grpc_addr":"localhost:5001"}}`,
+	} {
+		if err := c.Nodes[0].Store.CommitKV(constants.PeersKey, []byte(sybil), "membership", 99); err == nil || !strings.Contains(err.Error(), "duplicate") {
+			t.Fatalf("CommitKV(/_internal/peers, %s) = %v, want duplicate endpoint error", sybil, err)
+		}
 	}
 
 	// Normal CAS + READ_QUORUM_ALL remain linearizable after adversarial attempts.
