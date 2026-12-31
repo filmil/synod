@@ -124,7 +124,9 @@ func (a *UserAPI) Read(ctx context.Context, key string, quorum paxosv1.ReadQuoru
 			select {
 			case res := <-ch:
 				if res.err == nil && res.resp != nil {
-					if (res.resp.Key != "" && res.resp.Key != key) || (res.resp.Version > 0 && res.resp.Type != "" && res.resp.Type != expectedType) {
+					if res.resp.Key != key ||
+						(res.resp.Version == 0 && (len(res.resp.Value) > 0 || res.resp.Type != "")) ||
+						(res.resp.Version > 0 && res.resp.Type != expectedType) {
 						glog.Warningf("UserAPI: ignoring mismatched GetKVEntryResponse for %s (got key=%q type=%q ver=%d)",
 							key, res.resp.Key, res.resp.Type, res.resp.Version)
 						continue

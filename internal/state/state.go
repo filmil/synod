@@ -853,10 +853,12 @@ func (s *Store) notifyWatchers(entry KVEntry) {
 	}
 }
 
-// ValidatePeersMap validates every entry in a cluster membership map:
-// agent IDs, non-empty ShortNames, canonical non-duplicate gRPC endpoints and
-// HTTP URLs (including dual-stack loopback aliases), and non-empty canonical
-// DER X.509 identity certificates bound to the map key's AgentID.
+// ValidatePeersMap validates every entry in a cluster membership map. Map keys
+// must pass ValidateIdentifier. Optional PeerInfo fields (ShortName, GRPCAddr,
+// HTTPURL, and Certificate) are validated whenever non-empty: GRPCAddr and
+// HTTPURL must be canonical and unique across distinct peers (including
+// dual-stack loopback aliases), and Certificate must be canonical DER bytes
+// passing VerifyAgentIdentityCertStatic whose AgentID matches the map key.
 //
 // Parameters:
 //   - peers: membership map keyed by agent ID to validate.
@@ -952,21 +954,60 @@ func ParsePeersMap(raw []byte) (map[string]PeerInfo, error) {
 // [1, math.MaxInt64], and valType must be "membership" for constants.PeersKey
 // and "data" for all other keys.
 func (s *Store) CommitKV(key string, value []byte, valType string, version uint64) error {
+	_, err := s.CommitKVAndSeedAcceptor(key, value, valType, version, "", nil, nil)
+	return err
+}
+
+// CommitKVAndSeedAcceptor atomically validates and commits a KV entry and,
+// when slotKey is non-empty and kv_store actually advanced to version, seeds
+// acceptor_state in the same SQLite transaction (enforcing Paxos P2b so an
+// existing promised/accepted ballot >= slotID is never overwritten).
+//
+// Parameters:
+//   - key: validated absolute Unix-style KV key.
+//   - value: raw value bytes (empty marks the entry deleted).
+//   - valType: "membership" iff key == constants.PeersKey, else "data".
+//   - version: consensus version in [1, math.MaxInt64].
+//   - slotKey: optional versioned acceptor slot key to seed on commit ("" skips).
+//   - slotID: proposal ID to record when slotKey is non-empty (must be non-nil
+//     with Number <= math.MaxInt64).
+//   - slotVal: raw acceptor slot bytes to persist when slotKey is seeded.
+//
+// Returns (true, nil) when kv_store advanced and committed, (false, nil) when
+// version <= the persisted version (no-op leaving acceptor_state, members, and
+// watchers untouched), or (false, err) on validation or SQLite error.
+func (s *Store) CommitKVAndSeedAcceptor(key string, value []byte, valType string, version uint64, slotKey string, slotID *paxosv1.ProposalID, slotVal []byte) (bool, error) {
 	if err := ValidateKey(key); err != nil {
-		return err
+		return false, err
 	}
 	if version == 0 {
-		return fmt.Errorf("KV version must be >= 1")
+		return false, fmt.Errorf("KV version must be >= 1")
 	}
 	if version > math.MaxInt64 {
-		return fmt.Errorf("KV version %d exceeds int64 range", version)
+		return false, fmt.Errorf("KV version %d exceeds int64 range", version)
 	}
 	expectedType := "data"
 	if key == constants.PeersKey {
 		expectedType = "membership"
 	}
 	if valType != expectedType {
-		return fmt.Errorf("invalid KV type %q for key %s (want %q)", valType, key, expectedType)
+		return false, fmt.Errorf("invalid KV type %q for key %s (want %q)", valType, key, expectedType)
+	}
+	if slotKey != "" {
+		if err := ValidateSlotKey(slotKey); err != nil {
+			return false, err
+		}
+		if slotID == nil {
+			return false, fmt.Errorf("proposal ID is required")
+		}
+		if slotID.Number > math.MaxInt64 {
+			return false, fmt.Errorf("proposal ID number %d exceeds int64 range", slotID.Number)
+		}
+		if slotID.AgentId != "" {
+			if err := validate.ValidateIdentifier(slotID.AgentId); err != nil {
+				return false, fmt.Errorf("invalid proposal agent_id: %w", err)
+			}
+		}
 	}
 	deleted := len(value) == 0
 	var parsedPeers map[string]PeerInfo
@@ -977,7 +1018,7 @@ func (s *Store) CommitKV(key string, value []byte, valType string, version uint6
 			var err error
 			parsedPeers, err = ParsePeersMap(value)
 			if err != nil {
-				return fmt.Errorf("invalid %s JSON payload: %w", constants.PeersKey, err)
+				return false, fmt.Errorf("invalid %s JSON payload: %w", constants.PeersKey, err)
 			}
 		}
 	}
@@ -990,7 +1031,14 @@ func (s *Store) CommitKV(key string, value []byte, valType string, version uint6
 	}
 
 	s.mu.Lock()
-	res, err := s.db.Exec(`
+	tx, err := s.db.Begin()
+	if err != nil {
+		s.mu.Unlock()
+		return false, fmt.Errorf("failed to begin KV commit transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	res, err := tx.Exec(`
 		INSERT INTO kv_store (key, value, type, version, deleted) VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(key) DO UPDATE SET
 			value = excluded.value,
@@ -1001,23 +1049,49 @@ func (s *Store) CommitKV(key string, value []byte, valType string, version uint6
 		key, value, valType, int64(version), deleted)
 	if err != nil {
 		s.mu.Unlock()
-		return fmt.Errorf("failed to commit KV: %w", err)
+		return false, fmt.Errorf("failed to commit KV: %w", err)
 	}
 	rows, raErr := res.RowsAffected()
 	if raErr != nil {
 		s.mu.Unlock()
-		return fmt.Errorf("failed to check affected rows for %s: %w", key, raErr)
+		return false, fmt.Errorf("failed to check affected rows for %s: %w", key, raErr)
 	}
 	if rows == 0 {
 		s.mu.Unlock()
-		return nil
+		return false, nil
+	}
+	if slotKey != "" {
+		curPromised, curAccepted, _, gErr := s.getAcceptorStateWith(tx, slotKey)
+		if gErr != nil {
+			s.mu.Unlock()
+			return false, fmt.Errorf("failed to read acceptor state for %s: %w", slotKey, gErr)
+		}
+		if compareProposalID(slotID, curPromised) >= 0 && (curAccepted == nil || compareProposalID(slotID, curAccepted) > 0) {
+			if _, aErr := tx.Exec(`
+				INSERT INTO acceptor_state (key, promised_id_num, promised_id_agent, accepted_id_num, accepted_id_agent, accepted_value)
+				VALUES (?, ?, ?, ?, ?, ?)
+				ON CONFLICT(key) DO UPDATE SET
+					promised_id_num = excluded.promised_id_num,
+					promised_id_agent = excluded.promised_id_agent,
+					accepted_id_num = excluded.accepted_id_num,
+					accepted_id_agent = excluded.accepted_id_agent,
+					accepted_value = excluded.accepted_value`,
+				slotKey, int64(slotID.Number), slotID.AgentId, int64(slotID.Number), slotID.AgentId, slotVal); aErr != nil {
+				s.mu.Unlock()
+				return false, fmt.Errorf("failed to seed acceptor state for %s: %w", slotKey, aErr)
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		s.mu.Unlock()
+		return false, fmt.Errorf("failed to commit KV transaction for %s: %w", key, err)
 	}
 	if key == constants.PeersKey {
 		s.members = parsedPeers
 	}
 	s.mu.Unlock()
 	s.notifyWatchers(entry)
-	return nil
+	return true, nil
 }
 
 // GetKVState returns a map of all keys and their corresponding consensus version numbers.
