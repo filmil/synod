@@ -863,15 +863,25 @@ func TestNewStore_RejectsSymlinksAndEnforcesRestrictiveModes(t *testing.T) {
 		s.Close()
 		t.Fatalf("CommitKV: %v", err)
 	}
-	fiDir, _ := os.Stat(fresh)
-	fiDB, _ := os.Stat(filepath.Join(fresh, "paxos.db"))
-	fiWAL, walErr := os.Stat(filepath.Join(fresh, "paxos.db-wal"))
-	s.Close()
-	if fiDir.Mode().Perm() != 0o700 || fiDB.Mode().Perm() != 0o600 {
-		t.Fatalf("expected dir=0700 db=0600, got dir=%04o db=%04o", fiDir.Mode().Perm(), fiDB.Mode().Perm())
+	fiDir, err := os.Stat(fresh)
+	if err != nil {
+		s.Close()
+		t.Fatalf("stat %s: %v", fresh, err)
 	}
-	if walErr == nil && fiWAL.Mode().Perm() != 0o600 {
-		t.Fatalf("expected WAL sidecar=0600, got %04o", fiWAL.Mode().Perm())
+	fiDB, err := os.Stat(filepath.Join(fresh, "paxos.db"))
+	if err != nil {
+		s.Close()
+		t.Fatalf("stat paxos.db: %v", err)
+	}
+	fiWAL, walErr := os.Stat(filepath.Join(fresh, "paxos.db-wal"))
+	if walErr != nil {
+		s.Close()
+		t.Fatalf("expected paxos.db-wal to exist after CommitKV: %v", walErr)
+	}
+	s.Close()
+	if fiDir.Mode().Perm() != 0o700 || fiDB.Mode().Perm() != 0o600 || fiWAL.Mode().Perm() != 0o600 {
+		t.Fatalf("expected dir=0700 db=0600 wal=0600, got dir=%04o db=%04o wal=%04o",
+			fiDir.Mode().Perm(), fiDB.Mode().Perm(), fiWAL.Mode().Perm())
 	}
 
 	_ = os.Chmod(filepath.Join(fresh, "paxos.db"), 0o666)
