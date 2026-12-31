@@ -12,6 +12,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"math/big"
@@ -1390,4 +1391,73 @@ func TestPaxosServer_AuthEnforcementAndClientVerification(t *testing.T) {
 			t.Fatalf("bare JoinCluster code = %v", status.Code(err))
 		}
 	})
+}
+
+type badNoncePingServer struct {
+	paxosv1.UnimplementedPaxosServiceServer
+	ident *identity.Identity
+	id    string
+}
+
+func (b *badNoncePingServer) Ping(ctx context.Context, req *paxosv1.PingRequest) (*paxosv1.PingResponse, error) {
+	resp := &paxosv1.PingResponse{AgentId: b.id, Nonce: "wrong-nonce"}
+	b.ident.Authenticate(resp)
+	return resp, nil
+}
+
+func TestPaxosClientPingRejectsMismatchedNonceAndLoadMTLSRejectsBadCerts(t *testing.T) {
+	ident, err := identity.Generate("ping-srv")
+	if err != nil {
+		t.Fatalf("identity.Generate: %v", err)
+	}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer lis.Close()
+	gs := grpc.NewServer()
+	paxosv1.RegisterPaxosServiceServer(gs, &badNoncePingServer{ident: ident, id: ident.AgentID()})
+	go gs.Serve(lis)
+	defer gs.Stop()
+
+	cli, err := NewPaxosClient(ident.AgentID(), lis.Addr().String())
+	if err != nil {
+		t.Fatalf("NewPaxosClient: %v", err)
+	}
+	defer cli.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := cli.Ping(ctx, &paxosv1.PingRequest{AgentId: "caller", Nonce: "expected-nonce"}); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("mismatched PingResponse nonce code = %v, want Unauthenticated", status.Code(err))
+	}
+
+	// LoadMTLSConfigs rejects CA/leaf with excessive 365d TTL or extra KeyUsage.
+	dir := t.TempDir()
+	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	caTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "ca"},
+		NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(365 * 24 * time.Hour),
+		KeyUsage: x509.KeyUsageCertSign, BasicConstraintsValid: true, IsCA: true,
+	}
+	caDER, _ := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	caCert, _ := x509.ParseCertificate(caDER)
+	leafKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "leaf"},
+		NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	leafDER, _ := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
+	keyDER, _ := x509.MarshalECPrivateKey(leafKey)
+	caFile := dir + "/ca.pem"
+	certFile := dir + "/cert.pem"
+	keyFile := dir + "/key.pem"
+	_ = os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o600)
+	_ = os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}), 0o600)
+	_ = os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600)
+	if _, _, err := LoadMTLSConfigs(certFile, keyFile, caFile); err == nil {
+		t.Fatalf("expected LoadMTLSConfigs to reject 365d CA and extra-KeyUsage leaf")
+	}
 }

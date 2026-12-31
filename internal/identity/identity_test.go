@@ -4,9 +4,16 @@ package identity
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"fmt"
+	"math/big"
 	"sync"
 	"testing"
+	"time"
 
 	paxosv1 "github.com/filmil/synod/proto/paxos/v1"
 	"google.golang.org/protobuf/proto"
@@ -273,5 +280,73 @@ func TestSignAndVerifyDeterministicMapFieldsAndConcurrentSafety(t *testing.T) {
 	}
 	if err := VerifyMessage(nil, syncResp, origSig); err == nil {
 		t.Fatalf("expected VerifyMessage with nil cert to return error")
+	}
+}
+
+func TestVerifyAuthenticatedSender_DomainSeparationAndStrictCert(t *testing.T) {
+	alice, err := Generate("alice")
+	if err != nil {
+		t.Fatalf("Generate alice: %v", err)
+	}
+	if alice.Certificate.KeyUsage != x509.KeyUsageDigitalSignature {
+		t.Fatalf("expected Generate KeyUsageDigitalSignature only, got %v", alice.Certificate.KeyUsage)
+	}
+	if ttl := alice.Certificate.NotAfter.Sub(alice.Certificate.NotBefore); ttl > 90*24*time.Hour {
+		t.Fatalf("expected Generate TTL <= 90d, got %v", ttl)
+	}
+
+	// Cross-message-type replay must fail: GetPeerEndpointsRequest -> SyncRequest.
+	epReq := &paxosv1.GetPeerEndpointsRequest{AgentId: alice.AgentID()}
+	alice.Authenticate(epReq)
+	replayedSync := &paxosv1.SyncRequest{AgentId: alice.AgentID(), Auth: epReq.Auth}
+	if verified, _, _, err := VerifyAuthenticatedSender(replayedSync); err == nil || verified {
+		t.Fatalf("expected GetPeerEndpointsRequest -> SyncRequest replay rejected, got verified=%v err=%v", verified, err)
+	}
+
+	// JoinClusterResponse -> AcceptedResponse replay must fail.
+	jcResp := &paxosv1.JoinClusterResponse{AgentId: alice.AgentID(), Success: true}
+	alice.Authenticate(jcResp)
+	replayedAcc := &paxosv1.AcceptedResponse{AgentId: alice.AgentID(), Accepted: true, Auth: jcResp.Auth}
+	if verified, _, _, err := VerifyAuthenticatedSender(replayedAcc); err == nil || verified {
+		t.Fatalf("expected JoinClusterResponse -> AcceptedResponse replay rejected, got verified=%v err=%v", verified, err)
+	}
+
+	// Trailing DER garbage is rejected.
+	derReq := &paxosv1.PingRequest{AgentId: alice.AgentID(), Nonce: "n"}
+	alice.Authenticate(derReq)
+	derReq.Auth.Certificate = append(append([]byte(nil), derReq.Auth.Certificate...), 0x00)
+	if verified, _, _, err := VerifyAuthenticatedSender(derReq); err == nil || verified {
+		t.Fatalf("expected trailing DER garbage rejected, got verified=%v err=%v", verified, err)
+	}
+
+	// Trailing PEM garbage is rejected by UnmarshalCertificate.
+	pemBytes := append(MarshalCertificate(alice.Certificate), []byte("extra")...)
+	if _, err := UnmarshalCertificate(pemBytes); err == nil {
+		t.Fatalf("expected trailing PEM garbage rejected by UnmarshalCertificate")
+	}
+
+	// Expired cert is rejected even with valid signature.
+	priv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(55),
+		Subject:               pkix.Name{CommonName: "expired"},
+		NotBefore:             time.Now().Add(-2 * time.Hour),
+		NotAfter:              time.Now().Add(-time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("ParseCertificate: %v", err)
+	}
+	expired := &Identity{Certificate: cert, PrivateKey: priv}
+	expReq := &paxosv1.PingRequest{AgentId: expired.AgentID(), Nonce: "exp"}
+	expired.Authenticate(expReq)
+	if verified, _, _, err := VerifyAuthenticatedSender(expReq); err == nil || verified {
+		t.Fatalf("expected expired cert rejected, got verified=%v err=%v", verified, err)
 	}
 }
