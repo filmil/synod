@@ -8,7 +8,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
-	"os"
 	"time"
 
 	"github.com/filmil/synod/internal/validate"
@@ -21,15 +20,15 @@ import (
 // checks).
 func LoadMTLSConfigs(certFile, keyFile, caFile string) (serverCfg, clientCfg *tls.Config, err error) {
 	now := time.Now()
-	certPEM, err := os.ReadFile(certFile)
+	certPEM, err := validate.ReadFileSafe(certFile)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read TLS cert %s: %w", certFile, err)
 	}
-	keyPEM, err := os.ReadFile(keyFile)
+	keyPEM, err := validate.ReadFileSafe(keyFile)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read TLS key %s: %w", keyFile, err)
 	}
-	caPEM, err := os.ReadFile(caFile)
+	caPEM, err := validate.ReadFileSafe(caFile)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read CA bundle %s: %w", caFile, err)
 	}
