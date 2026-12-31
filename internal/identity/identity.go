@@ -3,6 +3,7 @@
 package identity
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -17,9 +18,12 @@ import (
 	"math/big"
 	"time"
 
+	"github.com/filmil/synod/internal/validate"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
+
+const messageAuthDomainPrefix = "synod-auth-v2\x00"
 
 // Identity represents the cryptographic identity of an agent.
 type Identity struct {
@@ -160,8 +164,8 @@ func newPrivateKey() (*ecdsa.PrivateKey, error) {
 }
 
 func newCertificateTemplate(shortName string) (*x509.Certificate, error) {
-	notBefore := time.Now()
-	notAfter := notBefore.Add(365 * 24 * time.Hour)
+	notBefore := time.Now().Add(-validate.CertClockSkewGrace)
+	notAfter := notBefore.Add(validate.MaxCertTTL)
 
 	serialNumberLimit := new(big.Int).Lsh(big.NewInt(1), 128)
 	serialNumber, err := rand.Int(rand.Reader, serialNumberLimit)
@@ -176,19 +180,48 @@ func newCertificateTemplate(shortName string) (*x509.Certificate, error) {
 		},
 		NotBefore:             notBefore,
 		NotAfter:              notAfter,
-		KeyUsage:              x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		KeyUsage:              x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
 		BasicConstraintsValid: true,
+		IsCA:                  false,
 	}, nil
 }
 
-// UnmarshalCertificate imports a certificate from PEM format.
+// UnmarshalCertificate imports a single certificate from strict PEM format,
+// rejecting non-CERTIFICATE blocks, PEM headers, and trailing non-whitespace
+// bytes.
 func UnmarshalCertificate(data []byte) (*x509.Certificate, error) {
-	block, _ := pem.Decode(data)
-	if block == nil {
-		return nil, fmt.Errorf("failed to decode PEM block")
+	certs, err := validate.ParseStrictPEMCertificates(data)
+	if err != nil {
+		return nil, err
 	}
-	return x509.ParseCertificate(block.Bytes)
+	if len(certs) != 1 {
+		return nil, fmt.Errorf("expected exactly 1 PEM certificate, got %d", len(certs))
+	}
+	return certs[0], nil
+}
+
+func domainSeparatedMessageBytes(msg proto.Message) ([]byte, error) {
+	cloned := proto.Clone(msg)
+	cm := cloned.ProtoReflect()
+	authField := cm.Descriptor().Fields().ByName("auth")
+	if authField != nil && authField.Kind() == protoreflect.MessageKind && !authField.IsList() && !authField.IsMap() {
+		if cm.Has(authField) {
+			cm.Clear(authField)
+		}
+	}
+	wire, err := proto.MarshalOptions{Deterministic: true}.Marshal(cloned)
+	if err != nil {
+		return nil, err
+	}
+	fullName := string(cm.Descriptor().FullName())
+	var buf bytes.Buffer
+	buf.Grow(len(messageAuthDomainPrefix) + len(fullName) + 1 + len(wire))
+	buf.WriteString(messageAuthDomainPrefix)
+	buf.WriteString(fullName)
+	buf.WriteByte(0)
+	buf.Write(wire)
+	return buf.Bytes(), nil
 }
 
 // SignMessage signs a deterministic protobuf serialization of msg with its
@@ -216,16 +249,7 @@ func (i *Identity) SignMessage(msg proto.Message) (signature []byte, certificate
 		return nil, nil, fmt.Errorf("cannot sign invalid or typed-nil message")
 	}
 
-	cloned := proto.Clone(msg)
-	cm := cloned.ProtoReflect()
-	authField := cm.Descriptor().Fields().ByName("auth")
-	if authField != nil && authField.Kind() == protoreflect.MessageKind && !authField.IsList() && !authField.IsMap() {
-		if cm.Has(authField) {
-			cm.Clear(authField)
-		}
-	}
-
-	data, err := proto.MarshalOptions{Deterministic: true}.Marshal(cloned)
+	data, err := domainSeparatedMessageBytes(msg)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to marshal message for signing: %w", err)
 	}
@@ -264,14 +288,7 @@ func VerifyMessage(cert *x509.Certificate, msg proto.Message, signature []byte) 
 		return fmt.Errorf("message does not have a singular message 'auth' field")
 	}
 
-	cloned := proto.Clone(msg)
-	cm := cloned.ProtoReflect()
-	clonedAuthField := cm.Descriptor().Fields().ByName("auth")
-	if clonedAuthField != nil && cm.Has(clonedAuthField) {
-		cm.Clear(clonedAuthField)
-	}
-
-	data, err := proto.MarshalOptions{Deterministic: true}.Marshal(cloned)
+	data, err := domainSeparatedMessageBytes(msg)
 	if err != nil {
 		return fmt.Errorf("failed to marshal message for verification: %w", err)
 	}
@@ -371,11 +388,14 @@ func VerifyAuthenticatedSender(msg proto.Message) (verified bool, signerAgentID 
 	}
 
 	cert, err := x509.ParseCertificate(certBytes)
-	if err != nil {
+	if err != nil || len(cert.Raw) != len(certBytes) {
 		cert, err = UnmarshalCertificate(certBytes)
 		if err != nil {
 			return false, "", nil, fmt.Errorf("failed to parse certificate: %w", err)
 		}
+	}
+	if err := validate.VerifyAgentIdentityCert(cert, time.Now()); err != nil {
+		return false, "", nil, fmt.Errorf("invalid signer certificate: %w", err)
 	}
 
 	if err := VerifyMessage(cert, msg, sigBytes); err != nil {

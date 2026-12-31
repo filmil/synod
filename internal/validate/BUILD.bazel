@@ -6,6 +6,7 @@ go_library(
     name = "validate",
     srcs = [
         "network.go",
+        "x509.go",
     ],
     importpath = "github.com/filmil/synod/internal/validate",
     visibility = ["//visibility:public"],

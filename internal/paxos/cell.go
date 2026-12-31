@@ -5,6 +5,7 @@ package paxos
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -301,6 +302,21 @@ func validateAndCanonicalizePeerMap(peers map[string]state.PeerInfo) error {
 			}
 			seenHTTP[httpKey] = id
 			info.HTTPURL = canonURL
+		}
+		if len(info.Certificate) > 0 {
+			cert, cErr := x509.ParseCertificate(info.Certificate)
+			if cErr != nil || len(cert.Raw) != len(info.Certificate) {
+				cert, cErr = identity.UnmarshalCertificate(info.Certificate)
+				if cErr != nil {
+					return fmt.Errorf("invalid certificate for peer %s: %w", id, cErr)
+				}
+			}
+			if err := validate.VerifyAgentIdentityCert(cert, time.Now()); err != nil {
+				return fmt.Errorf("invalid certificate for peer %s: %w", id, err)
+			}
+			if certID := (&identity.Identity{Certificate: cert}).AgentID(); certID != id {
+				return fmt.Errorf("certificate agent_id %q does not match peer %s", certID, id)
+			}
 		}
 		peers[id] = info
 	}
