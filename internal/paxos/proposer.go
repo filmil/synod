@@ -909,6 +909,10 @@ func (p *Proposer) sendAcceptTracked(ctx context.Context, peers []PeerClient, ke
 			if res.resp.Accepted {
 				accepts = append(accepts, res.resp)
 				if deferSelfAccept && !selfAttempted && len(accepts)+1 >= required {
+					// Give deferred local validation a fresh round budget derived
+					// from caller ctx so slow remote peers cannot starve it; this
+					// intentionally bounds worst-case sendAcceptTracked duration
+					// at 2 * maxPaxosRoundTimeout when caller ctx permits.
 					selfCtx, selfCancel := context.WithTimeout(ctx, maxPaxosRoundTimeout)
 					acceptSelf(selfCtx)
 					selfCancel()

@@ -193,9 +193,7 @@ func (a *UserAPI) acquireSingleLock(ctx context.Context, lockPath, agentID strin
 	}
 	if !resp.GetSuccess() {
 		msg := resp.GetMessage()
-		isDefiniteMismatch := strings.Contains(msg, "old value mismatch") ||
-			strings.Contains(msg, "lock check failed") ||
-			strings.Contains(msg, "write refused by lock policy")
+		isDefiniteMismatch := strings.Contains(msg, "old value mismatch") || strings.Contains(msg, "lock check failed")
 		if wasActiveOwner || isDefiniteMismatch {
 			return false, false, false, nil, fmt.Sprintf("failed to acquire lock at %s: %s", lockPath, msg), nil
 		}
