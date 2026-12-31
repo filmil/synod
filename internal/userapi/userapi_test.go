@@ -2159,3 +2159,172 @@ func TestUserAPI_ReadAuthenticatesAndIgnoresMismatchedKeyOrType(t *testing.T) {
 		t.Fatalf("expected UserAPI.Read to sign outgoing GetKVEntryRequest with agent identity %s", agentID)
 	}
 }
+
+func TestUserAPI_SingleKeyOperationsSkipUnrelatedHotKeys(t *testing.T) {
+	api, store, cleanup := setupTest(t)
+	defer cleanup()
+
+	peersRaw, _ := json.Marshal(map[string]state.PeerInfo{
+		"peer-1": {ShortName: "P1", GRPCAddr: "127.0.0.1:44001"},
+	})
+	var mu sync.Mutex
+	var getKeys []string
+	var hotFetches atomic.Int32
+	peer := &mockPeer{
+		agentID: "peer-1",
+		syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+			return &paxosv1.SyncResponse{
+				AgentId: "peer-1",
+				Keys: map[string]uint64{
+					constants.PeersKey: 1,
+					"/target/k":        1,
+					"/hot/1":           99,
+					"/hot/2":           100,
+				},
+			}, nil
+		},
+		getFn: func(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
+			mu.Lock()
+			getKeys = append(getKeys, req.Key)
+			mu.Unlock()
+			if strings.HasPrefix(req.Key, "/hot/") {
+				hotFetches.Add(1)
+			}
+			if req.Key == constants.PeersKey {
+				return &paxosv1.GetKVEntryResponse{Key: constants.PeersKey, Value: peersRaw, Type: "membership", Version: 1}, nil
+			}
+			return &paxosv1.GetKVEntryResponse{Key: req.Key, Value: []byte("v1"), Type: "data", Version: 1}, nil
+		},
+	}
+	api.cell.SetPeers([]paxos.PeerClient{peer})
+
+	if resp, err := api.Read(context.Background(), "/target/k", paxosv1.ReadQuorum_READ_QUORUM_MAJORITY); err != nil || string(resp.GetValue()) != "v1" {
+		t.Fatalf("Read(/target/k) failed: resp=%+v err=%v", resp, err)
+	}
+	if hotFetches.Load() != 0 {
+		t.Fatalf("expected Read(/target/k) to skip unrelated hot keys, got %d fetches", hotFetches.Load())
+	}
+	mu.Lock()
+	readOrder := append([]string(nil), getKeys...)
+	getKeys = nil
+	mu.Unlock()
+	if len(readOrder) == 0 || readOrder[0] != constants.PeersKey {
+		t.Fatalf("expected Read to catch up %s first, got %v", constants.PeersKey, readOrder)
+	}
+
+	casResp, err := api.CompareAndWrite(context.Background(), "/target/k", []byte("v1"), []byte("v2"), paxos.QuorumMajority)
+	if err != nil || !casResp.GetSuccess() || casResp.GetVersion() != 2 {
+		t.Fatalf("CompareAndWrite(/target/k) failed: resp=%+v err=%v", casResp, err)
+	}
+	if hotFetches.Load() != 0 {
+		t.Fatalf("expected CompareAndWrite(/target/k) to skip unrelated hot keys, got %d fetches", hotFetches.Load())
+	}
+
+	// ReadPrefix keeps full-store SyncWithPeers.
+	if _, err := api.ReadPrefix(context.Background(), "/target/"); err != nil {
+		t.Fatalf("ReadPrefix failed: %v", err)
+	}
+	if hotFetches.Load() == 0 {
+		t.Fatalf("expected ReadPrefix to perform full sync including /hot/* keys")
+	}
+	_ = store
+}
+
+func TestUserAPI_OpportunisticQuorumAllFallsBackImmediatelyOnOfflinePeer(t *testing.T) {
+	api, store, cleanup := setupTest(t)
+	defer cleanup()
+
+	agentID, _ := store.GetAgentID()
+	lockPath := "/fast/_lockable"
+	lockRaw, _ := json.Marshal(LockData{AgentID: agentID, ExpiresAt: time.Now().Add(30 * time.Second).UnixNano()})
+	if err := store.CommitKV(lockPath, lockRaw, "data", 1); err != nil {
+		t.Fatalf("CommitKV lock: %v", err)
+	}
+	healthy := &mockPeer{
+		agentID: "peer-1",
+		syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+			return &paxosv1.SyncResponse{AgentId: "peer-1"}, nil
+		},
+		kvEntries: map[string]*paxosv1.GetKVEntryResponse{
+			lockPath: {Key: lockPath, Value: lockRaw, Type: "data", Version: 1},
+		},
+	}
+	var prepMu sync.Mutex
+	preparesBySlot := make(map[string]int)
+	offline := &mockPeer{
+		agentID: "peer-2",
+		err:     errors.New("transient failure"),
+		syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+			return nil, errors.New("transient failure")
+		},
+		prepareFn: func(ctx context.Context, req *paxosv1.PrepareRequest) (*paxosv1.PromiseResponse, error) {
+			prepMu.Lock()
+			preparesBySlot[req.Key]++
+			prepMu.Unlock()
+			return nil, errors.New("transient failure")
+		},
+		acceptFn: func(ctx context.Context, req *paxosv1.AcceptRequest) (*paxosv1.AcceptedResponse, error) {
+			return nil, errors.New("transient failure")
+		},
+	}
+	_ = store.AddMember("peer-1", state.PeerInfo{ShortName: "P1", GRPCAddr: "127.0.0.1:44101"})
+	_ = store.AddMember("peer-2", state.PeerInfo{ShortName: "P2", GRPCAddr: "127.0.0.1:44102"})
+	api.cell.SetPeers([]paxos.PeerClient{healthy, offline})
+
+	start := time.Now()
+	relResp, err := api.ReleaseLock(context.Background(), &paxosv1.ReleaseLockRequest{KeyPath: lockPath})
+	elapsed := time.Since(start)
+	if err != nil || !relResp.GetSuccess() {
+		t.Fatalf("ReleaseLock with fast-failing minority failed: resp=%+v err=%v", relResp, err)
+	}
+	if elapsed >= 1200*time.Millisecond {
+		t.Fatalf("expected ReleaseLock to fall back without 1500ms QuorumAll retry spin, took %v", elapsed)
+	}
+	// Expect at most 6 Prepares on lockPath@2: 2 readLockValue ReadRepairs, 1 QuorumAll
+	// ReadRepair+ProposeSlot, and 1 QuorumMajority ReadRepair+ProposeSlot.
+	prepMu.Lock()
+	relSlotPreps := preparesBySlot[lockPath+"@2"]
+	prepMu.Unlock()
+	if relSlotPreps > 6 {
+		t.Fatalf("expected single-shot QuorumAll attempt without retry spin on %s@2, got %d prepares", lockPath, relSlotPreps)
+	}
+	if val, _, _, del, _ := store.GetKVEntry(lockPath); !del || len(val) != 0 {
+		t.Fatalf("expected %s cleared, got val=%q del=%v", lockPath, val, del)
+	}
+
+	// AcquireLock rollback also falls back immediately on fast-failing minority.
+	rbOuter := "/rb/_lockable"
+	rbInner := rbOuter + "/inner/_lockable"
+	foreignRaw, _ := json.Marshal(LockData{AgentID: "other-agent", ExpiresAt: time.Now().Add(30 * time.Second).UnixNano()})
+	if err := store.CommitKV(rbInner, foreignRaw, "data", 1); err != nil {
+		t.Fatalf("CommitKV rbInner: %v", err)
+	}
+	healthy.mu.Lock()
+	healthy.kvEntries[rbInner] = &paxosv1.GetKVEntryResponse{Key: rbInner, Value: foreignRaw, Type: "data", Version: 1}
+	healthy.mu.Unlock()
+
+	prepMu.Lock()
+	clear(preparesBySlot)
+	prepMu.Unlock()
+	rbStart := time.Now()
+	acqResp, err := api.AcquireLock(context.Background(), &paxosv1.AcquireLockRequest{
+		KeyPath:    rbInner + "/leaf",
+		DurationMs: 15_000,
+	})
+	rbElapsed := time.Since(rbStart)
+	if err != nil || acqResp.GetSuccess() {
+		t.Fatalf("expected nested AcquireLock to fail on contended inner lock, got resp=%+v err=%v", acqResp, err)
+	}
+	if rbElapsed >= 1400*time.Millisecond {
+		t.Fatalf("expected AcquireLock rollback to fall back without 1500ms QuorumAll spin, took %v", rbElapsed)
+	}
+	prepMu.Lock()
+	rbSlotPreps := preparesBySlot[rbOuter+"@2"]
+	prepMu.Unlock()
+	if rbSlotPreps > 6 {
+		t.Fatalf("expected single-shot QuorumAll rollback without retry spin on %s@2, got %d prepares", rbOuter, rbSlotPreps)
+	}
+	if val, _, _, _, _ := store.GetKVEntry(rbOuter); len(val) != 0 {
+		t.Fatalf("expected rolled-back outer lock %s cleared, got %q", rbOuter, val)
+	}
+}

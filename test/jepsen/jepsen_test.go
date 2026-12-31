@@ -4520,3 +4520,157 @@ func TestJepsen_GetKVEntryBindingTypeIsolationAndPeersMapSybilDefense(t *testing
 		t.Fatalf("linearizability violation in workload 31:\n%s", witness)
 	}
 }
+
+// TestJepsen_ConcurrentHotRegisterLockReleaseAndCellTeardownClean (Workload 32)
+// validates targeted single-key sync under unrelated hot-key churn, immediate
+// QuorumAll -> QuorumMajority fallback on fast-failing (ModeCutRST) and stalled
+// (ModeBlackhole) minority peers, RestartNode closing the old Cell cleanly, and
+// 5-node convergence on final state.
+func TestJepsen_ConcurrentHotRegisterLockReleaseAndCellTeardownClean(t *testing.T) {
+	c := NewJepsenCluster(t, ClusterOptions{
+		NumNodes:     5,
+		EnableMTLS:   true,
+		SyncInterval: 0,
+		PingInterval: 0,
+	})
+
+	churnCtx, stopChurn := context.WithCancel(context.Background())
+	var churnWG sync.WaitGroup
+	defer func() {
+		stopChurn()
+		churnWG.Wait()
+	}()
+	for w := 0; w < 2; w++ {
+		churnWG.Add(1)
+		go func(wid int) {
+			defer churnWG.Done()
+			var prev [5]string
+			for seq := 1; churnCtx.Err() == nil; seq++ {
+				slot := seq % 5
+				key := fmt.Sprintf("/jepsen/w32/hot/%d-%d", wid, slot)
+				val := fmt.Sprintf("v-%d", seq)
+				ctx, cancel := context.WithTimeout(churnCtx, 3*time.Second)
+				resp, err := c.UserClient[wid].CompareAndWrite(ctx, &paxosv1.CompareAndWriteRequest{
+					Key:      key,
+					OldValue: []byte(prev[slot]),
+					NewValue: []byte(val),
+					Quorum:   paxosv1.WriteQuorum_WRITE_QUORUM_MAJORITY,
+				})
+				cancel()
+				if err == nil && resp.GetSuccess() {
+					prev[slot] = val
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+		}(w)
+	}
+
+	// Let hot-key churn populate multiple unrelated versions across the cell.
+	time.Sleep(250 * time.Millisecond)
+
+	lockPath := "/jepsen/w32/_lockable/sub/_lockable"
+	acqCtx, acqCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	acqResp, err := c.UserClient[0].AcquireLock(acqCtx, &paxosv1.AcquireLockRequest{
+		KeyPath:    lockPath,
+		DurationMs: 20_000,
+	})
+	acqCancel()
+	if err != nil || !acqResp.GetSuccess() {
+		t.Fatalf("AcquireLock failed: resp=%+v err=%v", acqResp, err)
+	}
+
+	// Fast-failing minority (two ModeCutRST isolated peers): ReleaseLock must fall
+	// back without spinning on QuorumAll retries.
+	c.Mesh.Isolate(3, ModeCutRST)
+	c.Mesh.Isolate(4, ModeCutRST)
+	relStart := time.Now()
+	relCtx, relCancel := context.WithTimeout(context.Background(), 12*time.Second)
+	relResp, err := c.UserClient[0].ReleaseLock(relCtx, &paxosv1.ReleaseLockRequest{KeyPath: lockPath})
+	relElapsed := time.Since(relStart)
+	relCancel()
+	if err != nil || !relResp.GetSuccess() {
+		t.Fatalf("ReleaseLock under ModeCutRST minority failed: resp=%+v err=%v (took %v)", relResp, err, relElapsed)
+	}
+	if relElapsed >= 10*time.Second {
+		t.Fatalf("expected fast ReleaseLock fallback under ModeCutRST minority, took %v", relElapsed)
+	}
+	for _, lp := range []string{"/jepsen/w32/_lockable", lockPath} {
+		rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		rResp, rErr := c.UserClient[0].Read(rCtx, &paxosv1.ReadRequest{
+			Key: lp, Quorum: paxosv1.ReadQuorum_READ_QUORUM_MAJORITY,
+		})
+		rCancel()
+		if rErr != nil || len(rResp.GetValue()) != 0 {
+			t.Fatalf("expected lock %s empty on majority after ModeCutRST release, got val=%q err=%v", lp, rResp.GetValue(), rErr)
+		}
+	}
+
+	// Re-acquire and test mixed ModeCutRST + ModeBlackhole minority peers.
+	c.Mesh.HealAll()
+	acq2Ctx, acq2Cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	acq2Resp, err := c.UserClient[0].AcquireLock(acq2Ctx, &paxosv1.AcquireLockRequest{
+		KeyPath:    lockPath,
+		DurationMs: 20_000,
+	})
+	acq2Cancel()
+	if err != nil || !acq2Resp.GetSuccess() {
+		t.Fatalf("second AcquireLock failed: resp=%+v err=%v", acq2Resp, err)
+	}
+	c.Mesh.Isolate(3, ModeBlackhole)
+	c.Mesh.Isolate(4, ModeCutRST)
+	rel2Start := time.Now()
+	rel2Ctx, rel2Cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	rel2Resp, err := c.UserClient[0].ReleaseLock(rel2Ctx, &paxosv1.ReleaseLockRequest{KeyPath: lockPath})
+	rel2Elapsed := time.Since(rel2Start)
+	rel2Cancel()
+	if err != nil || !rel2Resp.GetSuccess() {
+		t.Fatalf("ReleaseLock under mixed minority fault failed: resp=%+v err=%v (took %v)", rel2Resp, err, rel2Elapsed)
+	}
+	for _, lp := range []string{"/jepsen/w32/_lockable", lockPath} {
+		rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		rResp, rErr := c.UserClient[0].Read(rCtx, &paxosv1.ReadRequest{
+			Key: lp, Quorum: paxosv1.ReadQuorum_READ_QUORUM_MAJORITY,
+		})
+		rCancel()
+		if rErr != nil || len(rResp.GetValue()) != 0 {
+			t.Fatalf("expected lock %s empty on majority after mixed release, got val=%q err=%v", lp, rResp.GetValue(), rErr)
+		}
+	}
+
+	stopChurn()
+	churnWG.Wait()
+	c.Mesh.HealAll()
+
+	oldNode1 := c.Nodes[1]
+	c.RestartNode(1)
+	if _, _, _, snapErr := oldNode1.Cell.ActivePeersSnapshot(context.Background()); snapErr == nil || !strings.Contains(snapErr.Error(), "closed") {
+		t.Fatalf("expected RestartNode(1) to close old Cell, got err=%v", snapErr)
+	}
+
+	finalCtx, finalCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer finalCancel()
+	wResp, err := c.UserClient[0].CompareAndWrite(finalCtx, &paxosv1.CompareAndWriteRequest{
+		Key:      "/jepsen/w32/final",
+		NewValue: []byte("converged"),
+		Quorum:   paxosv1.WriteQuorum_WRITE_QUORUM_MAJORITY,
+	})
+	if err != nil || !wResp.GetSuccess() {
+		t.Fatalf("final write failed: resp=%+v err=%v", wResp, err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for i, n := range c.Nodes {
+		for {
+			sCtx, sCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			sErr := n.Cell.SyncKeyQuorum(sCtx, "/jepsen/w32/final", paxos.QuorumMajority)
+			sCancel()
+			val, _, _, _, _ := n.Store.GetKVEntry("/jepsen/w32/final")
+			if sErr == nil && string(val) == "converged" {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("node %d failed to converge on /jepsen/w32/final: val=%q err=%v", i, val, sErr)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+}

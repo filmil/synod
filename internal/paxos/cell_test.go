@@ -3141,3 +3141,86 @@ func TestCell_CloseAndPostCloseInvariants(t *testing.T) {
 		}
 	}
 }
+
+func TestCell_SyncKeysQuorum_ValidationDedupOrderingAndIsolation(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	cell := NewCell("self", store, nil, NewAcceptor("self", nil, store), nil, "127.0.0.1:43000", "")
+	peersRaw, _ := json.Marshal(map[string]state.PeerInfo{
+		"self":   {ShortName: "self", GRPCAddr: "127.0.0.1:43000"},
+		"peer-1": {ShortName: "p1", GRPCAddr: "127.0.0.1:43001"},
+	})
+
+	var syncCalls atomic.Int32
+	var mu sync.Mutex
+	var fetchedOrder []string
+	peer := &syncHookPeer{
+		mockPeer: mockPeer{agentID: "peer-1"},
+		syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+			syncCalls.Add(1)
+			return &paxosv1.SyncResponse{
+				AgentId: "peer-1",
+				Keys: map[string]uint64{
+					constants.PeersKey: 1,
+					"/target/k":        1,
+					"/hot/unrelated":   50,
+				},
+			}, nil
+		},
+		getFn: func(ctx context.Context, req *paxosv1.GetKVEntryRequest) (*paxosv1.GetKVEntryResponse, error) {
+			mu.Lock()
+			fetchedOrder = append(fetchedOrder, req.Key)
+			mu.Unlock()
+			if req.Key == constants.PeersKey {
+				return &paxosv1.GetKVEntryResponse{Key: constants.PeersKey, Value: peersRaw, Type: "membership", Version: 1}, nil
+			}
+			return &paxosv1.GetKVEntryResponse{Key: req.Key, Value: []byte("v1"), Type: "data", Version: 1}, nil
+		},
+	}
+	cell.SetPeers([]PeerClient{peer})
+
+	// Empty keys and invalid second key must fail permanently before any Sync RPC.
+	if err := cell.SyncKeysQuorum(context.Background(), QuorumMajority); err == nil || !backoff.IsPermanent(err) {
+		t.Fatalf("expected permanent error for empty keys, got %v", err)
+	}
+	if err := cell.SyncKeysQuorum(context.Background(), QuorumMajority, constants.PeersKey, "relative"); err == nil || !backoff.IsPermanent(err) {
+		t.Fatalf("expected permanent error for invalid second key, got %v", err)
+	}
+	if got := syncCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 Sync RPCs on validation failure, got %d", got)
+	}
+
+	// Dedup preserves caller order (PeersKey before /target/k) and skips unrelated hot keys.
+	if err := cell.SyncKeysQuorum(context.Background(), QuorumMajority, constants.PeersKey, "/target/k", constants.PeersKey, "/target/k"); err != nil {
+		t.Fatalf("SyncKeysQuorum failed: %v", err)
+	}
+	mu.Lock()
+	order := append([]string(nil), fetchedOrder...)
+	fetchedOrder = nil
+	mu.Unlock()
+	if len(order) != 2 || order[0] != constants.PeersKey || order[1] != "/target/k" {
+		t.Fatalf("expected ordered dedup fetch [%s /target/k], got %v", constants.PeersKey, order)
+	}
+
+	// Full-store SyncQuorum also catches up PeersKey before remaining keys.
+	store2, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore2: %v", err)
+	}
+	defer store2.Close()
+	cell2 := NewCell("self", store2, nil, NewAcceptor("self", nil, store2), nil, "127.0.0.1:43010", "")
+	cell2.SetPeers([]PeerClient{peer})
+	if err := cell2.SyncQuorum(context.Background(), QuorumMajority); err != nil {
+		t.Fatalf("SyncQuorum failed: %v", err)
+	}
+	mu.Lock()
+	fullOrder := append([]string(nil), fetchedOrder...)
+	mu.Unlock()
+	if len(fullOrder) != 3 || fullOrder[0] != constants.PeersKey {
+		t.Fatalf("expected full SyncQuorum to fetch %s first across 3 keys, got %v", constants.PeersKey, fullOrder)
+	}
+}
