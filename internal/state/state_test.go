@@ -1036,6 +1036,43 @@ func TestParsePeersMapAndStoreValidation(t *testing.T) {
 	if pID, aID, aVal, gErr := s.GetAcceptorState(constants.PeersKey + "@99"); gErr != nil || pID != nil || aID != nil || len(aVal) != 0 {
 		t.Fatalf("invalid CommitKVAndSeedAcceptor mutated acceptor_state: p=%+v a=%+v v=%q err=%v", pID, aID, aVal, gErr)
 	}
+	// P2b: advancing kv_store to v3 never overwrites higher promised/accepted ballot 5/p1.
+	if err := s.SetAcceptedValue("/p2b/k@3", &paxosv1.ProposalID{Number: 5, AgentId: "p1"}, []byte("real-5")); err != nil {
+		t.Fatalf("SetAcceptedValue: %v", err)
+	}
+	if committed, err := s.CommitKVAndSeedAcceptor("/p2b/k", []byte("v3"), "data", 3, "/p2b/k@3", &paxosv1.ProposalID{Number: 0, AgentId: "p2"}, []byte("seed-0")); err != nil || !committed {
+		t.Fatalf("CommitKVAndSeedAcceptor(p2b advance) = (%v, %v), want (true, nil)", committed, err)
+	}
+	if _, aID, aVal, gErr := s.GetAcceptorState("/p2b/k@3"); gErr != nil || aID == nil || aID.Number != 5 || aID.AgentId != "p1" || string(aVal) != "real-5" {
+		t.Fatalf("expected higher ballot 5/p1 preserved, got aID=%+v val=%q err=%v", aID, aVal, gErr)
+	}
+	// Equal promised ballot with no accepted ballot allows seeding.
+	if err := s.SetPromisedID("/p2b-eq/k@1", &paxosv1.ProposalID{Number: 5, AgentId: "p1"}); err != nil {
+		t.Fatalf("SetPromisedID: %v", err)
+	}
+	if committed, err := s.CommitKVAndSeedAcceptor("/p2b-eq/k", []byte("v1"), "data", 1, "/p2b-eq/k@1", &paxosv1.ProposalID{Number: 5, AgentId: "p1"}, []byte("eq-seed")); err != nil || !committed {
+		t.Fatalf("CommitKVAndSeedAcceptor(equal promise) = (%v, %v), want (true, nil)", committed, err)
+	}
+	if _, aID, aVal, gErr := s.GetAcceptorState("/p2b-eq/k@1"); gErr != nil || aID == nil || aID.Number != 5 || string(aVal) != "eq-seed" {
+		t.Fatalf("expected equal promised ballot seeded, got aID=%+v val=%q err=%v", aID, aVal, gErr)
+	}
+	// Slot key binding and slotID validation errors.
+	badSeeds := []struct {
+		name    string
+		slotKey string
+		slotID  *paxosv1.ProposalID
+	}{
+		{"mismatched_slot_key", "/other@1", &paxosv1.ProposalID{Number: 0, AgentId: "p1"}},
+		{"invalid_slot_key", "relative@1", &paxosv1.ProposalID{Number: 0, AgentId: "p1"}},
+		{"nil_slot_id", "/badseed/k@1", nil},
+		{"overflow_slot_id", "/badseed/k@1", &paxosv1.ProposalID{Number: uint64(math.MaxInt64) + 1, AgentId: "p1"}},
+		{"bad_slot_agent_id", "/badseed/k@1", &paxosv1.ProposalID{Number: 0, AgentId: "-bad"}},
+	}
+	for _, tc := range badSeeds {
+		if committed, err := s.CommitKVAndSeedAcceptor("/badseed/k", []byte("v"), "data", 1, tc.slotKey, tc.slotID, []byte("s")); err == nil || committed {
+			t.Errorf("CommitKVAndSeedAcceptor(%s) = (%v, %v), want error", tc.name, committed, err)
+		}
+	}
 
 	// CommitKV enforces version >= 1 and strict valType binding.
 	badCommits := []struct {

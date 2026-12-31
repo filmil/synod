@@ -1667,7 +1667,7 @@ func TestPaxosClient_GetKVEntryBindsKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("identity.Generate: %v", err)
 	}
-	var customFn func(req *paxosv1.GetKVEntryRequest) *paxosv1.GetKVEntryResponse
+	var customFn atomic.Pointer[func(req *paxosv1.GetKVEntryRequest) *paxosv1.GetKVEntryResponse]
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
@@ -1677,8 +1677,8 @@ func TestPaxosClient_GetKVEntryBindsKey(t *testing.T) {
 	paxosv1.RegisterPaxosServiceServer(gs, &spoofKeyKVServer{
 		ident: srvIdent,
 		fn: func(req *paxosv1.GetKVEntryRequest) *paxosv1.GetKVEntryResponse {
-			if customFn != nil {
-				return customFn(req)
+			if fn := customFn.Load(); fn != nil {
+				return (*fn)(req)
 			}
 			return &paxosv1.GetKVEntryResponse{Key: "/public/k", Value: []byte("spoofed"), Type: "data", Version: 1}
 		},
@@ -1706,15 +1706,17 @@ func TestPaxosClient_GetKVEntryBindsKey(t *testing.T) {
 	}
 
 	// Version-0 (not-found) responses must also echo req.Key.
-	customFn = func(req *paxosv1.GetKVEntryRequest) *paxosv1.GetKVEntryResponse {
+	matchV0 := func(req *paxosv1.GetKVEntryRequest) *paxosv1.GetKVEntryResponse {
 		return &paxosv1.GetKVEntryResponse{Key: req.Key, Version: 0}
 	}
+	customFn.Store(&matchV0)
 	if resp, err := cli.GetKVEntry(context.Background(), &paxosv1.GetKVEntryRequest{Key: "/absent/k"}); err != nil || resp.GetKey() != "/absent/k" || resp.GetVersion() != 0 {
 		t.Fatalf("expected matching version-0 response to succeed, got (%+v, %v)", resp, err)
 	}
-	customFn = func(req *paxosv1.GetKVEntryRequest) *paxosv1.GetKVEntryResponse {
+	emptyKeyV0 := func(req *paxosv1.GetKVEntryRequest) *paxosv1.GetKVEntryResponse {
 		return &paxosv1.GetKVEntryResponse{Key: "", Version: 0}
 	}
+	customFn.Store(&emptyKeyV0)
 	if _, err := cli.GetKVEntry(context.Background(), &paxosv1.GetKVEntryRequest{Key: "/absent/k"}); status.Code(err) != codes.Unauthenticated {
 		t.Fatalf("expected Unauthenticated for version-0 response with empty key, got %v", err)
 	}
