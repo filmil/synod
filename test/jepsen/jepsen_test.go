@@ -4123,10 +4123,18 @@ func TestJepsen_DynamicEndpointRotationReconnectionAndNoFalseEviction(t *testing
 	}
 
 	// Rotate live Node 2 to a brand-new TCP listener port (old port is closed).
+	// Reserve the replacement port while oldAddr2 is still bound so the OS
+	// cannot immediately reassign oldAddr2 after close.
 	oldAddr2 := nodes[2].addr
 	dir2 := nodes[2].dir
+	reserveLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve replacement port: %v", err)
+	}
+	reserveAddr := reserveLis.Addr().String()
 	stop(nodes[2])
-	nodes[2] = boot(2, dir2, "127.0.0.1:0")
+	_ = reserveLis.Close()
+	nodes[2] = boot(2, dir2, reserveAddr)
 	newAddr2 := nodes[2].addr
 	if newAddr2 == oldAddr2 {
 		t.Fatalf("expected rotated Node 2 address to differ from %s", oldAddr2)
