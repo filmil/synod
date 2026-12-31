@@ -46,6 +46,25 @@ func TestListenWithRetry_Occupied(t *testing.T) {
 	if newAddr == occupiedAddr {
 		t.Errorf("ListenWithRetry returned the same occupied address: %v", newAddr)
 	}
+	newHost, _, err := net.SplitHostPort(newAddr)
+	if err != nil || newHost != "127.0.0.1" {
+		t.Errorf("ListenWithRetry(%q) widened host to %q (err=%v)", occupiedAddr, newAddr, err)
+	}
+}
+
+func TestListenWithRetry_RejectsInvalidAddressesImmediately(t *testing.T) {
+	bad := []string{"", ":50051", "0.0.0.0:50051", "[::]:50051", "[::ffff:0.0.0.0]:50051", "127.0.0.1:080", "127.0.0.1:+80"}
+	for _, addr := range bad {
+		start := time.Now()
+		lis, err := ListenWithRetry(addr)
+		if err == nil {
+			lis.Close()
+			t.Errorf("ListenWithRetry(%q) succeeded, want error", addr)
+		}
+		if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+			t.Errorf("ListenWithRetry(%q) retried instead of failing immediately: %v", addr, elapsed)
+		}
+	}
 }
 
 func TestListenWithRetry_Exhaustion(t *testing.T) {

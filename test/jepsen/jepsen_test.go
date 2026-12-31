@@ -14,6 +14,8 @@ import (
 	"math/big"
 	mrand "math/rand"
 	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -3329,4 +3331,147 @@ func TestJepsen_ZombieExpiredLockHolderFencedFromProtectedKey(t *testing.T) {
 				"holder1-committed", string(rResp.GetValue()), rResp.GetVersion(), rErr)
 		}
 	})
+}
+
+// TestJepsen_EndpointPoisoningLoopbackAliasingAndCLIValidation verifies that
+// invalid/aliased peer endpoints are rejected across Ping/Sync/JoinCluster,
+// ListenWithRetry preserves requested loopback interfaces, cross-origin HTTP
+// mutations are refused, and cmd/agent exits with code 2 before side effects.
+func TestJepsen_EndpointPoisoningLoopbackAliasingAndCLIValidation(t *testing.T) {
+	c := NewJepsenCluster(t, ClusterOptions{
+		NumNodes:     3,
+		EnableMTLS:   false,
+		SyncInterval: 0,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	pCli, err := server.NewPaxosClient(c.Nodes[0].ID, c.Nodes[0].RealGRPCAddr)
+	if err != nil {
+		t.Fatalf("NewPaxosClient: %v", err)
+	}
+	defer pCli.Close()
+
+	origMembers, err := c.Nodes[0].Store.GetMembers()
+	if err != nil {
+		t.Fatalf("GetMembers: %v", err)
+	}
+	origNode1 := origMembers[c.Nodes[1].ID]
+
+	for _, tc := range []struct {
+		name, hostPort, httpURL string
+	}{
+		{"empty hostPort", "", origNode1.HTTPURL},
+		{"mapped unspecified", "[::ffff:0.0.0.0]:5000", origNode1.HTTPURL},
+		{"mapped multicast", "[::ffff:224.0.0.1]:5000", origNode1.HTTPURL},
+		{"mapped broadcast", "[::ffff:255.255.255.255]:5000", origNode1.HTTPURL},
+		{"javascript httpUrl", origNode1.GRPCAddr, "javascript:alert(1)"},
+		{"userinfo httpUrl", origNode1.GRPCAddr, "http://user:pass@127.0.0.1:18081"},
+	} {
+		pingReq := &paxosv1.PingRequest{
+			AgentId:  c.Nodes[1].ID,
+			Nonce:    "bad-ep",
+			HostPort: tc.hostPort,
+			HttpUrl:  tc.httpURL,
+		}
+		c.Nodes[1].Ident.Authenticate(pingReq)
+		if _, err := pCli.Ping(ctx, pingReq); err != nil {
+			t.Fatalf("Ping(%s) unexpected RPC error: %v", tc.name, err)
+		}
+		syncReq := &paxosv1.SyncRequest{
+			AgentId:  c.Nodes[1].ID,
+			HostPort: tc.hostPort,
+			HttpUrl:  tc.httpURL,
+		}
+		c.Nodes[1].Ident.Authenticate(syncReq)
+		if _, err := pCli.Sync(ctx, syncReq); err != nil {
+			t.Fatalf("Sync(%s) unexpected RPC error: %v", tc.name, err)
+		}
+		after, err := c.Nodes[0].Store.GetMembers()
+		if err != nil {
+			t.Fatalf("GetMembers after %s: %v", tc.name, err)
+		}
+		if got := after[c.Nodes[1].ID]; got.GRPCAddr != origNode1.GRPCAddr || got.HTTPURL != origNode1.HTTPURL {
+			t.Fatalf("endpoint poisoned by %s: got (%q, %q), want (%q, %q)",
+				tc.name, got.GRPCAddr, got.HTTPURL, origNode1.GRPCAddr, origNode1.HTTPURL)
+		}
+	}
+
+	// JoinCluster rejects dual-stack loopback aliases and invalid addresses.
+	_, port0, _ := net.SplitHostPort(c.Nodes[0].RealGRPCAddr)
+	aliasIdent, err := identity.Generate("alias-node")
+	if err != nil {
+		t.Fatalf("identity.Generate: %v", err)
+	}
+	for _, badAddr := range []string{"[::ffff:127.0.0.1]:" + port0, "localhost:" + port0, "0.0.0.0:5000", "127.0.0.1:080"} {
+		req := &paxosv1.JoinClusterRequest{
+			AgentId:   aliasIdent.AgentID(),
+			HostPort:  badAddr,
+			ShortName: "alias-node",
+			HttpUrl:   "http://127.0.0.1:19090",
+		}
+		aliasIdent.Authenticate(req)
+		resp, err := pCli.JoinCluster(ctx, req)
+		if err != nil {
+			t.Fatalf("JoinCluster(%q) unexpected RPC error: %v", badAddr, err)
+		}
+		if resp.GetSuccess() {
+			t.Fatalf("JoinCluster(%q) unexpectedly succeeded", badAddr)
+		}
+	}
+
+	// ListenWithRetry keeps loopback binding when requested port is busy.
+	occ, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen occupied: %v", err)
+	}
+	defer occ.Close()
+	rebound, err := server.ListenWithRetry(occ.Addr().String())
+	if err != nil {
+		t.Fatalf("ListenWithRetry: %v", err)
+	}
+	defer rebound.Close()
+	if host, _, _ := net.SplitHostPort(rebound.Addr().String()); host != "127.0.0.1" {
+		t.Fatalf("ListenWithRetry(%q) widened host to %q", occ.Addr().String(), rebound.Addr().String())
+	}
+
+	// Cross-origin dashboard POST is rejected with 403 without mutating KV state.
+	hLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen http: %v", err)
+	}
+	defer hLis.Close()
+	hSrv := server.NewHTTPServer(hLis.Addr().String(), c.Nodes[0].Store, c.Nodes[0].Cell)
+	go hSrv.Run(hLis)
+	form := url.Values{"key": {"/jepsen/csrf"}, "value": {"blocked"}}
+	req, _ := http.NewRequest(http.MethodPost, "http://"+hLis.Addr().String()+"/api/command", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", "https://evil.example")
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("http POST: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-origin POST status = %d, want 403", resp.StatusCode)
+	}
+	if val, _, ver, _, _ := c.Nodes[0].Store.GetKVEntry("/jepsen/csrf"); ver != 0 || len(val) != 0 {
+		t.Fatalf("cross-origin POST mutated /jepsen/csrf: val=%q ver=%d", string(val), ver)
+	}
+
+	// cmd/agent fails upfront with exit code 2 without creating state_dir.
+	agentBin := resolveAgentBinary(t)
+	badState := filepath.Join(t.TempDir(), "must-not-exist")
+	cmdCtx, cmdCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cmdCancel()
+	cmd := exec.CommandContext(cmdCtx, agentBin, "--state_dir="+badState, "--peer=not-a-peer", "--ping_interval=0s")
+	cmdOut, cmdErr := cmd.CombinedOutput()
+	ee, ok := cmdErr.(*exec.ExitError)
+	if !ok || ee.ExitCode() != 2 {
+		t.Fatalf("invalid CLI flags err=%v (out=%s), want exit code 2", cmdErr, string(cmdOut))
+	}
+	if _, statErr := os.Stat(badState); !os.IsNotExist(statErr) {
+		t.Fatalf("expected %s not to be created on invalid CLI flags (statErr=%v)", badState, statErr)
+	}
 }

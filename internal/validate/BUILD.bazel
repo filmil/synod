@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-load("@rules_go//go:def.bzl", "go_library")
+load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "validate",
@@ -9,4 +9,12 @@ go_library(
     ],
     importpath = "github.com/filmil/synod/internal/validate",
     visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "validate_test",
+    srcs = [
+        "network_test.go",
+    ],
+    embed = [":validate"],
 )
