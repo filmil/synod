@@ -3698,3 +3698,179 @@ func TestJepsen_FilesystemSymlinkAndPermissionHardening(t *testing.T) {
 		t.Fatalf("cmd/agent created state dir despite invalid --trusted_certs_dir")
 	}
 }
+
+// TestJepsen_StrictJSONLockTimestampBoundsAndSafeTextInvariants verifies end to
+// end on a 3-node cluster that AcquireLock validates before consensus writes,
+// rejects unbounded durations, fails closed on corrupt/unknown-field/trailing
+// LockData without clobbering it, and that CompareAndWrite and JoinCluster
+// enforce strict UTF-8/text/key allowlists (including '@' exclusion and 1024-byte
+// valid keys).
+func TestJepsen_StrictJSONLockTimestampBoundsAndSafeTextInvariants(t *testing.T) {
+	c := NewJepsenCluster(t, ClusterOptions{
+		NumNodes:     3,
+		EnableMTLS:   false,
+		SyncInterval: 0,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// 1. Pre-side-effect validation: traversal/relative keys leave _lockable untouched.
+	for _, badKey := range []string{"/jepsen/pre/_lockable/../escape", "relative"} {
+		resp, err := c.UserClient[0].AcquireLock(ctx, &paxosv1.AcquireLockRequest{
+			KeyPath:    badKey,
+			DurationMs: 10_000,
+		})
+		if err != nil || resp.GetSuccess() {
+			t.Fatalf("AcquireLock(%q) = (%+v, %v), want Success=false", badKey, resp, err)
+		}
+	}
+	for i := range c.Nodes {
+		if val, _, ver, _, _ := c.Nodes[i].Store.GetKVEntry("/jepsen/pre/_lockable"); ver != 0 || len(val) != 0 {
+			t.Fatalf("node %d mutated /jepsen/pre/_lockable before rejecting bad path: ver=%d val=%q", i, ver, val)
+		}
+	}
+
+	// 2. Unbounded or non-positive lock durations rejected; valid lock lifecycle works.
+	for _, badDur := range []int64{0, -100, 100_000_000_000} {
+		if resp, err := c.UserClient[0].AcquireLock(ctx, &paxosv1.AcquireLockRequest{
+			KeyPath:    "/jepsen/dur/_lockable/item",
+			DurationMs: badDur,
+		}); err != nil || resp.GetSuccess() {
+			t.Fatalf("AcquireLock(dur=%d) = (%+v, %v), want Success=false", badDur, resp, err)
+		}
+	}
+	if acq, err := c.UserClient[0].AcquireLock(ctx, &paxosv1.AcquireLockRequest{
+		KeyPath:    "/jepsen/dur/_lockable/item",
+		DurationMs: 15_000,
+	}); err != nil || !acq.GetSuccess() {
+		t.Fatalf("valid AcquireLock failed: (%+v, %v)", acq, err)
+	}
+	if ren, err := c.UserClient[0].RenewLock(ctx, &paxosv1.RenewLockRequest{
+		KeyPath:    "/jepsen/dur/_lockable/item",
+		DurationMs: 100_000_000_000,
+	}); err != nil || ren.GetSuccess() {
+		t.Fatalf("RenewLock(multi-year) = (%+v, %v), want Success=false", ren, err)
+	}
+	if ren, err := c.UserClient[0].RenewLock(ctx, &paxosv1.RenewLockRequest{
+		KeyPath:    "/jepsen/dur/_lockable/item",
+		DurationMs: 20_000,
+	}); err != nil || !ren.GetSuccess() {
+		t.Fatalf("valid RenewLock failed: (%+v, %v)", ren, err)
+	}
+	if w, err := c.UserClient[0].CompareAndWrite(ctx, &paxosv1.CompareAndWriteRequest{
+		Key:      "/jepsen/dur/_lockable/item",
+		NewValue: []byte("protected"),
+	}); err != nil || !w.GetSuccess() {
+		t.Fatalf("guarded CompareAndWrite failed: (%+v, %v)", w, err)
+	}
+	if rel, err := c.UserClient[0].ReleaseLock(ctx, &paxosv1.ReleaseLockRequest{
+		KeyPath: "/jepsen/dur/_lockable/item",
+	}); err != nil || !rel.GetSuccess() {
+		t.Fatalf("valid ReleaseLock failed: (%+v, %v)", rel, err)
+	}
+
+	// 3. Corrupt/unknown-field/trailing-token/far-future LockData fails closed without clobbering.
+	goodExp := time.Now().Add(time.Minute).UnixNano()
+	farExp := time.Now().Add(48 * time.Hour).UnixNano()
+	corruptPayloads := []struct {
+		name string
+		raw  string
+	}{
+		{"unknown_field", fmt.Sprintf(`{"agent_id":%q,"expires_at":%d,"extra":true}`, c.Nodes[1].ID, goodExp)},
+		{"trailing_token", fmt.Sprintf(`{"agent_id":%q,"expires_at":%d}{}`, c.Nodes[1].ID, goodExp)},
+		{"far_future", fmt.Sprintf(`{"agent_id":%q,"expires_at":%d}`, c.Nodes[1].ID, farExp)},
+	}
+	for _, tc := range corruptPayloads {
+		lockPath := "/jepsen/corrupt/" + tc.name + "/_lockable"
+		for i := range c.Nodes {
+			if err := c.Nodes[i].Store.CommitKV(lockPath, []byte(tc.raw), "data", 1); err != nil {
+				t.Fatalf("node %d CommitKV(%s): %v", i, lockPath, err)
+			}
+		}
+		if acq, err := c.UserClient[0].AcquireLock(ctx, &paxosv1.AcquireLockRequest{
+			KeyPath: lockPath + "/x", DurationMs: 5_000,
+		}); err != nil || acq.GetSuccess() {
+			t.Fatalf("AcquireLock clobbered %s: (%+v, %v)", tc.name, acq, err)
+		}
+		if rel, err := c.UserClient[0].ReleaseLock(ctx, &paxosv1.ReleaseLockRequest{
+			KeyPath: lockPath + "/x",
+		}); err != nil || rel.GetSuccess() {
+			t.Fatalf("ReleaseLock clobbered %s: (%+v, %v)", tc.name, rel, err)
+		}
+		if ren, err := c.UserClient[0].RenewLock(ctx, &paxosv1.RenewLockRequest{
+			KeyPath: lockPath + "/x", DurationMs: 5_000,
+		}); err != nil || ren.GetSuccess() {
+			t.Fatalf("RenewLock accepted %s: (%+v, %v)", tc.name, ren, err)
+		}
+		if w, err := c.UserClient[0].CompareAndWrite(ctx, &paxosv1.CompareAndWriteRequest{
+			Key: lockPath + "/x", NewValue: []byte("bypass"),
+		}); err != nil || w.GetSuccess() {
+			t.Fatalf("guarded CompareAndWrite bypassed %s: (%+v, %v)", tc.name, w, err)
+		}
+		if got, _, ver, _, _ := c.Nodes[0].Store.GetKVEntry(lockPath); ver != 1 || string(got) != tc.raw {
+			t.Fatalf("corrupt lock %s mutated on node 0: ver=%d val=%q", tc.name, ver, got)
+		}
+	}
+
+	// 4. Safe key/name allowlists reject unsafe strings while accepting valid 1024-byte keys.
+	badKeys := []string{
+		"/bad/\x1b[31mred",
+		"/bad/\abell",
+		"/bad/\u0085c1",
+		"/bad/\u202ebidi",
+		"/bad/\u00a0nbsp",
+		"/bad/-flag",
+		"/bad/dot.",
+		"/bad/a..b",
+		"/_internal/peers@evil",
+	}
+	for _, k := range badKeys {
+		if w, err := c.UserClient[0].CompareAndWrite(ctx, &paxosv1.CompareAndWriteRequest{
+			Key: k, NewValue: []byte("v"),
+		}); err != nil || w.GetSuccess() {
+			t.Fatalf("CompareAndWrite(%q) = (%+v, %v), want Success=false", k, w, err)
+		}
+	}
+	// Invalid UTF-8 is rejected both by protobuf marshaling over gRPC and directly by Store.CommitKV.
+	if w, err := c.UserClient[0].CompareAndWrite(ctx, &paxosv1.CompareAndWriteRequest{
+		Key: "/bad/\xffutf8", NewValue: []byte("v"),
+	}); err == nil && w.GetSuccess() {
+		t.Fatalf("CompareAndWrite(invalid UTF-8) unexpectedly succeeded: %+v", w)
+	}
+	if err := c.Nodes[0].Store.CommitKV("/bad/\xffutf8", []byte("v"), "data", 1); err == nil {
+		t.Fatalf("Store.CommitKV(invalid UTF-8) unexpectedly succeeded")
+	}
+
+	maxKey := "/" + strings.Repeat("k", 1023)
+	if w, err := c.UserClient[0].CompareAndWrite(ctx, &paxosv1.CompareAndWriteRequest{
+		Key: maxKey, NewValue: []byte("max-ok"),
+	}); err != nil || !w.GetSuccess() {
+		t.Fatalf("CompareAndWrite(1024-byte key) failed: (%+v, %v)", w, err)
+	}
+	for i := range c.Nodes {
+		c.Nodes[i].Cell.SyncWithPeers(ctx)
+		if got, _, ver, _, _ := c.Nodes[i].Store.GetKVEntry(maxKey); ver != 1 || string(got) != "max-ok" {
+			t.Fatalf("node %d missing 1024-byte key: ver=%d val=%q", i, ver, got)
+		}
+	}
+
+	pCli, err := server.NewPaxosClient(c.Nodes[0].ID, c.Nodes[0].RealGRPCAddr)
+	if err != nil {
+		t.Fatalf("NewPaxosClient: %v", err)
+	}
+	defer pCli.Close()
+	badJoiner, err := identity.Generate("valid-joiner")
+	if err != nil {
+		t.Fatalf("identity.Generate: %v", err)
+	}
+	jReq := &paxosv1.JoinClusterRequest{
+		AgentId:   badJoiner.AgentID(),
+		HostPort:  "127.0.0.1:59988",
+		ShortName: "ansi\x1b[31m\u202ename",
+		HttpUrl:   "http://127.0.0.1:19988",
+	}
+	badJoiner.Authenticate(jReq)
+	if jResp, err := pCli.JoinCluster(ctx, jReq); err != nil || jResp.GetSuccess() {
+		t.Fatalf("JoinCluster(unsafe ShortName) = (%+v, %v), want Success=false", jResp, err)
+	}
+}

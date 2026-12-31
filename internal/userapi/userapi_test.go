@@ -1919,3 +1919,103 @@ func TestUserAPI_ReleaseLock_FallsBackToQuorumMajorityOnMinorityFault(t *testing
 		t.Fatalf("expected foreign holder lease untouched, got ver=%d val=%q", ver, got)
 	}
 }
+
+func TestUserAPI_PreSideEffectLockBoundsAndCorruptLockData(t *testing.T) {
+	api, store, cleanup := setupTest(t)
+	defer cleanup()
+
+	var syncCalls int32
+	peer := &mockPeer{
+		agentID:   "peer-1",
+		kvEntries: make(map[string]*paxosv1.GetKVEntryResponse),
+		syncFn: func(ctx context.Context, req *paxosv1.SyncRequest) (*paxosv1.SyncResponse, error) {
+			syncCalls++
+			return &paxosv1.SyncResponse{AgentId: "peer-1"}, nil
+		},
+	}
+	api.cell.SetPeers([]paxos.PeerClient{peer})
+
+	// Read with invalid key fails before SyncWithPeers.
+	if _, err := api.Read(context.Background(), "relative", paxosv1.ReadQuorum_READ_QUORUM_LOCAL); err == nil {
+		t.Fatalf("expected Read(relative) to fail")
+	}
+	if _, err := api.Read(context.Background(), "/bad/\x1b[31mred", paxosv1.ReadQuorum_READ_QUORUM_MAJORITY); err == nil {
+		t.Fatalf("expected Read(ANSI) to fail")
+	}
+	if syncCalls != 0 {
+		t.Fatalf("expected zero SyncWithPeers calls on invalid Read keys, got %d", syncCalls)
+	}
+
+	// AcquireLock rejects invalid/traversal keys before touching outer _lockable segment.
+	for _, badPath := range []string{"/pre/_lockable/../escape", "relative", "/bad/\u202e/_lockable"} {
+		resp, err := api.AcquireLock(context.Background(), &paxosv1.AcquireLockRequest{
+			KeyPath:    badPath,
+			DurationMs: 10_000,
+		})
+		if err != nil || resp.GetSuccess() {
+			t.Fatalf("AcquireLock(%q) = (resp=%+v, err=%v), want Success=false", badPath, resp, err)
+		}
+	}
+	if val, _, ver, _, _ := store.GetKVEntry("/pre/_lockable"); ver != 0 || len(val) != 0 {
+		t.Fatalf("AcquireLock mutated /pre/_lockable before rejecting '..', ver=%d val=%q", ver, val)
+	}
+
+	// DurationMs > 24h rejected by AcquireLock and RenewLock.
+	overMaxMs := int64(24*time.Hour/time.Millisecond) + 1
+	if resp, err := api.AcquireLock(context.Background(), &paxosv1.AcquireLockRequest{
+		KeyPath:    "/dur/_lockable/k",
+		DurationMs: overMaxMs,
+	}); err != nil || resp.GetSuccess() {
+		t.Fatalf("AcquireLock(over max) = (%+v, %v), want Success=false", resp, err)
+	}
+	if resp, err := api.RenewLock(context.Background(), &paxosv1.RenewLockRequest{
+		KeyPath:    "/dur/_lockable/k",
+		DurationMs: overMaxMs,
+	}); err != nil || resp.GetSuccess() {
+		t.Fatalf("RenewLock(over max) = (%+v, %v), want Success=false", resp, err)
+	}
+
+	// Corrupt/unknown-field/trailing-token/far-future LockData fails closed across all lock ops.
+	farFuture := time.Now().Add(48 * time.Hour).UnixNano()
+	goodExp := time.Now().Add(time.Minute).UnixNano()
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"unknown", fmt.Sprintf(`{"agent_id":"other","expires_at":%d,"extra":true}`, goodExp)},
+		{"trailing", fmt.Sprintf(`{"agent_id":"other","expires_at":%d}{}`, goodExp)},
+		{"far_future", fmt.Sprintf(`{"agent_id":"other","expires_at":%d}`, farFuture)},
+		{"garbage", `{not-json`},
+	} {
+		lockPath := "/corrupt/" + tc.name + "/_lockable"
+		if err := store.CommitKV(lockPath, []byte(tc.raw), "data", 1); err != nil {
+			t.Fatalf("CommitKV(%s): %v", lockPath, err)
+		}
+		peer.mu.Lock()
+		peer.kvEntries[lockPath] = &paxosv1.GetKVEntryResponse{
+			Key: lockPath, Value: []byte(tc.raw), Type: "data", Version: 1,
+		}
+		peer.mu.Unlock()
+		if acq, err := api.AcquireLock(context.Background(), &paxosv1.AcquireLockRequest{
+			KeyPath: lockPath + "/x", DurationMs: 5_000,
+		}); err != nil || acq.GetSuccess() {
+			t.Fatalf("AcquireLock(%s) unexpectedly succeeded: resp=%+v err=%v", tc.name, acq, err)
+		}
+		if rel, err := api.ReleaseLock(context.Background(), &paxosv1.ReleaseLockRequest{
+			KeyPath: lockPath + "/x",
+		}); err != nil || rel.GetSuccess() {
+			t.Fatalf("ReleaseLock(%s) unexpectedly succeeded: resp=%+v err=%v", tc.name, rel, err)
+		}
+		if ren, err := api.RenewLock(context.Background(), &paxosv1.RenewLockRequest{
+			KeyPath: lockPath + "/x", DurationMs: 5_000,
+		}); err != nil || ren.GetSuccess() {
+			t.Fatalf("RenewLock(%s) unexpectedly succeeded: resp=%+v err=%v", tc.name, ren, err)
+		}
+		if err := api.CheckLocks(context.Background(), lockPath+"/x"); err == nil {
+			t.Fatalf("CheckLocks(%s) unexpectedly succeeded", tc.name)
+		}
+		if got, _, ver, _, _ := store.GetKVEntry(lockPath); ver != 1 || string(got) != tc.raw {
+			t.Fatalf("corrupt lock %s mutated: ver=%d val=%q", tc.name, ver, got)
+		}
+	}
+}

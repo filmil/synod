@@ -10,11 +10,13 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -2293,5 +2295,85 @@ func TestCell_EndpointValidationAndSyncMissingEndpoints(t *testing.T) {
 		ShortName: "exp-peer", GRPCAddr: "127.0.0.1:50022", Certificate: expDER,
 	}); err == nil {
 		t.Fatalf("expected ProposeMembership to reject newly proposed expired cert")
+	}
+}
+
+func TestCell_StrictJSONTokenAndLockLeaseInvariants(t *testing.T) {
+	dir := t.TempDir()
+	store, err := state.NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	peers := map[string]state.PeerInfo{
+		"self": {ShortName: "Self", GRPCAddr: "127.0.0.1:50001"},
+		"p1":   {ShortName: "Peer1", GRPCAddr: "127.0.0.1:50002"},
+	}
+	raw, _ := json.Marshal(peers)
+	if err := store.CommitKV(constants.PeersKey, raw, "membership", 1); err != nil {
+		t.Fatalf("CommitKV peers: %v", err)
+	}
+	cell := NewCell("self", store, nil, NewAcceptor("self", nil, store), nil, "127.0.0.1:50001", "")
+
+	// Invalid opID tokens rejected before any consensus work.
+	for _, badOp := range []string{"", "-op", ".op", "op.", "a..b", "op with space", "op\x00x", "op\x1bx"} {
+		if _, _, err := cell.ProposeSlot(context.Background(), "/tok/k", 1, badOp, []byte("v"), QuorumMajority); err == nil {
+			t.Errorf("ProposeSlot(%q) succeeded, want error", badOp)
+		}
+		if _, err := cell.ResolveSlot(context.Background(), "/tok/k", 1, badOp, []byte("v"), QuorumMajority); err == nil {
+			t.Errorf("ResolveSlot(%q) succeeded, want error", badOp)
+		}
+	}
+
+	// hasLocalActiveLock rejects unknown-field, trailing-token, and far-future leases.
+	farFuture := time.Now().Add(48 * time.Hour).UnixNano()
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"unknown_field", fmt.Sprintf(`{"agent_id":"self","expires_at":%d,"extra":1}`, time.Now().Add(time.Minute).UnixNano())},
+		{"trailing_token", fmt.Sprintf(`{"agent_id":"self","expires_at":%d}{}`, time.Now().Add(time.Minute).UnixNano())},
+		{"far_future", fmt.Sprintf(`{"agent_id":"self","expires_at":%d}`, farFuture)},
+		{"pre_floor", `{"agent_id":"self","expires_at":1}`},
+	} {
+		lockKey := "/strict/" + tc.name + "/_lockable"
+		if err := store.CommitKV(lockKey, []byte(tc.raw), "data", 1); err != nil {
+			t.Fatalf("CommitKV(%s): %v", lockKey, err)
+		}
+		if cell.hasLocalActiveLock(lockKey, "self") {
+			t.Errorf("hasLocalActiveLock(%s) returned true for %s", tc.name, tc.raw)
+		}
+	}
+
+	// Strict JSON enforcement on membership accept and local membership apply.
+	corruptPeers := []byte(`{"self":{"short_name":"Self","extra":true}}`)
+	if err := cell.validateMembershipAccept(context.Background(), "self", corruptPeers); err == nil {
+		t.Fatalf("expected validateMembershipAccept to reject unknown field in peers map")
+	}
+	cell.ApplyMembershipChange(corruptPeers)
+	membersAfter, mErr := store.GetMembers()
+	if mErr != nil || len(membersAfter) != 2 || membersAfter["self"].ShortName != "Self" || membersAfter["p1"].ShortName != "Peer1" {
+		t.Fatalf("expected ApplyMembershipChange to preserve existing members on corrupt payload, got members=%+v err=%v", membersAfter, mErr)
+	}
+
+	// Close store (EXCLUSIVE locking_mode), corrupt /_internal/peers directly in
+	// SQLite, and confirm state.NewStore fails closed on reload.
+	if err := store.Close(); err != nil {
+		t.Fatalf("store.Close: %v", err)
+	}
+	db, err := sql.Open("sqlite3", filepath.Join(dir, "paxos.db"))
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if _, err := db.Exec("UPDATE kv_store SET value = ? WHERE key = ?", corruptPeers, constants.PeersKey); err != nil {
+		db.Close()
+		t.Fatalf("corrupt peers UPDATE: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("db.Close: %v", err)
+	}
+	if reopened, rErr := state.NewStore(dir); rErr == nil {
+		reopened.Close()
+		t.Fatalf("expected state.NewStore to fail closed on corrupt /_internal/peers")
 	}
 }

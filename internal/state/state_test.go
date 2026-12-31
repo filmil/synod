@@ -545,20 +545,26 @@ func TestGetKVEntriesByPrefix_TombstonesAndFFUpperBound(t *testing.T) {
 	}
 
 	// Trailing 0xFF byte must not wrap around to 0x00 and miss matching keys,
-	// while keys at/above the computed upper bound must be excluded.
-	ffPrefix := "/a\xff\xff"
-	if err := s.CommitKV(ffPrefix+"/k", []byte("ok"), "data", 1); err != nil {
-		t.Fatalf("CommitKV ff live: %v", err)
+	// while keys at/above the computed upper bound must be excluded. Invalid
+	// UTF-8 keys are rejected by ValidateKey on CommitKV, so test CommitKV with
+	// valid UTF-8 and verify prefixUpperBound directly on raw 0xFF bytes.
+	utf8Prefix := "/a\u00ff\u00ff"
+	if err := s.CommitKV(utf8Prefix+"/k", []byte("ok"), "data", 1); err != nil {
+		t.Fatalf("CommitKV utf8 live: %v", err)
 	}
-	if err := s.CommitKV(ffPrefix+"/d", nil, "data", 2); err != nil {
-		t.Fatalf("CommitKV ff tombstone: %v", err)
+	if err := s.CommitKV(utf8Prefix+"/d", nil, "data", 2); err != nil {
+		t.Fatalf("CommitKV utf8 tombstone: %v", err)
 	}
 	if err := s.CommitKV("/b/x", []byte("outside"), "data", 1); err != nil {
 		t.Fatalf("CommitKV outside upper bound: %v", err)
 	}
-	ffEntries, err := s.GetKVEntriesByPrefix(ffPrefix, true)
-	if err != nil || len(ffEntries) != 2 {
-		t.Fatalf("expected 2 entries for 0xFF prefix, got %+v (err=%v)", ffEntries, err)
+	utf8Entries, err := s.GetKVEntriesByPrefix(utf8Prefix, true)
+	if err != nil || len(utf8Entries) != 2 {
+		t.Fatalf("expected 2 entries for utf8 prefix, got %+v (err=%v)", utf8Entries, err)
+	}
+	ffPrefix := "/a\xff\xff"
+	if err := s.CommitKV(ffPrefix+"/k", []byte("bad"), "data", 1); err == nil {
+		t.Fatalf("expected CommitKV to reject invalid UTF-8 key %q", ffPrefix+"/k")
 	}
 	if bound, ok := prefixUpperBound("/\xfe"); !ok || bound != "/\xff" {
 		t.Fatalf("prefixUpperBound(\"/\\xfe\") = (%q, %v), want (\"/\\xff\", true)", bound, ok)
@@ -893,5 +899,62 @@ func TestNewStore_RejectsSymlinksAndEnforcesRestrictiveModes(t *testing.T) {
 	if s2, err := NewStore(fresh); err == nil {
 		s2.Close()
 		t.Fatalf("expected NewStore to reject 0410 executable paxos.db")
+	}
+}
+
+func TestParsePeersMapAndStoreValidation(t *testing.T) {
+	if m, err := ParsePeersMap([]byte(`null`)); err != nil || len(m) != 0 {
+		t.Fatalf("ParsePeersMap(null) = (%v, %v), want empty map", m, err)
+	}
+	validRaw := []byte(`{"agent-1":{"short_name":"Alpha","grpc_addr":"127.0.0.1:50051","http_url":"http://127.0.0.1:8080"}}`)
+	if m, err := ParsePeersMap(validRaw); err != nil || len(m) != 1 {
+		t.Fatalf("ParsePeersMap valid failed: m=%v err=%v", m, err)
+	}
+	badMaps := []string{
+		`{"agent-1":{"short_name":"Alpha","unknown":true}}`,
+		`{"agent-1":{"short_name":"Alpha"}}{}`,
+		`{"-bad":{"short_name":"Alpha"}}`,
+		`{"agent-1":{"short_name":"bad\u001b[31m"}}`,
+		`{"agent-1":{"grpc_addr":"0.0.0.0:50051"}}`,
+		`{"agent-1":{"http_url":"javascript:alert(1)"}}`,
+	}
+	for _, raw := range badMaps {
+		if _, err := ParsePeersMap([]byte(raw)); err == nil {
+			t.Errorf("ParsePeersMap(%q) unexpectedly succeeded", raw)
+		}
+	}
+
+	if err := ValidateKey("/_internal/peers@1"); err == nil {
+		t.Fatalf("expected ValidateKey to reject '@' delimiter")
+	}
+	if err := ValidateSlotKey("/_internal/peers@1"); err != nil {
+		t.Fatalf("expected ValidateSlotKey to accept canonical slot key: %v", err)
+	}
+	if err := ValidateSlotKey("/_internal/peers@01"); err == nil {
+		t.Fatalf("expected ValidateSlotKey to reject leading-zero version")
+	}
+
+	s, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer s.Close()
+	if err := s.SetShortName("ansi\x1b[31mname"); err == nil {
+		t.Fatalf("expected SetShortName to reject ANSI escape")
+	}
+	if err := s.AddMember("-bad", PeerInfo{ShortName: "Alpha"}); err == nil {
+		t.Fatalf("expected AddMember to reject invalid agent_id")
+	}
+	if err := s.AddMember("agent-1", PeerInfo{ShortName: "bidi\u202ename"}); err == nil {
+		t.Fatalf("expected AddMember to reject BiDi short name")
+	}
+	if err := s.SetPromisedID("/slot/k@1", &paxosv1.ProposalID{Number: 1, AgentId: "-bad"}); err == nil {
+		t.Fatalf("expected SetPromisedID to reject invalid proposal agent_id")
+	}
+	if err := s.SetAcceptedValue("/slot/k@1", &paxosv1.ProposalID{Number: 2, AgentId: "bad\x1b"}, []byte("v")); err == nil {
+		t.Fatalf("expected SetAcceptedValue to reject invalid proposal agent_id")
+	}
+	if err := s.CommitKV("/slot/k@1", []byte("v"), "data", 1); err == nil {
+		t.Fatalf("expected CommitKV to reject '@' in user KV key")
 	}
 }
