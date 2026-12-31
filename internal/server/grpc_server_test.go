@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -1587,5 +1588,54 @@ func TestJoinCluster_RejectsInvalidAgentIDAndShortName(t *testing.T) {
 		if err != nil || resp.GetSuccess() {
 			t.Fatalf("JoinCluster(short_name=%q) = (%+v, %v), want Success=false", badSN, resp, err)
 		}
+	}
+}
+
+func TestNewPaxosServer_InstallsDefaultLockCheckerWithoutOverriding(t *testing.T) {
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+	acceptor := paxos.NewAcceptor("srv-1", nil, store)
+	cell := paxos.NewCell("srv-1", store, nil, acceptor, nil, "127.0.0.1:50001", "")
+	srv := NewPaxosServer("srv-1", nil, store, acceptor, cell)
+
+	lockRaw := fmt.Sprintf(`{"agent_id":"holder-1","expires_at":%d}`, time.Now().Add(time.Minute).UnixNano())
+	if err := store.CommitKV("/def/_lockable", []byte(lockRaw), "data", 1); err != nil {
+		t.Fatalf("CommitKV: %v", err)
+	}
+	// Default checker installed by NewPaxosServer fences direct Accept from non-holder.
+	if pResp, err := srv.Prepare(context.Background(), &paxosv1.PrepareRequest{
+		AgentId: "other-2", Key: "/def/_lockable@2",
+		ProposalId: &paxosv1.ProposalID{Number: 1, AgentId: "other-2"},
+	}); err != nil || !pResp.GetPromised() {
+		t.Fatalf("Prepare failed: resp=%+v err=%v", pResp, err)
+	}
+	accResp, err := srv.Accept(context.Background(), &paxosv1.AcceptRequest{
+		AgentId: "other-2", Key: "/def/_lockable@2",
+		ProposalId: &paxosv1.ProposalID{Number: 1, AgentId: "other-2"},
+		Value:      []byte("\x00synod-slot-v1:\x01v2:fresh\x01other-2\x01op-1\x00"),
+	})
+	if err != nil || accResp.GetAccepted() {
+		t.Fatalf("expected NewPaxosServer default checker to fence _lockable Accept, got (%+v, %v)", accResp, err)
+	}
+
+	// Existing custom checker must not be overridden.
+	store2, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore2: %v", err)
+	}
+	defer store2.Close()
+	acc2 := paxos.NewAcceptor("srv-2", nil, store2)
+	cell2 := paxos.NewCell("srv-2", store2, nil, acc2, nil, "127.0.0.1:50002", "")
+	customCalled := false
+	cell2.SetLockChecker(func(ctx context.Context, key string) error {
+		customCalled = true
+		return errors.New("custom-policy")
+	})
+	_ = NewPaxosServer("srv-2", nil, store2, acc2, cell2)
+	if err := cell2.Propose(context.Background(), "/x", []byte("v"), paxos.QuorumMajority); err == nil || !customCalled || !strings.Contains(err.Error(), "custom-policy") {
+		t.Fatalf("expected custom lock checker preserved, called=%v err=%v", customCalled, err)
 	}
 }

@@ -13,6 +13,10 @@ func TestLockPathsForKeyAndIsLockRecordKey(t *testing.T) {
 		includeSelf bool
 		want        []string
 	}{
+		{"/", false, nil},
+		{"/", true, nil},
+		{"/_lockable/", false, []string{"/_lockable"}},
+		{"/_lockable/", true, []string{"/_lockable"}},
 		{"/a/b", false, nil},
 		{"/a/b", true, nil},
 		{"/a/_lockable", false, nil},
