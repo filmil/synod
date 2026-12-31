@@ -320,6 +320,7 @@ func TestBootstrapOrResumeMembership(t *testing.T) {
 			Subject:      pkix.Name{CommonName: "other-peer"},
 			NotBefore:    time.Now().Add(-time.Hour),
 			NotAfter:     time.Now().Add(time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
 		}
 		otherDER, err := x509.CreateCertificate(rand.Reader, otherTmpl, otherTmpl, &otherKey.PublicKey, otherKey)
 		if err != nil {
@@ -346,6 +347,15 @@ func TestBootstrapOrResumeMembership(t *testing.T) {
 		}
 		if got := cell.VotingMemberCount(); got != 1 {
 			t.Fatalf("expected VotingMemberCount=1 after fresh bootstrap with trusted non-self cert, got %d", got)
+		}
+
+		// Invalid trusted cert must fail closed at startup.
+		badDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(badDir, "bad.pem"), []byte("not-a-cert"), 0o600); err != nil {
+			t.Fatalf("write bad cert: %v", err)
+		}
+		if err := loadTrustedCerts(badDir, agentID, store); err == nil {
+			t.Fatalf("expected loadTrustedCerts to fail closed on invalid cert")
 		}
 	})
 

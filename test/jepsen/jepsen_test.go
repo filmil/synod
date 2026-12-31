@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -3473,5 +3474,108 @@ func TestJepsen_EndpointPoisoningLoopbackAliasingAndCLIValidation(t *testing.T) 
 	}
 	if _, statErr := os.Stat(badState); !os.IsNotExist(statErr) {
 		t.Fatalf("expected %s not to be created on invalid CLI flags (statErr=%v)", badState, statErr)
+	}
+}
+
+type staleNoncePingServer struct {
+	paxosv1.UnimplementedPaxosServiceServer
+	ident *identity.Identity
+	id    string
+}
+
+func (s *staleNoncePingServer) Ping(ctx context.Context, req *paxosv1.PingRequest) (*paxosv1.PingResponse, error) {
+	resp := &paxosv1.PingResponse{AgentId: s.id, Nonce: "stale-wrong-nonce"}
+	s.ident.Authenticate(resp)
+	return resp, nil
+}
+
+// TestJepsen_CrossRPCSignatureReplayAndX509ConstraintEnforcement verifies that
+// protobuf signatures cannot be replayed across RPC types, invalid X.509 certs
+// are rejected, and PingResponse nonces are enforced end to end.
+func TestJepsen_CrossRPCSignatureReplayAndX509ConstraintEnforcement(t *testing.T) {
+	c := NewJepsenCluster(t, ClusterOptions{
+		NumNodes:     3,
+		EnableMTLS:   true,
+		SyncInterval: 0,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Cross-message-type replay must be rejected by VerifyAuthenticatedSender.
+	epReq := &paxosv1.GetPeerEndpointsRequest{AgentId: c.Nodes[1].ID}
+	c.Nodes[1].Ident.Authenticate(epReq)
+	replayedSync := &paxosv1.SyncRequest{AgentId: c.Nodes[1].ID, Auth: epReq.Auth}
+	if verified, _, _, err := identity.VerifyAuthenticatedSender(replayedSync); err == nil || verified {
+		t.Fatalf("cross-RPC replay GetPeerEndpointsRequest -> SyncRequest accepted")
+	}
+
+	jcResp := &paxosv1.JoinClusterResponse{AgentId: c.Nodes[0].ID, Success: true}
+	c.Nodes[0].Ident.Authenticate(jcResp)
+	replayedAcc := &paxosv1.AcceptedResponse{AgentId: c.Nodes[0].ID, Accepted: true, Auth: jcResp.Auth}
+	if verified, _, _, err := identity.VerifyAuthenticatedSender(replayedAcc); err == nil || verified {
+		t.Fatalf("cross-RPC replay JoinClusterResponse -> AcceptedResponse accepted")
+	}
+
+	// Expired, EmailProtection, extra KeyUsage, and unknown critical OID certs fail.
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		tmpl *x509.Certificate
+	}{
+		{"expired", &x509.Certificate{
+			SerialNumber: big.NewInt(10), Subject: pkix.Name{CommonName: "exp"},
+			NotBefore: time.Now().Add(-2 * time.Hour), NotAfter: time.Now().Add(-time.Hour),
+			KeyUsage: x509.KeyUsageDigitalSignature,
+		}},
+		{"email_eku", &x509.Certificate{
+			SerialNumber: big.NewInt(11), Subject: pkix.Name{CommonName: "email"},
+			NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour),
+			KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageEmailProtection},
+		}},
+		{"extra_ku", &x509.Certificate{
+			SerialNumber: big.NewInt(12), Subject: pkix.Name{CommonName: "ku"},
+			NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour),
+			KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		}},
+		{"crit_oid", &x509.Certificate{
+			SerialNumber: big.NewInt(13), Subject: pkix.Name{CommonName: "crit"},
+			NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour),
+			KeyUsage:        x509.KeyUsageDigitalSignature,
+			ExtraExtensions: []pkix.Extension{{Id: []int{1, 2, 840, 113549, 1, 9, 99999}, Critical: true, Value: []byte{0x05, 0x00}}},
+		}},
+	} {
+		der, err := x509.CreateCertificate(rand.Reader, tc.tmpl, tc.tmpl, &priv.PublicKey, priv)
+		if err != nil {
+			t.Fatalf("create %s: %v", tc.name, err)
+		}
+		cert, _ := x509.ParseCertificate(der)
+		id := &identity.Identity{Certificate: cert, PrivateKey: priv}
+		req := &paxosv1.PingRequest{AgentId: id.AgentID(), Nonce: "n"}
+		id.Authenticate(req)
+		if verified, _, _, err := identity.VerifyAuthenticatedSender(req); err == nil || verified {
+			t.Fatalf("VerifyAuthenticatedSender accepted %s cert", tc.name)
+		}
+	}
+
+	// Mismatched PingResponse nonce is rejected by PaxosClient.Ping.
+	staleLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen stale: %v", err)
+	}
+	defer staleLis.Close()
+	staleSrv := grpc.NewServer()
+	paxosv1.RegisterPaxosServiceServer(staleSrv, &staleNoncePingServer{ident: c.Nodes[0].Ident, id: c.Nodes[0].ID})
+	go staleSrv.Serve(staleLis)
+	defer staleSrv.Stop()
+	cli, err := server.NewPaxosClient(c.Nodes[0].ID, staleLis.Addr().String())
+	if err != nil {
+		t.Fatalf("NewPaxosClient stale: %v", err)
+	}
+	defer cli.Close()
+	if _, err := cli.Ping(ctx, &paxosv1.PingRequest{AgentId: c.Nodes[1].ID, Nonce: "expected-nonce"}); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("PaxosClient.Ping mismatched nonce code = %v, want Unauthenticated", status.Code(err))
 	}
 }
