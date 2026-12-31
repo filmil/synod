@@ -24,7 +24,7 @@ func LoadMTLSConfigs(certFile, keyFile, caFile string) (serverCfg, clientCfg *tl
 	if err != nil {
 		return nil, nil, fmt.Errorf("read TLS cert %s: %w", certFile, err)
 	}
-	keyPEM, err := validate.ReadFileSafe(keyFile)
+	keyPEM, err := validate.ReadPrivateKeyFileSafe(keyFile)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read TLS key %s: %w", keyFile, err)
 	}
