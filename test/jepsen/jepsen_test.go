@@ -3630,8 +3630,16 @@ func TestJepsen_FilesystemSymlinkAndPermissionHardening(t *testing.T) {
 	if err != nil {
 		t.Fatalf("state.NewStore fresh: %v", err)
 	}
-	fiDir, _ := os.Stat(fresh)
-	fiDB, _ := os.Stat(filepath.Join(fresh, "paxos.db"))
+	fiDir, err := os.Stat(fresh)
+	if err != nil {
+		s.Close()
+		t.Fatalf("stat %s: %v", fresh, err)
+	}
+	fiDB, err := os.Stat(filepath.Join(fresh, "paxos.db"))
+	if err != nil {
+		s.Close()
+		t.Fatalf("stat paxos.db: %v", err)
+	}
 	s.Close()
 	if fiDir.Mode().Perm() != 0o700 || fiDB.Mode().Perm() != 0o600 {
 		t.Fatalf("expected dir=0700 db=0600, got dir=%04o db=%04o", fiDir.Mode().Perm(), fiDB.Mode().Perm())
@@ -3648,6 +3656,7 @@ func TestJepsen_FilesystemSymlinkAndPermissionHardening(t *testing.T) {
 		name string
 		mode os.FileMode
 	}{
+		{"world_read", 0o644},
 		{"world_write", 0o666},
 		{"exec_key", 0o410},
 	} {
@@ -3659,7 +3668,8 @@ func TestJepsen_FilesystemSymlinkAndPermissionHardening(t *testing.T) {
 		}
 	}
 
-	// cmd/agent subprocess exits with code 2 on symlinked --state_dir ancestor.
+	// cmd/agent exits with code 2 without creating state_dir for symlink ancestor
+	// or invalid entry inside --trusted_certs_dir.
 	agentBin := resolveAgentBinary(t)
 	cmdCtx, cmdCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cmdCancel()
@@ -3671,5 +3681,20 @@ func TestJepsen_FilesystemSymlinkAndPermissionHardening(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(realGrand, "agent-state")); !os.IsNotExist(statErr) {
 		t.Fatalf("cmd/agent created state dir through symlink ancestor")
+	}
+	badTrustDir := filepath.Join(root, "bad-trust")
+	if err := os.Mkdir(badTrustDir, 0o700); err != nil {
+		t.Fatalf("mkdir bad-trust: %v", err)
+	}
+	_ = os.Symlink(mtls.CertFile, filepath.Join(badTrustDir, "sym.pem"))
+	trustState := filepath.Join(root, "must-not-exist-trust")
+	cmd2 := exec.CommandContext(cmdCtx, agentBin, "--state_dir="+trustState, "--trusted_certs_dir="+badTrustDir)
+	out2, cmdErr2 := cmd2.CombinedOutput()
+	ee2, ok2 := cmdErr2.(*exec.ExitError)
+	if !ok2 || ee2.ExitCode() != 2 {
+		t.Fatalf("cmd/agent bad trusted_certs_dir err=%v (out=%s), want exit code 2", cmdErr2, string(out2))
+	}
+	if _, statErr := os.Stat(trustState); !os.IsNotExist(statErr) {
+		t.Fatalf("cmd/agent created state dir despite invalid --trusted_certs_dir")
 	}
 }

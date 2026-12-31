@@ -1537,23 +1537,26 @@ func TestPaxosClientPingRejectsMismatchedNonceAndLoadMTLSRejectsBadCerts(t *test
 		t.Fatalf("expected live TLS 1.3 VerifyPeerCertificate to reject EmailProtection client cert")
 	}
 
-	// 5. LoadMTLSConfigs rejects symlinked and overly permissive private key files.
+	// 5. LoadMTLSConfigs rejects symlinked and overly permissive private key files (including 0644).
 	symKey := dir + "/sym-key.pem"
 	_ = os.Symlink(goodKeyFile, symKey)
 	if _, _, err := LoadMTLSConfigs(goodCertFile, symKey, goodCAFile); err == nil {
 		t.Fatalf("expected LoadMTLSConfigs to reject symlinked private key")
 	}
-	worldKey := dir + "/world-key.pem"
 	rawKey, _ := os.ReadFile(goodKeyFile)
-	_ = os.WriteFile(worldKey, rawKey, 0o600)
-	_ = os.Chmod(worldKey, 0o666)
-	if _, _, err := LoadMTLSConfigs(goodCertFile, worldKey, goodCAFile); err == nil {
-		t.Fatalf("expected LoadMTLSConfigs to reject 0666 private key")
-	}
-	execKey := dir + "/exec-key.pem"
-	_ = os.WriteFile(execKey, rawKey, 0o600)
-	_ = os.Chmod(execKey, 0o410)
-	if _, _, err := LoadMTLSConfigs(goodCertFile, execKey, goodCAFile); err == nil {
-		t.Fatalf("expected LoadMTLSConfigs to reject 0410 executable private key")
+	for _, tc := range []struct {
+		name string
+		mode os.FileMode
+	}{
+		{"world_read_0644", 0o644},
+		{"world_write_0666", 0o666},
+		{"exec_key_0410", 0o410},
+	} {
+		p := dir + "/" + tc.name + ".pem"
+		_ = os.WriteFile(p, rawKey, 0o600)
+		_ = os.Chmod(p, tc.mode)
+		if _, _, err := LoadMTLSConfigs(goodCertFile, p, goodCAFile); err == nil {
+			t.Fatalf("expected LoadMTLSConfigs to reject %s (%04o) private key", tc.name, tc.mode)
+		}
 	}
 }

@@ -397,6 +397,18 @@ func TestBootstrapOrResumeMembership(t *testing.T) {
 		if _, err := validateAgentFlags(filepath.Join(linkRoot, "state"), "127.0.0.1:50051", "127.0.0.1:8080", "", "", time.Minute, "", "", ""); err == nil {
 			t.Fatalf("expected validateAgentFlags to reject symlinked state_dir ancestor")
 		}
+		// 0644 private key rejected upfront by validateAgentFlags.
+		tlsDir := t.TempDir()
+		certP := filepath.Join(tlsDir, "c.pem")
+		keyP := filepath.Join(tlsDir, "k.pem")
+		caP := filepath.Join(tlsDir, "ca.pem")
+		_ = os.WriteFile(certP, []byte("c"), 0o600)
+		_ = os.WriteFile(keyP, []byte("k"), 0o600)
+		_ = os.Chmod(keyP, 0o644)
+		_ = os.WriteFile(caP, []byte("ca"), 0o600)
+		if _, err := validateAgentFlags(realRoot, "127.0.0.1:50051", "127.0.0.1:8080", "", "", time.Minute, certP, keyP, caP); err == nil {
+			t.Fatalf("expected validateAgentFlags to reject 0644 --tls_key")
+		}
 	})
 
 	t.Run("ResumePersistedClusterWithoutBlocking", func(t *testing.T) {
