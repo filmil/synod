@@ -281,6 +281,7 @@ type HTTPServer struct {
 	addr    string
 
 	mu              sync.Mutex
+	nextReqID       uint64
 	ongoingRequests []OngoingRequest
 }
 
@@ -303,7 +304,8 @@ const (
 func (s *HTTPServer) addOngoingRequest(reqType, key string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	id := fmt.Sprintf("req-%d", time.Now().UnixNano())
+	s.nextReqID++
+	id := fmt.Sprintf("req-%d", s.nextReqID)
 	s.ongoingRequests = append([]OngoingRequest{{
 		ID:        id,
 		Type:      reqType,
@@ -389,6 +391,7 @@ func (s *HTTPServer) Run(lis net.Listener) error {
 		Handler:           withSecurityHeaders(mux),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      130 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
 	return httpSrv.Serve(lis)
@@ -446,14 +449,49 @@ func renderHTTPLink(rawURL string) template.HTML {
 		html.EscapeString(canon), html.EscapeString(canon)))
 }
 
-func rejectCrossOriginPost(w http.ResponseWriter, r *http.Request) bool {
-	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && !strings.EqualFold(site, "same-origin") && !strings.EqualFold(site, "none") {
-		http.Error(w, "Cross-origin request rejected", http.StatusForbidden)
-		return true
+func normalizeOriginHost(scheme, hostport string) string {
+	lower := strings.ToLower(hostport)
+	host, port, err := net.SplitHostPort(lower)
+	if err != nil {
+		return lower
 	}
-	if origin := r.Header.Get("Origin"); origin != "" {
-		u, err := url.Parse(origin)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || r.Host == "" || !strings.EqualFold(u.Host, r.Host) {
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		if strings.Contains(host, ":") {
+			return "[" + host + "]"
+		}
+		return host
+	}
+	return lower
+}
+
+func rejectCrossOriginPost(w http.ResponseWriter, r *http.Request) bool {
+	if sites := r.Header.Values("Sec-Fetch-Site"); len(sites) > 0 {
+		if len(sites) > 1 {
+			http.Error(w, "Cross-origin request rejected", http.StatusForbidden)
+			return true
+		}
+		if !strings.EqualFold(sites[0], "same-origin") && !strings.EqualFold(sites[0], "none") {
+			http.Error(w, "Cross-origin request rejected", http.StatusForbidden)
+			return true
+		}
+	}
+	if origins := r.Header.Values("Origin"); len(origins) > 0 {
+		if len(origins) > 1 || r.Host == "" {
+			http.Error(w, "Cross-origin request rejected", http.StatusForbidden)
+			return true
+		}
+		rawOrigin := origins[0]
+		if strings.ContainsAny(rawOrigin, "?#") {
+			http.Error(w, "Cross-origin request rejected", http.StatusForbidden)
+			return true
+		}
+		u, err := url.Parse(rawOrigin)
+		expectedScheme := "http"
+		if r.TLS != nil {
+			expectedScheme = "https"
+		}
+		if err != nil || u.Scheme != expectedScheme || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" ||
+			normalizeOriginHost(u.Scheme, u.Host) != normalizeOriginHost(expectedScheme, r.Host) {
 			http.Error(w, "Cross-origin request rejected", http.StatusForbidden)
 			return true
 		}

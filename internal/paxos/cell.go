@@ -264,10 +264,15 @@ func validateAndCanonicalizePeerMap(peers map[string]state.PeerInfo) error {
 	seenGRPC := make(map[string]string, len(peers))
 	seenHTTP := make(map[string]string, len(peers))
 	for id, info := range peers {
+		origGRPC := info.GRPCAddr
+		origHTTP := info.HTTPURL
 		if info.GRPCAddr != "" {
 			canon, err := validate.ValidatePeerAddr(info.GRPCAddr)
 			if err != nil {
 				return fmt.Errorf("invalid gRPC endpoint for peer %s: %w", id, err)
+			}
+			if canon != origGRPC {
+				return fmt.Errorf("non-canonical gRPC endpoint for peer %s: got %q, want %q", id, origGRPC, canon)
 			}
 			epKey, err := validate.CanonicalEndpointKey(canon)
 			if err != nil {
@@ -283,6 +288,9 @@ func validateAndCanonicalizePeerMap(peers map[string]state.PeerInfo) error {
 			canonURL, err := validate.ValidateHTTPURL(info.HTTPURL)
 			if err != nil {
 				return fmt.Errorf("invalid HTTP URL for peer %s: %w", id, err)
+			}
+			if canonURL != origHTTP {
+				return fmt.Errorf("non-canonical HTTP URL for peer %s: got %q, want %q", id, origHTTP, canonURL)
 			}
 			httpKey, err := validate.CanonicalHTTPURLKey(canonURL)
 			if err != nil {
@@ -2023,17 +2031,19 @@ func (c *Cell) syncMissingEndpoints(ctx context.Context) {
 					continue
 				}
 			}
-			// Discovered via endpoint sync, propose membership update
-			if existing, ok := members[missingID]; ok {
-				existing.GRPCAddr = canonGRPC
-				if httpURL := canonHTTP; httpURL != "" {
-					existing.HTTPURL = httpURL
-				}
-				if err := c.ProposeMembership(context.Background(), missingID, existing); err != nil {
-					glog.Warningf("Cell(%s): EndpointSync: Rejected endpoint update for %s from %s: %v",
-						c.agentID, missingID, targetPeer.AgentID(), err)
-					continue
-				}
+			// Discovered via endpoint sync, propose membership update only for known members.
+			existing, ok := members[missingID]
+			if !ok {
+				continue
+			}
+			existing.GRPCAddr = canonGRPC
+			if canonHTTP != "" {
+				existing.HTTPURL = canonHTTP
+			}
+			if err := c.ProposeMembership(ctx, missingID, existing); err != nil {
+				glog.Warningf("Cell(%s): EndpointSync: Rejected endpoint update for %s from %s: %v",
+					c.agentID, missingID, targetPeer.AgentID(), err)
+				continue
 			}
 			glog.Infof("Cell(%s): EndpointSync: Discovered endpoints for %s via %s: %s", c.agentID, missingID, targetPeer.AgentID(), canonGRPC)
 			foundAny = true

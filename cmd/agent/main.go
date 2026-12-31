@@ -84,7 +84,9 @@ func validateAgentFlags(
 			return validatedFlags{}, fmt.Errorf("invalid --peer: %w", err)
 		}
 	}
-	parsedStatic, err := parseStaticPeersValidated(rawStaticPeers, canonGRPC)
+	// Validate and deduplicate static peers without stripping self yet, because
+	// ListenWithRetry may fall back to an ephemeral port if canonGRPC is occupied.
+	parsedStatic, err := parseStaticPeersValidated(rawStaticPeers, "")
 	if err != nil {
 		return validatedFlags{}, fmt.Errorf("invalid --static_peers: %w", err)
 	}
